@@ -59,13 +59,19 @@ Auth is one of two things, and neither is ever stored in a file:
 
 `--advertise-tags=tag:raft-server` (server) or `tag:raft-client` (client) is
 attempted; tags are fixed when an auth key is created, so a key without them
-fails that specific request. The installer then joins untagged, says so, and
-records `OTTER_TAILSCALE_TAG_APPLIED=no` in `host.conf` — design D8's "auth key
+fails that specific request. The installer then joins untagged with
+`--reset` — the failed attempt has already set `--advertise-tags` on the
+backend, and `tailscale up` refuses to change any setting unless every
+non-default flag is mentioned again — says so, and records
+`OTTER_TAILSCALE_TAG_APPLIED=no` in `host.conf`, design D8's "auth key
 permitting".
 
-Failures are classified into three sentences a person can act on: the key was
-rejected (invalid, expired or used), Tailscale ran out of time waiting for
-approval, and the control plane cannot be reached. The installer then stops
+Failures are classified into sentences a person can act on: the key was
+rejected (invalid, expired or used), a previous attempt left settings that
+`--reset` has to clear, Tailscale ran out of time waiting for approval, and the
+control plane cannot be reached. The classification reads Tailscale's error
+lines, never the suggested command line it prints with them, which carries
+`--auth-key` and `--timeout` and would otherwise read as a timeout. The installer then stops
 unless the person at the console explicitly chooses to continue without a
 tailnet; if they do, `host.conf` records `OTTER_TAILSCALE_JOINED=no` rather
 than letting the machine look joined.
