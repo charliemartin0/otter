@@ -74,7 +74,7 @@ jobs:
             exit 1
           fi
           pacman-key --lsign-key F3B607488DB35A47
-          pacman -Q archiso mkinitcpio
+          pacman -Q archiso
 
       - name: Check free disk
         run: |
