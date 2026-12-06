@@ -234,7 +234,7 @@ Capy did not *itself* create that worktree, because project `AGEN` has no
 repositories attached (`octocat/Hello-World is not a repository of project
 AGEN`), so a device thread gets an empty workspace root. That is not a container
 limit: a thread on the host device gets the same empty root. Attaching
-`charliemartin0/agent-distro` to the project and cloning it into the linked
+`charliemartin0/otter` to the project and cloning it into the linked
 folder is what turns those roots into real worktrees.
 
 ### 6. `capy dock doctor` inside the container

@@ -1,6 +1,6 @@
 # otter archiso profile
 
-Builds the Agent Distro live ISO: a CachyOS-based image that boots to a root
+Builds the Otter live ISO: a CachyOS-based image that boots to a root
 shell on the console (and on a serial console). It is built with mkarchiso from
 `pacman` repos: `[otter]` for the distro's own packages, `[cachyos]` for the
 CachyOS kernel and packages, then Arch `[core]`/`[extra]`.
