@@ -19,6 +19,10 @@ mkdir -p "$stub"
 
 cat >"$stub/tailscale" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n ${STUB_TAILSCALE_MESSAGE:-} ]]; then
+    printf '%s\n' "$STUB_TAILSCALE_MESSAGE" >&2
+    exit "${STUB_TAILSCALE_RC:-1}"
+fi
 printf 'tailscale %s\n' "$*"
 exit "${STUB_TAILSCALE_RC:-0}"
 EOF
@@ -146,16 +150,19 @@ expect_missing "ssh <tag>: not the offline member" "otter-2" "$out"
 out=$("$cli" doctor 2>&1)
 expect_in "doctor: the role from host.conf" "client" "$out"
 expect_in "doctor: the discovery tag" "tag:raft-server" "$out"
-expect_in "doctor: the probe says how it authenticated" "reachable, key authentication" "$out"
+expect_in "doctor: an sshHostKeys peer is probed over Tailscale SSH" "reachable, tailscale ssh" "$out"
 expect_in "doctor: says sessions are not this machine's" "Capy sessions run in Capy's cloud" "$out"
 
 # --- doctor's probe classifies what came back, and never exits non-zero ----
-out=$(STUB_SSH_RC=255 STUB_SSH_MESSAGE="ssh: connect to host otter port 22: Connection timed out" "$cli" doctor 2>&1)
+out=$(STUB_TAILSCALE_RC=255 STUB_TAILSCALE_MESSAGE="tailscale ssh: tailnet policy does not permit you to SSH to this node" STUB_SSH_RC=255 STUB_SSH_MESSAGE="ssh: connect to host otter port 22: Connection timed out" "$cli" doctor 2>&1)
 expect_in "doctor: a timed-out probe reads as unreachable" "unreachable" "$out"
 expect_missing "doctor: an unreachable server is not an error exit" "otter-client:" "$out"
 
-out=$(STUB_SSH_RC=255 STUB_SSH_MESSAGE="charlie@otter: Permission denied (publickey,password)." "$cli" doctor 2>&1)
+out=$(STUB_TAILSCALE_RC=255 STUB_TAILSCALE_MESSAGE="tailscale ssh: tailnet policy does not permit you to SSH to this node" STUB_SSH_RC=255 STUB_SSH_MESSAGE="charlie@otter: Permission denied (publickey,password)." "$cli" doctor 2>&1)
 expect_in "doctor: a password-only server reads as reachable" "reachable, wants a password" "$out"
+
+out=$(STUB_TAILSCALE_RC=255 STUB_TAILSCALE_MESSAGE="tailscale ssh: tailnet policy does not permit you to SSH to this node" "$cli" doctor 2>&1)
+expect_in "doctor: a policy refusal falls back to the OpenSSH probe" "reachable, key authentication" "$out"
 
 # --- host.conf is optional, and the convention still applies ---------------
 json=$(OTTER_HOST_CONF=/nonexistent "$cli" find --json 2>&1)

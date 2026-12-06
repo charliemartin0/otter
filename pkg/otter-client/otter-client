@@ -324,7 +324,25 @@ cmd_ssh() {
 # takes this machine's key, "Permission denied" means the host is there and
 # wants a password, anything else is classified as unreachable.
 probe_ssh() {
-    local host=$1 out rc line
+    local host=$1 tailscale_ssh=$2 out rc line
+    # The transport `ssh` would use: Tailscale's own SSH when the peer
+    # advertises it, OpenSSH otherwise. A policy refusal is not a failure - it
+    # is the fallback, and doctor says what that fallback found.
+    if [[ $tailscale_ssh == true ]]; then
+        set +e
+        out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) tailscale ssh "$host" true 2>&1)
+        rc=$?
+        set -e
+        line=${out%%$'\n'*}
+        if ((rc == 0)); then
+            printf 'reachable, tailscale ssh'
+            return 0
+        fi
+        if [[ $out != *policy* && $out != *permit* ]]; then
+            printf 'unreachable over tailscale ssh: %s' "${line:-exit $rc}"
+            return 0
+        fi
+    fi
     set +e
     out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) \
         ssh -o BatchMode=yes -o ConnectTimeout="$DEFAULT_CONNECT_TIMEOUT" \
@@ -404,7 +422,7 @@ cmd_doctor() {
     fi
     fqdn=$(row_field "$chosen" 1)
     info "SSH            $fqdn"
-    probe=$(probe_ssh "$fqdn")
+    probe=$(probe_ssh "$fqdn" "$(row_field "$chosen" 4)")
     printf '  %-12s %s\n' "" "$probe"
     case $probe in
         *"wants a password"*)
@@ -412,6 +430,9 @@ cmd_doctor() {
             ;;
         *"key authentication"*)
             printf '  %-12s %s\n' "" "run: $prog ssh $fqdn"
+            ;;
+        *"tailscale ssh"*)
+            printf '  %-12s %s\n' "" "run: $prog ssh $fqdn   (Tailscale SSH, no key)"
             ;;
     esac
 
