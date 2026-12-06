@@ -1,0 +1,56 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-installer
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter installer: role, Tailscale and per-host config, run from the live ISO'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# arch-install-scripts is what actually installs the base system (pacstrap,
+# genfstab, arch-chroot); sgdisk/parted partition, dosfstools/e2fsprogs format.
+# tailscale and podman are here because the live environment has to join the
+# tailnet and build the server's kit image while the target is still a mount:
+# both run in the live environment writing into the target's state directories,
+# so the installed machine inherits a joined tailnet and a built image.
+#
+# The tools that only make sense inside the live ISO are optdepends, not
+# depends: a host building this package must not be made to install podman and
+# tailscale just to compile four shell files, and the live profile
+# (profiles/otter/packages.x86_64) installs every one of them unconditionally.
+# The installer fails loudly by name if one is missing when it runs.
+depends=('bash' 'coreutils' 'util-linux' 'pacman' 'systemd')
+optdepends=('arch-install-scripts: pacstrap, genfstab, arch-chroot'
+            'gptfdisk: sgdisk partitions the target disk'
+            'dosfstools: mkfs.fat for the EFI system partition'
+            'e2fsprogs: mkfs.ext4 for the root filesystem'
+            'tailscale: joins the tailnet during the install'
+            'podman: builds the server role kit image during the install'
+            'jq: reads tailscale status JSON')
+
+
+# No backup=(): the installer owns /etc/otter/host.conf on the installed
+# machine, not this package. This package is a live-environment program; it
+# writes into a mounted target and never into the running system.
+
+package() {
+    install -Dm0755 "$startdir/otter-installer" "$pkgdir/usr/bin/otter-installer"
+    install -Dm0644 "$startdir/lib/common.sh" "$pkgdir/usr/lib/otter-installer/common.sh"
+    install -Dm0644 "$startdir/lib/target.sh" "$pkgdir/usr/lib/otter-installer/target.sh"
+    install -Dm0644 "$startdir/lib/role.sh" "$pkgdir/usr/lib/otter-installer/role.sh"
+
+    # Files the installer copies into the installed system, verbatim.
+    install -Dm0644 "$startdir/files/20-wired.network" "$pkgdir/usr/share/otter/installer/20-wired.network"
+    install -Dm0644 "$startdir/files/mkinitcpio.conf" "$pkgdir/usr/share/otter/installer/mkinitcpio.conf"
+    install -Dm0644 "$startdir/files/sshd-otter.conf" "$pkgdir/usr/share/otter/installer/sshd-otter.conf"
+    install -Dm0644 "$startdir/files/client-role.md" "$pkgdir/usr/share/otter/installer/client-role.md"
+
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-installer/README.md"
+
+    # The installer is a program, and `sh -n` catches the one class of bug a
+    # serial-console install cannot: a syntax error after the disk is wiped.
+    bash -n "$pkgdir/usr/bin/otter-installer"
+    for helper in common target role; do
+        bash -n "$pkgdir/usr/lib/otter-installer/$helper.sh"
+    done
+}

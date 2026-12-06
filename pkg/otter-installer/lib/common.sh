@@ -1,0 +1,87 @@
+# shellcheck shell=bash
+# otter-installer: output, prompts and the little shared state.
+#
+# Sourced by /usr/bin/otter-installer. Prompts write to stderr; the answer
+# lands in REPLY, which the caller reads immediately. They deliberately do
+# *not* print the answer to stdout for `$(...)` to capture: a command
+# substitution forks a child that inherits the installer's lock descriptor, so
+# an abandoned prompt would leave a process holding the lock after the installer
+# it belongs to was killed (found in a VM, 2026-12-06).
+
+RUN_DIR=/run/otter
+TARGET=/mnt
+SHARE=/usr/share/otter/installer
+
+REPLY=
+
+if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && [[ ${TERM:-dumb} != dumb ]]; then
+    B=$(tput bold 2>/dev/null || true)
+    N=$(tput sgr0 2>/dev/null || true)
+else
+    B=
+    N=
+fi
+
+say() { printf '%s\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+detail() { printf '    %s\n' "$*"; }
+step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
+warn() { printf '  warning: %s\n' "$*" >&2; }
+
+die() {
+    printf '\notter-installer: %s\n' "$*" >&2
+    exit 1
+}
+
+# ask <prompt> [default] -> REPLY
+ask() {
+    local prompt=$1 default=${2-} answer=
+    if [[ -n $default ]]; then
+        printf '%s [%s]: ' "$prompt" "$default" >&2
+    else
+        printf '%s: ' "$prompt" >&2
+    fi
+    IFS= read -r answer || die "input ended before the question was answered"
+    REPLY=${answer:-$default}
+}
+
+# ask_secret <prompt> -> REPLY; never echoed, never logged
+ask_secret() {
+    local prompt=$1 answer=
+    printf '%s' "$prompt" >&2
+    IFS= read -rs answer || die "input ended before the question was answered"
+    printf '\n' >&2
+    REPLY=$answer
+}
+
+# ask_yn <prompt> [y|n] -> 0 for yes
+ask_yn() {
+    local prompt=$1 default=${2:-n} answer="" hint
+    if [[ $default == y ]]; then hint='[Y/n]'; else hint='[y/N]'; fi
+    printf '%s %s: ' "$prompt" "$hint" >&2
+    IFS= read -r answer || die "input ended before the question was answered"
+    answer=${answer:-$default}
+    [[ $answer == [Yy]* ]]
+}
+
+# ask_word <prompt> <word> -> 0 when the word was typed exactly
+ask_word() {
+    local prompt=$1 word=$2 answer=
+    printf '%s: ' "$prompt" >&2
+    IFS= read -r answer || die "input ended before the question was answered"
+    [[ $answer == "$word" ]]
+}
+
+validate_hostname() {
+    local name=$1
+    [[ ${#name} -le 63 ]] || return 1
+    [[ $name =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ ]]
+}
+
+validate_username() {
+    local name=$1
+    [[ ${#name} -le 32 ]] || return 1
+    [[ $name =~ ^[a-z_][a-z0-9_-]*$ ]]
+    [[ $name != root && $name != otter-agent ]]
+    ! getent passwd "$name" >/dev/null 2>&1
+}

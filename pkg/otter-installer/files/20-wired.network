@@ -1,0 +1,15 @@
+# DHCP on the wired interface, for the live environment and for the
+# installed system (the installer copies this file into both).
+#
+# systemd-networkd and systemd-resolved are the network stack of an otter
+# machine in v0.1: one .network file, one DHCP lease, no NetworkManager, no
+# per-host address anywhere. A machine that needs a static address adds another
+# .network file here; nothing in the installer or the roles assumes this one.
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+UseDomains=yes
