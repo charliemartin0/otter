@@ -17,6 +17,13 @@ HOST_CONF=${OTTER_HOST_CONF:-/etc/otter/host.conf}
 FALLBACK_SERVERS_TAG=tag:raft-server
 DEFAULT_CONNECT_TIMEOUT=10
 
+# The account a Tailscale SSH session opens as. The raft's `ssh` rule maps the
+# whole raft to root, so that is the documented path, and `ssh --user` asks for
+# another one. `ssh` and doctor's probe both resolve it here: the probe checks
+# the command that will actually run, so the two cannot disagree about who they
+# are - the defect #35 found.
+DEFAULT_SSH_USER=root
+
 die() {
     printf '%s: %s\n' "$prog" "$*" >&2
     exit 1
@@ -81,6 +88,13 @@ servers_tag() {
     local tag
     tag=$(host_conf OTTER_RAFT_SERVERS_TAG)
     printf '%s' "${tag:-$FALLBACK_SERVERS_TAG}"
+}
+
+# ssh_account <REQUESTED>: the account a tailscale ssh session opens as, and the
+# `user@host` target both `ssh` and doctor's probe dial. One resolver, so a
+# probe can never check a different account from the one the command uses.
+ssh_account() {
+    printf '%s' "${1:-$DEFAULT_SSH_USER}"
 }
 
 # The tailnet as tailscaled sees it. OTTER_CLIENT_STATUS points this at a saved
@@ -285,9 +299,9 @@ cmd_ssh() {
 
     if [[ $transport == tailscale ]]; then
         # The one path v0.1 documents: Tailscale's own SSH as the account the
-        # raft's ssh rule maps to (root). `--user` overrides it, and OpenSSH
-        # below keeps ssh's own default so the two cannot be confused.
-        local -a ts_target=("${user:-root}@${fqdn:-$short}")
+        # raft's ssh rule maps to (ssh_account). `--user` overrides it, and
+        # OpenSSH below keeps ssh's own default so the two cannot be confused.
+        local -a ts_target=("$(ssh_account "$user")@${fqdn:-$short}")
         log=$(mktemp)
         set +e
         tailscale ssh "${ts_target[@]}" "${remote[@]}" 2>"$log"
@@ -320,17 +334,19 @@ cmd_ssh() {
     exec ssh "${opts[@]}" "${fqdn:-$short}" "${remote[@]}"
 }
 
-# A probe that never prompts and always ends: successful means the admin account
-# takes this machine's key, "Permission denied" means the host is there and
-# wants a password, anything else is classified as unreachable.
+# A probe that never prompts and always ends: successful means the raft account
+# takes this machine in over the transport `ssh` would use, "Permission denied"
+# means the host is there and wants a password, anything else is classified as
+# unreachable. It dials the same account `ssh` emits, for the same reason.
 probe_ssh() {
-    local host=$1 tailscale_ssh=$2 out rc line
+    local host=$1 tailscale_ssh=$2 target out rc line
     # The transport `ssh` would use: Tailscale's own SSH when the peer
     # advertises it, OpenSSH otherwise. A policy refusal is not a failure - it
     # is the fallback, and doctor says what that fallback found.
     if [[ $tailscale_ssh == true ]]; then
+        target="$(ssh_account)@$host"
         set +e
-        out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) tailscale ssh "$host" true 2>&1)
+        out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) tailscale ssh "$target" true 2>&1)
         rc=$?
         set -e
         line=${out%%$'\n'*}
