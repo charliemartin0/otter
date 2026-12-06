@@ -45,7 +45,8 @@ An otter client finds its server by tailnet identity, never by address.
         Open a session on HOST, or on the server that carries the tag when
         HOST is omitted. COMMAND runs there instead of a shell.
         --tag TAG             discover by tag instead of by name
-        --user, -l USER       log in as USER (default: ssh's own, the local account)
+        --user, -l USER       ask for USER (Tailscale SSH defaults to root, the account
+                              the raft's ssh rule maps to; OpenSSH defaults to ssh's own)
         --transport MODE      auto (default), openssh, or tailscale
         --timeout SECONDS     connection timeout (default 10)
         --batch               BatchMode=yes: never prompt (needs a key)
@@ -274,11 +275,6 @@ cmd_ssh() {
     short=$(row_field "$chosen" 2)
     ssh_flag=$(row_field "$chosen" 4)
 
-    local -a target=("${fqdn:-$short}")
-    if [[ -n $user ]]; then
-        target=("$user@${fqdn:-$short}")
-    fi
-
     if [[ $transport == auto ]]; then
         if [[ $ssh_flag == true ]]; then
             transport=tailscale
@@ -288,9 +284,13 @@ cmd_ssh() {
     fi
 
     if [[ $transport == tailscale ]]; then
+        # The one path v0.1 documents: Tailscale's own SSH as the account the
+        # raft's ssh rule maps to (root). `--user` overrides it, and OpenSSH
+        # below keeps ssh's own default so the two cannot be confused.
+        local -a ts_target=("${user:-root}@${fqdn:-$short}")
         log=$(mktemp)
         set +e
-        tailscale ssh "${target[@]}" "${remote[@]}" 2>"$log"
+        tailscale ssh "${ts_target[@]}" "${remote[@]}" 2>"$log"
         rc=$?
         set -e
         cat "$log" >&2
