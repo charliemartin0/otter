@@ -150,7 +150,11 @@ join_tailnet() {
     ts_start
 
     local up=tailscale_up_url
-    local -a args=(--hostname="$hostname" --advertise-tags="$tag" --timeout=600s)
+    # --reset: tailscaled keeps the previous flags in its prefs, and `up` refuses
+    # to change settings unless every non-default flag is mentioned again. A
+    # fresh join must not inherit a half-finished one (measured: the untagged
+    # retry below died on that rule after a tag was refused, 2026-12-06).
+    local -a args=(--reset --hostname="$hostname" --advertise-tags="$tag" --timeout=600s)
     local -a ssh_args=()
     # The server also answers SSH through Tailscale's own identity-based path
     # (design D8, amended by #9): the tailnet ACL decides who may log in, so no
