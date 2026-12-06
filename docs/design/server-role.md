@@ -1,0 +1,536 @@
+# The server role: holt (design)
+
+Draft for GitHub #7, milestone v0.1. Design only — no code in this PR, and
+nothing here has been implemented. It builds on the merged spike
+(`spike/dock-podman/`, PR #12) rather than re-deriving it, and stays inside the
+v0.1 boundary: one agent, one server, one client, no ADE picker, VM-only.
+
+Naming (decided): distro **otter**, personal pacman repo `[otter]`, packages
+`otter-*`. The always-on server daemon is **holt** (an otter's den); the worker
+agent containers it keeps alive are **kits** (young otters); the group of hosts
+and clients that hold on to each other over the tailnet is a **raft**.
+
+## Summary
+
+The server role turns an installed otter machine into a home for exactly one
+Capy worker. It is three things layered on each other:
+
+1. A **generic agent layer**, created once by the installer (#6): a dedicated
+   OS user `otter-agent` (uid/gid 1000, non-login), a state root
+   `/var/lib/otter/kits/<kit>/` owned by that user, and rootless Podman
+   available to it. Nothing in this layer knows about Capy.
+2. A **swappable ADE package** `otter-holt`: the systemd unit `holt.service`,
+   the image build context (Containerfile), a small CLI
+   `/usr/bin/otter-holt` (`run`, `pair`, `rebuild`, `doctor`), and one config
+   file `/etc/otter/holt.conf`. Swapping in `otter-tern` later means a
+   different unit + image + CLI package on the *same* layer 1.
+3. A **kit**: the running worker — one container, built at install time from
+   the shipped Containerfile, running `capy dock` non-root as uid 1000 with
+   all mutable state (device pairing, worktrees) in a bind directory that
+   survives reboot, image rebuild and package swap.
+
+The shape is the spike's shape: glibc image, `--userns=keep-id`, binary under
+`/opt/capy`, device identity in `$HOME/.capy/dock` inside mounted state. Two
+deliberate deltas from the spike, both argued below: a **system unit** with
+`User=otter-agent` instead of a user unit, and **bind directories** under
+`/var/lib/otter/kits/` instead of a named podman volume.
+
+The honest headline risks: rootless Podman does not fence the kit's own token
+from the same uid or from root, and the first pairing needs a human with a
+browser; both are designed for, neither is solvable in v0.1.
+
+## What exists on disk after the role is applied
+
+From a fresh otter install (ISO boots → installer #6 applies the server role),
+the machine carries, in addition to a base otter install, a Tailscale join, and
+an admin account:
+
+| Path / object | Owner | What it is | Who creates it |
+| --- | --- | --- | --- |
+| `otter-agent` user, uid/gid 1000 | — | Dedicated non-login account, its own group, no other groups, shell `/usr/bin/nologin`, subuid/subgid range `100000–165535` | installer (#6) |
+| `/var/lib/otter-agent/` | 1000:1000 | `$HOME` of the agent user: Podman image storage and per-user config | installer |
+| `/var/lib/otter/kits/` | root 0755 | Parent of kit state; root-owned so the agent cannot rename its own state root | installer |
+| `/var/lib/otter/kits/kit-1/home/` | 1000:1000, 0700 | The kit's `$HOME/.capy`: device identity (`dock/credential.json`), daemon state, `worktrees/`. Mounted into the container at `/home/capy/.capy` (rw) | installer |
+| `/var/lib/otter/kits/kit-1/src/` | 1000:1000 | Linked clones (`--dir /home/capy/repos`); optional, may be empty | installer |
+| `/var/lib/otter/kits/kit-1/credentials/` | 1000:1000, 0700 | Per-kit host credentials for #8 (e.g. `github-token`, mode 0600). Mounted read-only at `/run/secrets/otter/` | #8's mechanism; directory itself installer |
+| `/usr/bin/otter-holt` | package | CLI: `run` (unit ExecStart wrapper), `pair` (interactive pairing), `rebuild` (rebuild image), `doctor` (health check) | package `otter-holt` |
+| `/usr/lib/systemd/system/holt.service` | package | System unit, `User=otter-agent`, `Restart=always`, enabled | package |
+| `/etc/otter/holt.conf` | package | EnvironmentFile read by the unit: user, kit name, image tag, state paths, optional CPU/memory caps | package (`.pacnew` on edits) |
+| `/usr/share/otter/holt/Containerfile` | package | Image build context (spike's Containerfile, plus `#10`'s research tools when that lands) | package |
+| image `otter-holt:local` | — | Debian glibc image, uid 1000 `capy` user, Dock under `/opt/capy`; built **on the server at install time** as the agent user | built by `otter-holt rebuild` |
+| `/run/otter/holt/status` | runtime | Health marker written by the wrapper: absent = normal; `pairing-needed` = parked | holt at runtime |
+| `/etc/otter/host.conf` | #6 | Per-host record: role, Tailscale name/tag, admin account. #7 only reads it | installer (#6) |
+
+The kit's device identity lives in `kit-1/home/dock/` — the container is its
+own Capy device, exactly as the spike proved (`device_…` id, `credential.json`
+mode 600). The human admin account has uid ≥ 1001 and is the only SSH-capable
+account; `otter-agent` cannot log in at all.
+
+`/etc/otter/holt.conf` defaults:
+
+    OTTER_AGENT_USER=otter-agent
+    OTTER_HOLT_KIT=kit-1
+    OTTER_HOLT_IMAGE=otter-holt:local
+    OTTER_HOLT_STATE=/var/lib/otter/kits/kit-1/home
+    OTTER_HOLT_REPOS=/var/lib/otter/kits/kit-1/src
+    OTTER_HOLT_CREDENTIALS=/var/lib/otter/kits/kit-1/credentials
+    OTTER_HOLT_CPUS=
+    OTTER_HOLT_MEMORY=
+
+The unit (indicative, final wording is implementation's):
+
+    [Unit]
+    Description=Otter holt: keeps a Capy dock kit alive
+    Wants=network-online.target
+    After=network-online.target tailscaled.service
+
+    [Service]
+    User=otter-agent
+    Group=otter-agent
+    EnvironmentFile=/etc/otter/holt.conf
+    Environment=XDG_RUNTIME_DIR=/run/user/%U
+    ExecStartPre=-/usr/bin/podman rm -f kit
+    ExecStart=/usr/bin/otter-holt run
+    ExecStop=/usr/bin/podman stop -t 10 kit
+    Restart=always
+    RestartSec=5
+    TimeoutStartSec=300
+
+    [Install]
+    WantedBy=multi-user.target
+
+## Decisions
+
+Each fork below states the options worth arguing. Small choices are not
+ceremonialised.
+
+### D1 — The agent account: one dedicated, non-login user, pinned to uid 1000
+
+**Options.** A shared login account (how the spike ran: Charlie's own uid, a
+user unit, no dedicated account) vs a dedicated `otter-agent` user. The
+dedicated user is forced by the product: Capy's docs say a shared server needs a
+dedicated account for the dock, the acceptance criteria want `podman ps` to
+show the container as "the agent user", and v0.4's multi-agent future needs a
+uid that is not anyone's login.
+
+**Uid 1000, and why.** `--userns=keep-id` maps the invoking host uid to the
+same uid inside, and the image's non-root account is uid 1000. The spike proved
+the combination works when the host uid *is* 1000; a different host uid shifts
+the image's uid-1000 files into the subordinate range and breaks the
+image-user/volume-ownership match. So: the installer creates `otter-agent`
+first, taking uid/gid 1000, and the admin account afterwards (uid ≥ 1001).
+Podman ≥ 5 also accepts `--userns=keep-id:uid=1000` to keep a non-1000 host uid
+mapped to the image user; that variant is *not* spike-proven and is the
+fallback if Charlie wants uid 1000 for the admin (`omarchy`'s Charlie is
+already uid 1000, so this matters on real hardware in v0.2).
+
+**The rest.** Home `/var/lib/otter-agent` (server machine: not `/home`, nothing
+interactive), subuid/subgid `100000–165535` (required by rootless Podman; must
+not overlap another user's range — installer's job to check), no supplementary
+groups — not wheel, not docker. No password, SSH refused by `nologin`.
+Subcommand `pair` reaches the agent user via `runuser` from root, so the
+account never needs a login.
+
+### D2 — Packaging: base layer in the installer, everything Capy-shaped in `otter-holt`
+
+**Options.** (a) Two packages: a generic `otter-agent` package (sysusers.d,
+dirtree) plus per-ADE packages. (b) One package `otter-holt` plus role glue in
+the installer. (c) Everything in the installer, no package.
+
+**Recommendation: (b).** The generic layer is *system identity* — a UID, a home
+directory, linger, pods of state directories — and pacman's contract is files
+under `/usr` and `/etc`, not user rows in `/etc/passwd`: a package that creates
+a user can never cleanly remove it, and two ADEs would both want to own it.
+That layer belongs to the installer (#6), which already runs as root and
+already owns per-host system state. The ADE package then contains everything
+swappable — unit, Containerfile, CLI, config — and `pacman -Rns otter-holt` +
+`pacman -S otter-tern` is a real, if manual, ADE swap in v0.2+. Option (a)
+builds the abstraction before the second consumer exists; revisit at v0.4
+multi-agent. Option (c) makes updates impossible without running the
+installer again.
+
+What is *not* in the package: the agent user, the state directories, linger,
+`/etc/otter/host.conf` — all installer-owned, because an installed system
+should survive removing the ADE package.
+
+The package ships in `[otter]` like every other distro package. It is **not**
+added to the live profile's `packages.x86_64` — the live environment has no
+use for it; the installer installs it into the target system from the same
+`[otter]` repo (how the repo reaches the installed system is #6's problem).
+
+### D3 — System unit with `User=`, not a user unit with linger (but linger anyway)
+
+**Options.** The spike's shape — a **user unit** in
+`~/.config/systemd/user/` plus `loginctl enable-linger` — is proven to a
+reboot. A **system unit** in `/usr/lib/systemd/system/` with
+`User=otter-agent` matches how servers are normally managed but was not
+exercised by the spike.
+
+**Recommendation: system unit.** Package-owned file (user units live in a home
+directory a package must not touch); `systemctl status holt` and
+`journalctl -u holt` work over plain SSH from the admin account, which is
+exactly the acceptance verification in #7; per-user unit management for a
+`nologin` user otherwise needs `machinectl shell` or
+`runuser -u otter-agent -- systemctl --user`, i.e. the CLI would have to wrap
+everything. Linger is still enabled — rootless Podman behind a system unit
+needs `/run/user/1000` to exist, and linger creates it at boot without a
+login. The wrapper sets `XDG_RUNTIME_DIR=/run/user/%U` explicitly (unit above).
+
+The delta from the spike is one session-directory detail; it is listed as an
+unproven item below and must be verified by the implementation issue. If it
+turns out to fight systemd, the user-unit shape from the spike is the fallback
+and nothing else in this design changes — paths, mapping, config and CLI all
+stay as specified.
+
+### D4 — Kit state: bind directories under `/var/lib/otter/kits/`, not a named volume
+
+**Options.** The spike used a named volume (`capy-dock-home`), which survives
+reboot and rebuild and lives wherever the user's container storage lives. A
+plain bind directory with the same ownership has identical semantics — same
+uid 1000 owner, same contents, same mountpoint inside the container — and the
+spike already bind-mounted its `src` directory, so bind mounts per se are
+proven on this device.
+
+**Recommendation: bind directory.** A stable, root-visible path that #8 can
+drop a token next to, that `otter-holt doctor` can check directly (pairing
+file presence) without shelling into container storage internals, that an
+admin can back up and inspect, and that does not silently depend on where
+Podman keeps volumes. `chown 1000:1000, chmod 0700` per-kit directory; parent
+root-owned (D-table above). The named-volume fallback is a config change
+(`OTTER_HOLT_STATE` naming a volume), so this decision is cheap to reverse.
+
+### D5 — The image: built on the server at install time
+
+**Options.** (a) Build at install from the package's Containerfile.
+(b) Bake the image into the ISO/`[otter]` repo. (c) Pull from a registry.
+
+**Recommendation: build at install.** Against (b): the ISO artifact is already
+~451 MB of a 0.5–2 GB plan allowance — carrying a ~1 GB Debian image makes CI
+storage the binding constraint, and a baked image stales with every Dock
+release. Against (c): there is no registry, no publishing pipeline, and the
+repo is private (publishing the image publicly would be fine — the image holds
+no secrets — but publishing *infrastructure* is v0.2 work). For (a): the
+installed system has network by then anyway (Tailscale just joined), the build
+is one `podman build` as the agent user taking a few minutes, and image rebuilds
+are pairing-neutral, which the spike proved outright (`--no-cache` rebuild, same
+device id, no re-pair).
+
+The Containerfile pins the base image by digest
+(`docker.io/library/debian:bookworm-slim@sha256:…`); the Capy dock installer
+inside floats to current stable (Dock self-updates anyway — the spike's image
+held 0.11.0), recorded as an image label for provenance. Drift in Debian
+packages and Dock version at build time is accepted; trade-off stated in
+Risks.
+
+**Image updates are v0.1-manual:** after a package upgrade changes the
+Containerfile, the admin runs `sudo otter-holt rebuild && sudo systemctl
+restart holt`. Nothing auto-rebuilds. A pacman hook or an image-freshness check
+in the wrapper is v0.2+.
+
+### D6 — Pairing: guided, at install, by a human who is already standing there
+
+Dock's first run needs an interactive terminal and a code approved in Capy's
+web app; the spike proved it refuses to pair otherwise. This cannot be
+automated and the design does not pretend otherwise.
+
+**Options.** Pair inside the installer (it already has a root TTY and the
+human's attention) vs pair later over SSH on first boot.
+
+**Recommendation: pair during the installer's last step, with
+`sudo otter-holt pair` available forever after** for re-pairing. The
+installer already asks interactive questions; this is one more, with a
+skip option. If skipped, the service parks in `pairing-needed` (D7) and the
+console/motd says the one command to run later.
+
+The flow the human actually experiences on a headless server:
+
+```mermaid
+sequenceDiagram
+    participant H as Human at console (installer TTY)
+    participant I as Installer (#6)
+    participant W as otter-holt pair
+    participant D as capy dock (in container, same TTY)
+    participant C as capy.ai on phone/laptop
+
+    I->>H: "Pair the server now? (y/n)"
+    I->>W: run, as root, dropping to otter-agent via runuser
+    W->>H: "Open capy.ai/settings/devices → Pair a device on any device"
+    W->>D: podman run -it ... otter-holt:local dock (same TTY)
+    D->>H: pairing link + QR + code
+    H->>C: type code, check hostname/org/name, approve
+    C-->>D: device approved
+    D->>H: "Paired · Connected" — press Ctrl-C
+    W->>D: podman run ... capy dock status (non-interactive probe)
+    W->>H: "kit-1 paired as <device id>; starting holt.service"
+    W->>W: clear /run/otter/holt/status, systemctl start holt
+```
+
+What the installer must pre-arrange for this to work: agent user, state
+directories, image built (D5), unit enabled, `loginctl enable-linger` done.
+What it must print if skipped: `sudo otter-holt pair` — that is the entire
+recovery story.
+
+**Re-pairing.** Wiped kit state or a device revoked in Capy's settings remove
+the pairing credential the same way, and the stored device id stops
+authenticating. The recovery is identical: run `sudo otter-holt pair`, approve
+a new code, and the kit becomes a *new* device — Capy pairs devices, not
+files. Worktrees from the wiped volume are gone: git history survives in the
+remotes, open thread state does not. The old device should be revoked in
+Capy's device settings; the doctor prints that reminder whenever it sees a
+dead device id.
+
+### D7 — The run gate: park on "pairing needed", restart on crash, never loop
+
+**Options.** The spike's raw unit (`ExecStart=podman run`, `Restart=always`)
+crash-restarts cleanly, but an unpaired dock exits asking for a TTY, so a
+fresh server would burn five restarts per burst into
+`StartLimitBurst` failure — "looping until failed", which is precisely what
+#7's last acceptance item forbids.
+
+**Recommendation: a wrapper gate.** `/usr/bin/otter-holt run` does three
+things before `exec`'ing the podman run: if the pairing credential
+(`$OTTER_HOLT_STATE/dock/credential.json`) is absent, or the previous start
+exited at the pairing prompt, it writes `pairing-needed` to
+`/run/otter/holt/status`, logs one line (`holt: waiting for pairing — run
+'sudo otter-holt pair'`), and exits 0. Exit 0 parks the unit in `inactive`
+(distinct from `failed`, and distinct from admin-stopped, which the admin did
+on purpose and does not want a status marker for); the code never lands in a
+log because dock never gets far enough to print one. Anything non-zero from
+the container still reaches systemd, which restarts after 5 s
+(`Restart=always`), and a genuine rapid crash-loop goes to `failed` by
+systemd's own rate limit within seconds — visible, not spinning.
+
+Denied-vs-crashed detection in detail: file-absence is checked directly on the
+host state directory (possible because D4 made it a plain path). The
+mid-flight revocation case (file exists, Capy says no) is detected by what
+dock prints when it exits; the exact exit behaviour of a revoked-but-credentialed
+dock was **not** exercised by the spike and is listed as an unproven item —
+implementation must observe it once and tune the wrapper's match, or fall back
+to letting systemd's rate limit park the unit with the marker written by a
+`OnFailure` drop-in if the output cannot be recognised.
+
+### D8 — Discovery surface for the client (#9): identity, not addresses
+
+The kit exposes **no listening service** on the tailnet. Capy sessions ride
+Capy's cloud to the device; the tailnet carries only SSH admin and discovery
+(#1's constraint). What the server advertises is therefore pure Tailscale
+metadata, all set by the installer (#6):
+
+- **MagicDNS name**: the host's own hostname (`Otter`) — the same string the
+  container's `--hostname` uses, so the Capy device list and the tailnet show
+  one name.
+- **Tag `tag:raft-server`** (`tailscale up --advertise-tags=tag:raft-server`,
+  auth key permitting): the tag family the raft discovery story uses — a
+  future `tag:raft-client` marks the other side. A client finds servers by
+  querying the tailnet for `tag:raft-server` — no address is ever configured,
+  and a second server in v0.5 needs no client change.
+- **SSH**: standard sshd on the admin account only (key auth, set by #6);
+  `otter-agent` is `nologin`. `tailscale up --ssh` (Tailscale-managed SSH,
+  zero sshd config) is the obvious simplification but is untested here and
+  left as v0.2+.
+
+The server-side health command line for the client story:
+`ssh <magic-dns-name> 'sudo otter-holt doctor'` plus Capy's own device
+online/offline state.
+
+### D9 — Resource limits: config knobs exist, default off
+
+The spike noted Capy reports host hardware for a containerised kit and fences
+nothing: a kit can eat the whole server. The unit's podman run passes
+`--cpus=$OTTER_HOLT_CPUS` and `--memory=$OTTER_HOLT_MEMORY` **only when the
+variables are non-empty**. Default in v0.1: off — a home server exists to be
+used, the spike ran unfenced, and a wrong default is worse than a documented
+switch. This is one of the questions for Charlie below; if the server is
+shared with anything else, he should set them at install.
+
+### D10 — One kit, but the names don't paint us in
+
+v0.1 ships exactly one kit at a fixed path (`kit-1`) and a single
+`holt.service`. The state root is already kit-namespaced
+(`/var/lib/otter/kits/<kit>/`) and the config names the kit, so v0.4's
+multi-agent work is a template unit `holt@<kit>.service` plus per-kit configs —
+no directory scheme change, no migration. Making it a template on day one is
+deferred because it complicates the unit and the pairing UX for a single-agent
+milestone.
+
+## Interfaces handed to the other issues
+
+### To #6 — the installer's server-role step
+
+In order, after the admin account exists:
+
+1. `useradd -u 1000 -U -m -d /var/lib/otter-agent -s /usr/bin/nologin otter-agent`
+   (fail loudly if 1000 is taken; check subuid ranges for collisions),
+   then `usermod -v 100000-165535 -w 100000-165535 otter-agent`,
+   then `loginctl enable-linger otter-agent`.
+2. Create `/var/lib/otter/kits/` (root 0755), then
+   `/var/lib/otter/kits/kit-1/{home,src,credentials}` owned `1000:1000`
+   (`home` and `credentials` 0700).
+3. Install `otter-holt` into the target system from `[otter]`.
+4. Build the image: `otter-holt rebuild` (as the agent user, network required —
+   this belongs after the network/Tailscale step).
+5. `systemctl enable holt.service` in the target.
+6. Offer the guided pairing (D6); on skip, print the one-liner.
+7. Record `role=server`, Tailscale name and `tag:raft-server` in
+   `/etc/otter/host.conf`.
+
+Constraint handed back to #6: don't reorder the admin-account creation after
+the agent's (uid 1000, D1), and Tailscale must be up before step 4.
+
+### To #8 — the credential seam
+
+- Contract: one host directory per kit, `OTTER_HOLT_CREDENTIALS`
+  (`/var/lib/otter/kits/kit-1/credentials/`, 0700, owner 1000:1000). #8 owns
+  *what* lands there and how; holt owns mounting it.
+- The unit mounts that directory **read-only** at `/run/secrets/otter/` in the
+  container. The image wires git/gh to read from there (e.g. `GH_CONFIG_DIR`
+  pointing at the mounted gh hosts file / git credential helper reading the
+  token file) — the exact in-container wiring is #8's to design.
+- Rotation = rewrite the file, `systemctl restart holt`. Nothing else.
+- Optional by contract: no file, or an empty one, and the kit **still starts**,
+  warns, and `otter-holt doctor` (which execs `capy dock doctor` in the
+  container) reports it — that is #8's acceptance path.
+- Never a unit `Environment=` line: the spike proved the container env can be
+  kept clean, and `podman inspect` shows environment to the same user.
+- Model keys never touch the server; they stay in Capy's web app (#8's
+  constraint, restated as the boundary of this seam).
+
+### To #9 — the client's finding surface
+
+Everything the client needs is in D8: MagicDNS name, `tag:raft-server`, sshd to
+the admin account, no other listening service. Nothing about the kit is
+addressable over the tailnet, and Capy sessions do not traverse it.
+
+### To #10 — the research tools
+
+They are image contents: they go in the same Containerfile holt ships. No
+packaging, service or state change in this design when #10 lands — only a
+bigger image label.
+
+## Lifecycle and failure behaviour
+
+```mermaid
+flowchart TD
+    B[boot: multi-user.target] --> G[otter-holt run gate]
+    G -->|credential.json absent| P["write /run/otter/holt/status=pairing-needed\nunit inactive (parked)\ndoctor: run 'sudo otter-holt pair'"]
+    G -->|paired| R[podman run ... capy dock as uid 1000]
+    R -->|exit 0 admin stop| S[unit inactive, no marker]
+    R -->|crash, exit != 0| X[systemd restarts, RestartSec=5]
+    X -->|rapid loop| F["unit failed (StartLimitBurst) — visible, not spinning"]
+    R -->|dock exits at pairing prompt\n(revoked device)| G
+```
+
+| Event | Behaviour | Spike evidence |
+| --- | --- | --- |
+| Boot | unit starts from `multi-user.target`; linger provides `/run/user/1000` without a login | user-unit+linger variant proven through a real reboot; system-unit delta unproven (below) |
+| Dock process killed | container exits non-zero, systemd restarts in 5 s, same state dir, no re-pair | proven (`NRestarts=1`) |
+| Container recreated | state dir mounted at `/home/capy/.capy` re-pairs instantly, same device id | proven |
+| Image rebuilt | pairing and worktrees unaffected | proven (`--no-cache`) |
+| Package upgrade | new Containerfile; admin runs `otter-holt rebuild` + restart; manual by design in v0.1 | restart semantics proven; manual flow new |
+| Volume wiped / device revoked | parked in `pairing-needed`; re-pair creates a *new* device id; doctor prints "revoke the old device" | revocation flow per Capy docs, not spike-proven end to end |
+| Second kit (v0.4) | template unit `holt@<kit>`, new state dir per kit; paths and config already namespaced | not built, deliberately |
+
+**Health/signalling, smallest honest set.** Primary signal: the device's
+online/offline state in Capy (that is what a session cares about). Local:
+`systemctl is-active holt` and the `/run/otter/holt/status` marker;
+`otter-holt doctor` for the full workup (unit state, image present, pairing
+file, `#8` credential present, then in-container `capy dock doctor` — 11 checks
+in the spike). Logs: `journalctl -u holt`, which stays quiet in steady state
+and never contains a pairing code. No push alerting in v0.1 — parked and
+failed states are visible on next login and doctor explains both.
+
+## Open questions (Charlie's to answer)
+
+1. **Admin account uid.** The agent user must take uid/gid 1000 (D1), so the
+   human admin gets uid ≥ 1001 — mildly unusual on a single-user machine where
+   the human is used to being 1000 (and is 1000 on omarchy). Accept, or force
+   the fallback (`--userns=keep-id:uid=1000`, unproven-in-spike variant) and
+   keep the admin at 1000? Recommendation: accept 1000-for-the-agent.
+2. **Agent username.** `otter-agent` is the proposal (generic across ADEs,
+   says what it is). `capy` or a naming-pass name would also work. Cosmetic
+   but permanent — paths, `ps`, Capy device screens. Recommendation:
+   `otter-agent`.
+3. **Resource fencing default.** Off (D9) means a thread can monopolise the
+   server; on with wrong caps means mysterious slow builds. He knows what else
+   this hardware runs. Recommendation: ship off, set at install if shared.
+4. **Image drift.** Building at install floats the Capy download (the
+   "stable" channel) and Debian bookworm packages, pinning only the base digest.
+   Acceptable for v0.1, or pin the Dock install version too and make upgrades
+   deliberate rebuilds? Recommendation: float now (Dock self-updates at any
+   rate), pin in v0.2 if a boot ever breaks on drift.
+
+## Risks and security posture, stated honestly
+
+- **The same-uid limit, verbatim from the spike.** Rootless Podman is not a
+  sandbox against its owner. The kit's pairing credential and the `#8` GitHub
+  token are readable by host uid 1000 (the agent user, which only holt uses)
+  and by root. What the container buys: the token is not in the host
+  environment, not in the host's `~/.capy`, not in logs, and not readable by
+  other OS users. A secret that must be hidden from the owner needs a separate
+  machine, and the agent user is dedicated and non-login, so there is no
+  *other* actor at that uid.
+- **No disk encryption in v0.1.** VM installs; the threat is v0.2 real
+  hardware. Physical/boot access to an always-on home server yields the
+  pairing credential and the GitHub token; both are revocable from Capy's
+  settings and GitHub, and the token is fine-grained, but that is response,
+  not protection. LUKS on the installed system is cleanly #6's to add; the
+  server role only requires that `/var/lib/otter/kits` live on the encrypted
+  root when it exists.
+- **Unfenced kit.** Capy shows host hardware, not container limits; CPU/RAM/
+  disk are unfenced by default (D9) and network egress is unrestricted in
+  v0.1. Threads run with the agent user's permissions inside the container —
+  exactly what a dedicated non-login uid 1000 with nothing else reachable is
+  for.
+- **Root on the host reads everything.** Including kit pairing state and the
+  `#8` token. Treated as trusted here (single-admin server); stated so nobody
+  rediscovers it as a surprise.
+- **Capy cloud dependency** (#1's risk): sessions, device online-ness, and
+  pairing approval all depend on capy.ai. Local restart/recovery behaviour
+  never does.
+- **Image build needs network at install** and pulls a base from `docker.io`
+  and packages from Debian mirrors. Offline installs and hermetic builds are
+  explicitly out of scope for v0.1.
+- **Pairing is a human step.** The design removes every avoidable repetition
+  of it (volume-instead-of-image, rebuild-neutral pairing) but the first pair
+  and every re-pair after a wipe/revocation needs a person with a browser.
+  That is Capy's security design working as intended, not a defect to engineer
+  around.
+
+### What the spike proved vs what implementation must prove
+
+Proven (PR #12, extended by the reboot verification): glibc container, non-root
+uid 1000, `--userns=keep-id`, binary under `/opt/capy` beyond the volume, volume
+state surviving rebuild + recreate + reboot, systemd restart on kill, linger
+boot, env/log hygiene, container-as-own-device, `dock doctor` in-container.
+
+Not proven, and therefore the first verification steps of the implementation
+issue for #7:
+
+1. Rootless Podman under a **system unit** (`User=`, `XDG_RUNTIME_DIR=/run/user/%U`,
+   linger) on this CachyOS base. Fallback: the spike's user unit, unchanged
+   paths.
+2. **Bind-directory state** replacing the named volume (same semantics;
+   spike bind-mounted `src`, but the *pairing* state dir was a volume).
+3. Dock's exact **exit behaviour on a revoked-but-credentialed device**
+   (D7's detection); observe once, tune the wrapper.
+4. **Interactive pairing via `runuser` from a non-login agent account** in the
+   installer's TTY (spike paired from an interactive login shell).
+5. `--userns=keep-id:uid=` availability/behaviour, only if Charlie rejects
+   uid-1000-for-the-agent in open question 1.
+
+## Deferred to v0.2+ (with reasons)
+
+- **Registry-published image** — publishing infra does not exist; build-at-
+  install removes the need.
+- **Disk encryption / LUKS** — VM-only milestone (#1); owned by #6 when real
+  hardware arrives.
+- **Tailscale-managed SSH** — promising, untested here, no v0.1 value over
+  plain sshd.
+- **Multi-kit `holt@<kit>.service` templates** — v0.4 milestone; namespaced
+  paths already (D10).
+- **Automatic image rebuild** (pacman hook or preflight freshness check) —
+  manual is safer while the image is young.
+- **Resource fencing on by default, network egress rules, `/dev/kvm` passthrough
+  for kits that run VMs** — none needed by the v0.1 acceptance list.
+- **Backup/restore of kit state dirs** — the story is "re-pair and reclone";
+  worth revisiting when threads hold irreplaceable local state.
