@@ -37,8 +37,18 @@ Everything after `--` runs on the server instead of opening a shell.
 `auto` prefers **Tailscale SSH** — the peer advertises SSH host keys in
 `tailscale status --json` — and falls back to **OpenSSH** over the tailnet when
 the tailnet policy refuses it, saying so. No key is distributed for the first
-path; the second costs a password or a key on the server's admin account. The
-server's `tailscale up --ssh` (installer) is what advertises the first.
+path; the second costs a password or a key on the server's admin account.
+
+Two things the VMs measured (2026-12-06), both worth knowing before you debug a
+refusal:
+
+- With `tailscale up --ssh` on the server, **tailscaled owns port 22**, so an
+  OpenSSH connection is answered by Tailscale's SSH server and the tailnet's
+  `ssh` rule — not by the local sshd. The fallback therefore only gets through
+  to sshd on a server that does not advertise `--ssh`.
+- That rule's `users:` entry picks the account. A raft granted as `root` answers
+  `tailscale ssh root@<server>` and refuses the local user with
+  `tailnet policy does not permit you to SSH as user "..."`; use `--user root`.
 
 ## When the server is off
 
