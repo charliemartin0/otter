@@ -2,7 +2,7 @@
 
 pkgname=otter-holt
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Otter holt: the Capy dock server role (systemd unit, image build context, CLI)'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -29,5 +29,10 @@ package() {
     install -Dm0755 "$startdir/otter-holt" "$pkgdir/usr/bin/otter-holt"
     install -Dm0644 "$startdir/holt.conf" "$pkgdir/etc/otter/holt.conf"
     install -Dm0644 "$startdir/Containerfile" "$pkgdir/usr/share/otter/holt/Containerfile"
+    # The image's own scripts: the credentials seam's two files are part of the
+    # build context, so `otter-holt rebuild` ships exactly what this package
+    # carries and the Containerfile's COPY has something to copy.
+    install -Dm0755 "$startdir/image/otter-credentials" "$pkgdir/usr/share/otter/holt/otter-credentials"
+    install -Dm0755 "$startdir/image/otter-entrypoint" "$pkgdir/usr/share/otter/holt/otter-entrypoint"
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-holt/README.md"
 }
