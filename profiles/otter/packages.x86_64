@@ -14,6 +14,10 @@ syslinux
 # CachyOS signing key; archlinux-keyring arrives with base.
 cachyos-keyring
 
+# The distro's own packages come from [otter], the file:// repo baked into the
+# image. Built by scripts/build-repo.sh before every ISO build.
+otter-release
+
 less
 nano
 sudo

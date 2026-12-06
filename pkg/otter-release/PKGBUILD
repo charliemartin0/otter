@@ -1,0 +1,41 @@
+# Maintainer: Agent Distro <https://github.com/charliemartin0/agent-distro>
+
+pkgname=otter-release
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter release identity: /etc/os-release for the Otter image'
+arch=('any')
+url='https://github.com/charliemartin0/agent-distro'
+license=('custom')
+
+# This is the distro's own identity file. pkgver is the distro version and is
+# the only place it is written: /etc/os-release is generated from it below, so
+# VERSION_ID cannot drift from the package version. Bumping the distro version
+# is a deliberate pkgver + pkgrel edit; see profiles/otter/README.md.
+#
+# /etc/os-release, not /usr/lib/os-release: os-release consumers (systemd,
+# pacman, `cat /etc/os-release`) read /etc first, and `filesystem` owns
+# /usr/lib/os-release - so this package owns the image's identity without
+# conflicting with a base package.
+
+package() {
+    install -dm0755 "$pkgdir/etc"
+    cat >"$pkgdir/etc/os-release" <<EOF2
+NAME="Otter"
+PRETTY_NAME="Otter ${pkgver} (live)"
+ID=otter
+ID_LIKE="cachyos arch"
+VERSION="${pkgver} (v0.1 live image)"
+VERSION_ID="${pkgver}"
+BUILD_ID=rolling
+ANSI_COLOR="38;2;125;176;255"
+HOME_URL="${url}"
+BUG_REPORT_URL="${url}/issues"
+EOF2
+    chmod 0644 "$pkgdir/etc/os-release"
+
+    # A malformed os-release is worth failing the build over: the version is
+    # the one thing that must not drift from pkgver.
+    grep -qxF 'ID=otter' "$pkgdir/etc/os-release"
+    grep -qxF "VERSION_ID=\"${pkgver}\"" "$pkgdir/etc/os-release"
+}
