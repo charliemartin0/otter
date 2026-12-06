@@ -142,7 +142,9 @@ The distro and its ISO are **otter**, and every layer name follows from that:
 the profile directory, the hostname, the ISO file and volume label
 (`OTTER_<YYYYMM>`), the syslinux/EFI menu entries and `os-release`
 (`NAME`/`PRETTY_NAME` `Otter`) all carry it. The always-on container daemon on
-a server is **barnacle** and the client that talks to it is **plover**; distro
-packages use the `otter-*` namespace (starting with `otter-release`) and the
-personal pacman repo section is `[otter]`. Those names are decided — do not
-rename any of them.
+a server is **holt** (an otter's den) and the worker agents it keeps running
+are **kits** (young otters); the group of hosts and clients holding together
+over the tailnet is a **raft**. Distro packages use the `otter-*` namespace
+(starting with `otter-release`) and the personal pacman repo section is
+`[otter]`. These names are decided — do not rename any of them; the server
+role's names are defined and used in `docs/design/server-role.md`.
