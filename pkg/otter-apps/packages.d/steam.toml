@@ -1,0 +1,11 @@
+# Steam lives in multilib, which CachyOS enables and a plain Arch install does
+# not. `requires` is how the item says so: without it the failure is a pacman
+# "target not found" that reads like a typo instead of a repository to enable.
+name = "steam"
+title = "Steam"
+summary = "Games. Needs the multilib repository enabled in /etc/pacman.conf."
+bundles = ["games"]
+sources = ["repo"]
+repo_packages = ["steam"]
+requires = ["multilib"]
+arch = ["x86_64"]

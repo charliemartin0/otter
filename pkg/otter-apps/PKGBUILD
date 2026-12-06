@@ -1,0 +1,55 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-apps
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Otter applications: the picker and catalog that install a client's daily tools"
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# bash runs it and pacman installs what it picks. git and base-devel are what an
+# AUR item needs, and the AUR source installs them itself; they are optional here
+# because a machine with only repository items never needs them. flatpak is the
+# same shape: a flatpak item installs it, and a machine that cannot is told which
+# items needed it.
+depends=('bash' 'pacman')
+optdepends=(
+    'git: builds AUR items (installed on demand)'
+    'base-devel: builds AUR items (installed on demand)'
+    'flatpak: flatpak items, Discord and Element (installed on demand)'
+)
+
+source=()
+sha256sums=()
+
+build() {
+    # bash only: there is nothing to compile, and a build step that is a no-op is
+    # the wrong place to put a check.
+    :
+}
+
+# A catalog file that does not parse must fail the ISO build, not the first boot
+# of a machine someone is standing in front of. tests/run.sh parses the shipped
+# catalog, expands a bundle, and runs an install pass against stubbed commands.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-apps" "$pkgdir/usr/bin/otter-apps"
+    install -d -m 0755 "$pkgdir/usr/lib/otter-apps"
+    install -m 0644 "$startdir"/lib/otter-apps/*.sh "$pkgdir/usr/lib/otter-apps/"
+
+    install -d -m 0755 "$pkgdir/usr/share/otter/apps/packages.d"
+    install -m 0644 "$startdir"/packages.d/*.toml "$pkgdir/usr/share/otter/apps/packages.d/"
+
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-apps/README.md"
+
+    # The one class of bug a first boot cannot show you: a syntax error after the
+    # machine is installed and the person is waiting.
+    bash -n "$pkgdir/usr/bin/otter-apps"
+    for helper in ui catalog sources; do
+        bash -n "$pkgdir/usr/lib/otter-apps/$helper.sh"
+    done
+}

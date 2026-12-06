@@ -1,0 +1,9 @@
+# Firefox is in Arch's extra repository, signed by the distribution's own key.
+# That is the browser a client starts with, so it is on by default.
+name = "firefox"
+title = "Firefox"
+summary = "The browser, from the distribution's own repository."
+bundles = ["essentials"]
+sources = ["repo"]
+repo_packages = ["firefox"]
+default = true

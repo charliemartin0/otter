@@ -1,0 +1,12 @@
+# Helium is in no distribution repository: the AUR's `helium-browser-bin`
+# repackages upstream's own release build. It is the browser Charlie uses, so it
+# is on by default - and the build breaking is the failure this picker is built
+# to survive.
+name = "helium"
+title = "Helium"
+summary = "A private Chromium browser; the AUR repackages upstream's own build."
+bundles = ["essentials"]
+sources = ["aur"]
+aur_package = "helium-browser-bin"
+arch = ["x86_64", "aarch64"]
+default = true
