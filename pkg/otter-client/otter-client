@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+# otter-client - the client half of an otter raft.
+#
+# Finds a server by its tailnet identity - a MagicDNS name, or the tag
+# tag:raft-server - and opens an SSH session to it. No address is ever
+# configured: discovery reads `tailscale status --json`, so the answer is
+# whatever the tailnet says right now, and a second server needs no change
+# here.
+#
+# Design: docs/design/client-role.md, and D8 in docs/design/server-role.md.
+set -euo pipefail
+
+prog=otter-client
+version=0.1.0
+
+HOST_CONF=${OTTER_HOST_CONF:-/etc/otter/host.conf}
+FALLBACK_SERVERS_TAG=tag:raft-server
+DEFAULT_CONNECT_TIMEOUT=10
+
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+usage() {
+    cat <<'EOF'
+usage: otter-client <command> [options]
+
+An otter client finds its server by tailnet identity, never by address.
+
+  find [--name HOST] [--tag TAG] [--json]
+        List the tailnet members that carry TAG (default: this host's
+        OTTER_RAFT_SERVERS_TAG, or tag:raft-server), or the one HOST names.
+        No options: the servers, by tag.
+
+  ssh [HOST] [options] [-- COMMAND...]
+        Open a session on HOST, or on the server that carries the tag when
+        HOST is omitted. COMMAND runs there instead of a shell.
+        --tag TAG             discover by tag instead of by name
+        --user, -l USER       ask for USER (Tailscale SSH defaults to root, the account
+                              the raft's ssh rule maps to; OpenSSH defaults to ssh's own)
+        --transport MODE      auto (default), openssh, or tailscale
+        --timeout SECONDS     connection timeout (default 10)
+        --batch               BatchMode=yes: never prompt (needs a key)
+        --tty, -t             allocate a terminal on the remote side
+
+  doctor
+        This machine's client workup: host.conf, the tailnet, the servers it
+        can see, and a bounded SSH probe of the one it would use.
+
+  version | help
+
+A server that is offline in the tailnet is reported as offline and nothing is
+dialled; an SSH connection that does get dialled is bounded by ConnectTimeout
+and the ServerAlive keepalives in /etc/ssh/ssh_config.d/50-otter.conf.
+
+Sessions (a Capy browser or app window) do not run on this machine and are not
+routed over the tailnet: open Capy against the server's kit. This machine's job
+is the reachability you can test from a console.
+EOF
+}
+
+# This host's own record, as the installer wrote it. Missing is not fatal: the
+# defaults are the design's convention, and a hand-built client still works.
+host_conf() {
+    local key=$1 line
+    [[ -r $HOST_CONF ]] || return 0
+    line=$(sed -nE "s/^${key}=\"?([^\"]*)\"?[[:space:]]*$/\1/p" "$HOST_CONF" | tail -n1)
+    printf '%s' "$line"
+}
+
+servers_tag() {
+    local tag
+    tag=$(host_conf OTTER_RAFT_SERVERS_TAG)
+    printf '%s' "${tag:-$FALLBACK_SERVERS_TAG}"
+}
+
+# The tailnet as tailscaled sees it. OTTER_CLIENT_STATUS points this at a saved
+# `tailscale status --json` document, which is how the parsing below is tested
+# without a tailnet; nothing else uses it.
+status_json() {
+    local out
+    if [[ -n ${OTTER_CLIENT_STATUS:-} ]]; then
+        [[ -r $OTTER_CLIENT_STATUS ]] || die "OTTER_CLIENT_STATUS=$OTTER_CLIENT_STATUS is not readable"
+        cat -- "$OTTER_CLIENT_STATUS"
+        return 0
+    fi
+    command -v tailscale >/dev/null 2>&1 ||
+        die "tailscale is not installed: this machine cannot see a tailnet"
+    if ! out=$(tailscale status --json 2>&1); then
+        case $out in
+            *"failed to connect to local tailscaled"* | *"connection refused"*)
+                die "tailscaled is not running (systemctl status tailscaled)"
+                ;;
+            *)
+                die "tailscale status failed: ${out//$'\n'/ }"
+                ;;
+        esac
+    fi
+    printf '%s' "$out"
+}
+
+# The peer list as tab-separated rows, sorted by name:
+#   fqdn <TAB> short name <TAB> online <TAB> tailscale-ssh <TAB> tags <TAB> last seen
+peers_tsv() {
+    status_json | jq -r '
+        [ (.Peer // {})[] ]
+        | map({
+            name: ((.DNSName // "") | sub("\\.$"; "")),
+            short: (.HostName // ""),
+            online: (.Online // false),
+            ssh: (((.SSH_HostKeys // .sshHostKeys // []) | length) > 0),
+            tags: ((.Tags // []) | join(",")),
+            seen: (.LastSeen // "")
+          })
+        | sort_by(.name)
+        | .[]
+        | [.name, .short, (.online | tostring), (.ssh | tostring), .tags, .seen]
+        | @tsv'
+}
+
+# filter_peers <name> <tag> on peers_tsv: a row matches when its short name,
+# its FQDN, or the FQDN's first label equals NAME (case-insensitively), and,
+# when TAG is set, when the row carries it.
+filter_peers() {
+    local name=${1,,} tag=${2,,}
+    name=${name%.}
+    awk -F'\t' -v n="$name" -v t="$tag" '
+        {
+            if (n != "") {
+                s = tolower($2); f = tolower($1)
+                if (s != n && f != n && index(f, n ".") != 1) next
+            }
+            if (t != "") {
+                k = split(tolower($5), tags, ","); found = 0
+                for (i = 1; i <= k; i++) if (tags[i] == t) found = 1
+                if (!found) next
+            }
+            print
+        }'
+}
+
+# The rows this invocation is about, or a failure that lists what the tailnet
+# does have, so a wrong tag is a one-line diagnosis instead of a mystery.
+resolve_rows() {
+    local name=$1 tag=$2 tsv rows
+    tsv=$(peers_tsv)
+    rows=
+    if [[ -n $tsv ]]; then
+        rows=$(printf '%s\n' "$tsv" | filter_peers "$name" "$tag")
+    fi
+    if [[ -z $rows ]]; then
+        local what=
+        if [[ -n $name ]]; then what="host '$name'"; fi
+        if [[ -n $tag ]]; then what="${what:+$what }tag $tag"; fi
+        printf '%s: nothing in the tailnet matches %s. Members this machine can see:\n' \
+            "$prog" "$what" >&2
+        if [[ -n $tsv ]]; then
+            printf '%s\n' "$tsv" |
+                awk -F'\t' '{ printf "  %-38s %s%s\n", $1, ($3 == "true" ? "online" : "offline"), ($5 == "" ? "" : "  [" $5 "]") }' >&2
+        else
+            printf '  (none: is any machine on the tailnet besides this one?)\n' >&2
+        fi
+        exit 2
+    fi
+    printf '%s\n' "$rows"
+}
+
+online_rows() {
+    awk -F'\t' '$3 == "true"'
+}
+
+row_field() {
+    local row=$1 n=$2
+    printf '%s' "$row" | cut -f"$n"
+}
+
+cmd_find() {
+    local name='' tag='' json=0 tsv rows
+    while (($#)); do
+        case $1 in
+            --name) name=${2:-}; shift 2 || shift ;;
+            --name=*) name=${1#*=}; shift ;;
+            --tag) tag=${2:-}; shift 2 || shift ;;
+            --tag=*) tag=${1#*=}; shift ;;
+            --json) json=1; shift ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "find: unknown argument '$1'" ;;
+        esac
+    done
+    [[ -n $tag || -n $name ]] || tag=$(servers_tag)
+
+    rows=$(resolve_rows "$name" "$tag")
+    tsv=$(printf '%s\n' "$rows" | sort -t $'\t' -k1,1)
+
+    if ((json)); then
+        printf '%s\n' "$tsv" | jq -R -s '
+            split("\n") | map(select(length > 0)) | map(split("\t"))
+            | map({
+                name: .[0],
+                host: .[1],
+                online: (.[2] == "true"),
+                tailscale_ssh: (.[3] == "true"),
+                tags: ((.[4] // "") | split(",") | map(select(length > 0)))
+              })'
+        return 0
+    fi
+
+    printf '%-38s %-8s %-10s %s\n' HOST STATE SSH TAGS
+    printf '%s\n' "$tsv" |
+        awk -F'\t' '{ printf "%-38s %-8s %-10s %s\n", $1, ($3 == "true" ? "online" : "offline"), ($4 == "true" ? "tailscale" : "openssh"), ($5 == "" ? "-" : $5) }'
+}
+
+cmd_ssh() {
+    local name='' tag='' user='' transport=auto timeout=$DEFAULT_CONNECT_TIMEOUT
+    local batch=0 tty=0 rows row chosen online_flag ssh_flag log rc
+    local -a remote=()
+
+    while (($#)); do
+        case $1 in
+            --name) name=${2:-}; shift 2 || shift ;;
+            --name=*) name=${1#*=}; shift ;;
+            --tag) tag=${2:-}; shift 2 || shift ;;
+            --tag=*) tag=${1#*=}; shift ;;
+            --user | -l) user=${2:-}; shift 2 || shift ;;
+            --user=*) user=${1#*=}; shift ;;
+            --transport) transport=${2:-}; shift 2 || shift ;;
+            --transport=*) transport=${1#*=}; shift ;;
+            --timeout) timeout=${2:-}; shift 2 || shift ;;
+            --timeout=*) timeout=${1#*=}; shift ;;
+            --batch) batch=1; shift ;;
+            --tty | -t) tty=1; shift ;;
+            --) shift; remote=("$@"); break ;;
+            -h | --help) usage; exit 0 ;;
+            -*) die "ssh: unknown option '$1' (a command for the server goes after --)" ;;
+            *) name=$1; shift ;;
+        esac
+    done
+
+    case $transport in
+        auto | openssh | tailscale) ;;
+        *) die "ssh: --transport must be auto, openssh or tailscale" ;;
+    esac
+    [[ -n $name || -n $tag ]] || tag=$(servers_tag)
+
+    rows=$(resolve_rows "$name" "$tag")
+    # Prefer a server that is up. A single tagged server is the v0.1 case; with
+    # several, the first online one by name is used and said out loud.
+    if online_flag=$(printf '%s\n' "$rows" | online_rows); [[ -n $online_flag ]]; then
+        chosen=$(printf '%s\n' "$online_flag" | head -n1)
+        if [[ $(printf '%s\n' "$rows" | wc -l) -gt 1 ]]; then
+            warn "the tailnet carries $(printf '%s\n' "$rows" | wc -l) members matching; using $(row_field "$chosen" 1)"
+        fi
+    else
+        chosen=$(printf '%s\n' "$rows" | head -n1)
+        printf '%s: %s is offline in the tailnet, so nothing was dialled.\n' \
+            "$prog" "$(row_field "$chosen" 1)" >&2
+        if [[ -n $(row_field "$chosen" 6) ]]; then
+            printf '  last seen %s\n' "$(row_field "$chosen" 6)" >&2
+        fi
+        printf '  Bring the server up and try again, or discover what else is there: %s find\n' "$prog" >&2
+        exit 255
+    fi
+
+    local fqdn short
+    fqdn=$(row_field "$chosen" 1)
+    short=$(row_field "$chosen" 2)
+    ssh_flag=$(row_field "$chosen" 4)
+
+    if [[ $transport == auto ]]; then
+        if [[ $ssh_flag == true ]]; then
+            transport=tailscale
+        else
+            transport=openssh
+        fi
+    fi
+
+    if [[ $transport == tailscale ]]; then
+        # The one path v0.1 documents: Tailscale's own SSH as the account the
+        # raft's ssh rule maps to (root). `--user` overrides it, and OpenSSH
+        # below keeps ssh's own default so the two cannot be confused.
+        local -a ts_target=("${user:-root}@${fqdn:-$short}")
+        log=$(mktemp)
+        set +e
+        tailscale ssh "${ts_target[@]}" "${remote[@]}" 2>"$log"
+        rc=$?
+        set -e
+        cat "$log" >&2
+        if ((rc != 0)) && grep -qiE 'policy|permit|host key|not support|unsupported' "$log"; then
+            warn "Tailscale SSH cannot be used here; falling back to OpenSSH over the tailnet"
+            transport=openssh
+        elif ((rc != 0)); then
+            rm -f -- "$log"
+            exit "$rc"
+        else
+            rm -f -- "$log"
+            return 0
+        fi
+        rm -f -- "$log"
+    fi
+
+    local -a opts=(
+        -o "ConnectTimeout=$timeout"
+        -o "ConnectionAttempts=1"
+        -o "ServerAliveInterval=15"
+        -o "ServerAliveCountMax=3"
+    )
+    if ((batch)); then opts+=(-o BatchMode=yes); fi
+    if ((tty)); then opts+=(-t); fi
+    if [[ -n $user ]]; then opts+=(-l "$user"); fi
+
+    exec ssh "${opts[@]}" "${fqdn:-$short}" "${remote[@]}"
+}
+
+# A probe that never prompts and always ends: successful means the admin account
+# takes this machine's key, "Permission denied" means the host is there and
+# wants a password, anything else is classified as unreachable.
+probe_ssh() {
+    local host=$1 tailscale_ssh=$2 out rc line
+    # The transport `ssh` would use: Tailscale's own SSH when the peer
+    # advertises it, OpenSSH otherwise. A policy refusal is not a failure - it
+    # is the fallback, and doctor says what that fallback found.
+    if [[ $tailscale_ssh == true ]]; then
+        set +e
+        out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) tailscale ssh "$host" true 2>&1)
+        rc=$?
+        set -e
+        line=${out%%$'\n'*}
+        if ((rc == 0)); then
+            printf 'reachable, tailscale ssh'
+            return 0
+        fi
+        if [[ $out != *policy* && $out != *permit* ]]; then
+            printf 'unreachable over tailscale ssh: %s' "${line:-exit $rc}"
+            return 0
+        fi
+    fi
+    set +e
+    out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) \
+        ssh -o BatchMode=yes -o ConnectTimeout="$DEFAULT_CONNECT_TIMEOUT" \
+        -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "$host" true 2>&1)
+    rc=$?
+    set -e
+    line=${out%%$'\n'*}
+    # Always returns 0: doctor reports the classification, it does not fail on
+    # an unreachable server (that is what the line is for).
+    if ((rc == 0)); then
+        printf 'reachable, key authentication'
+    elif [[ $out == *"Permission denied"* || $out == *"publickey,password"* ]]; then
+        printf 'reachable, wants a password (or a key)'
+    elif [[ $out == *"Connection refused"* ]]; then
+        printf 'reachable, but sshd refused the connection'
+    elif ((rc == 124)); then
+        printf 'unreachable: no answer within %ds' "$DEFAULT_CONNECT_TIMEOUT"
+    else
+        printf 'unreachable: %s' "${line:-no answer}"
+    fi
+    return 0
+}
+
+cmd_doctor() {
+    local json state self rows chosen fqdn probe tag
+    tag=$(servers_tag)
+
+    info "otter client on $(hostname 2>/dev/null || uname -n)"
+    info ""
+    info "host.conf     $HOST_CONF"
+    if [[ -r $HOST_CONF ]]; then
+        local role tname joined
+        role=$(host_conf OTTER_ROLE)
+        tname=$(host_conf OTTER_TAILSCALE_NAME)
+        joined=$(host_conf OTTER_TAILSCALE_JOINED)
+        printf '  %-22s %s\n' role "${role:-?}"
+        printf '  %-22s %s\n' tailnet-name "${tname:-?}"
+        printf '  %-22s %s\n' joined "${joined:-?}"
+        printf '  %-22s %s\n' servers-tag "$tag"
+    else
+        printf '  %s\n' "missing (this machine was not installed as an otter client)"
+    fi
+
+    info ""
+    json=$(status_json)
+    state=$(printf '%s' "$json" | jq -r '.BackendState // "unknown"')
+    self=$(printf '%s' "$json" | jq -r '(.Self.DNSName // "") | sub("\\.$"; "")')
+    printf '  %-22s %s\n' tailscale "$state${self:+ ($self)}"
+    if [[ $state != Running ]]; then
+        info ""
+        info "Not on a tailnet: nothing below can be resolved. Join it with:  sudo tailscale up"
+        return 1
+    fi
+
+    local tsv
+    tsv=$(peers_tsv)
+    if [[ -z $tsv ]]; then
+        info "  tailnet members        none besides this machine"
+        return 1
+    fi
+    info ""
+    info "servers: $tag"
+    if rows=$(printf '%s\n' "$tsv" | filter_peers "" "$tag"); [[ -z ${rows:-} ]]; then
+        info "  none. The tailnet has:"
+        printf '%s\n' "$tsv" |
+            awk -F'\t' '{ printf "    %-38s %s%s\n", $1, ($3 == "true" ? "online" : "offline"), ($5 == "" ? "" : "  [" $5 "]") }'
+        return 1
+    fi
+    printf '%s\n' "$rows" |
+        awk -F'\t' '{ printf "  %-38s %-8s %s\n", $1, ($3 == "true" ? "online" : "offline"), ($4 == "true" ? "tailscale-ssh" : "openssh") }'
+
+    info ""
+    chosen=$(printf '%s\n' "$rows" | online_rows | head -n1)
+    if [[ -z $chosen ]]; then
+        info "SSH            every member carrying $tag is offline in the tailnet; nothing dialled"
+        return 1
+    fi
+    fqdn=$(row_field "$chosen" 1)
+    info "SSH            $fqdn"
+    probe=$(probe_ssh "$fqdn" "$(row_field "$chosen" 4)")
+    printf '  %-12s %s\n' "" "$probe"
+    case $probe in
+        *"wants a password"*)
+            printf '  %-12s %s\n' "" "run: $prog ssh $fqdn   (it will ask for the admin password)"
+            ;;
+        *"key authentication"*)
+            printf '  %-12s %s\n' "" "run: $prog ssh $fqdn"
+            ;;
+        *"tailscale ssh"*)
+            printf '  %-12s %s\n' "" "run: $prog ssh $fqdn   (Tailscale SSH, no key)"
+            ;;
+    esac
+
+    info ""
+    info "sessions: Capy sessions run in Capy's cloud against the server's kit, not on"
+    info "          this machine and not over the tailnet. From any machine with a"
+    info "          browser, open Capy and pick that device. This console's job is the"
+    info "          reachability above; pairing it is a human's (#7, credentials #8)."
+}
+
+main() {
+    local cmd=${1:-help}
+    (($#)) && shift
+    case $cmd in
+        find) cmd_find "$@" ;;
+        ssh) cmd_ssh "$@" ;;
+        doctor) cmd_doctor ;;
+        version | --version) printf '%s %s\n' "$prog" "$version" ;;
+        help | -h | --help) usage ;;
+        *) die "unknown command '$cmd' (try: $prog help)" ;;
+    esac
+}
+
+main "$@"

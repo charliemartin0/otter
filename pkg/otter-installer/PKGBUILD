@@ -43,7 +43,6 @@ package() {
     install -Dm0644 "$startdir/files/20-wired.network" "$pkgdir/usr/share/otter/installer/20-wired.network"
     install -Dm0644 "$startdir/files/mkinitcpio.conf" "$pkgdir/usr/share/otter/installer/mkinitcpio.conf"
     install -Dm0644 "$startdir/files/sshd-otter.conf" "$pkgdir/usr/share/otter/installer/sshd-otter.conf"
-    install -Dm0644 "$startdir/files/client-role.md" "$pkgdir/usr/share/otter/installer/client-role.md"
 
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-installer/README.md"
 

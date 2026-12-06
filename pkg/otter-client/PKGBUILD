@@ -1,0 +1,42 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-client
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter client: find a server by tailnet identity and SSH to it'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# jq reads `tailscale status --json`; openssh is the transport that predates
+# Tailscale SSH and the one that still works when the tailnet policy does not
+# grant it. tailscale is not a hard dependency of the CLI (it reports its
+# absence in words), but a client without it cannot discover anything.
+depends=('bash' 'jq' 'openssh')
+optdepends=('tailscale: the tailnet this client discovers servers on')
+
+# Nothing here is machine configuration: the CLI carries no host name, no
+# address and no key, and every value it needs comes from the tailnet at run
+# time or from /etc/otter/host.conf (installer-owned, design D2).
+#
+# /etc/ssh/ssh_config.d/50-otter.conf sets the timeouts that make an unreachable
+# server fail in seconds instead of hanging on a TCP connection Tailscale has
+# already accepted. It has no backup=(): it is policy, not user configuration,
+# and an upgrade should replace it rather than leave a .pacnew nobody reads.
+
+# makepkg runs check() on every build, and scripts/build-repo.sh (which CI's ISO
+# build calls) is a makepkg per package: the resolution rules and the transport
+# choice are checked against a saved status document on every build, with ssh
+# and tailscale stubbed. No tailnet, no network, no root.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-client" "$pkgdir/usr/bin/otter-client"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-client/README.md"
+    install -Dm0644 "$startdir/files/50-otter.conf" \
+        "$pkgdir/etc/ssh/ssh_config.d/50-otter.conf"
+
+    bash -n "$pkgdir/usr/bin/otter-client"
+}

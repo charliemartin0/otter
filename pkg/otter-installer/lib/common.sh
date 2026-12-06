@@ -45,11 +45,25 @@ ask() {
     REPLY=${answer:-$default}
 }
 
-# ask_secret <prompt> -> REPLY; never echoed, never logged
+# ask_secret <prompt> -> REPLY; never echoed, never logged.
+#
+# Echo goes off *before* the prompt is printed. `read -s` turns it off when it
+# starts reading, which leaves a window in which bytes already on the line are
+# echoed by the tty: an auth key typed at a serial console reached the
+# transcript that way (measured in a VM, 2026-12-06).
 ask_secret() {
-    local prompt=$1 answer=
+    local prompt=$1 answer='' tty_off=0
+    if [[ -t 0 ]] && stty -echo 2>/dev/null; then
+        tty_off=1
+    fi
     printf '%s' "$prompt" >&2
-    IFS= read -rs answer || die "input ended before the question was answered"
+    if ! IFS= read -rs answer; then
+        if ((tty_off)); then stty echo 2>/dev/null; fi
+        die "input ended before the question was answered"
+    fi
+    if ((tty_off)); then
+        stty echo 2>/dev/null
+    fi
     printf '\n' >&2
     REPLY=$answer
 }
