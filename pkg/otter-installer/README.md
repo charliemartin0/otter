@@ -52,8 +52,9 @@ Auth is one of two things, and neither is ever stored in a file:
 
 - an auth key pasted at the prompt (hidden input) or supplied in the
   `TAILSCALE_AUTHKEY` environment variable. It reaches `tailscaled` as a command
-  argument, is never echoed, and any key-shaped text in Tailscale's output is
-  redacted before it is printed;
+  argument, is never echoed, and key-shaped text in Tailscale's output is
+  redacted before it is printed: `tskey-…` tokens and the key identifier
+  Tailscale names in `backend error: invalid key: API key <id> not valid`;
 - no key: `tailscale up` prints a login URL, which the person at the console
   opens on any device to approve this machine.
 
