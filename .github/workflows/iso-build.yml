@@ -2,16 +2,20 @@ name: ISO build
 
 # Rebuilds the live ISO from a clean checkout on every push to main, on every
 # pull request, and once a day. It doubles as the drift alarm for the pinned
-# CachyOS and Arch packages in profiles/otter/packages.x86_64: when a repo
-# bump removes a pinned version, the run fails naming the pin, and nothing is
+# CachyOS and Arch packages in profiles/otter/packages.x86_64: when a repo bump
+# removes a pinned version, the run fails naming the pin, and nothing is
 # uploaded.
+#
+# Only a push to main and a manual dispatch keep the ISO. Pull request and
+# scheduled runs exist to prove the build and catch drift, and an ISO is 451 MB
+# of real storage on a private repo, so they upload nothing.
 #
 # Why a container: mkarchiso is an Arch tool and does not exist on
 # ubuntu-latest, so the job runs Arch's own image and calls the unchanged
-# scripts/build-iso.sh. The container is privileged only for the mounts
-# pacstrap makes inside the new rootfs (/proc, /sys, /dev, /run): a rootless
-# build as a user does the same mounts through mkarchiso's own user namespace,
-# which a stock container does not grant. Nothing else needs privilege.
+# scripts/build-iso.sh. The container is privileged for the mounts pacstrap
+# makes inside the new rootfs (/proc, /sys, /dev, /run); the build runs as an
+# ordinary user because makepkg refuses to run as root and the ISO build now
+# builds the distro's own packages first.
 
 on:
   push:
@@ -32,6 +36,8 @@ concurrency:
 
 permissions:
   contents: read
+  # Deleting the artifacts this workflow no longer needs.
+  actions: write
 
 env:
   REMEDY: >-
@@ -59,8 +65,11 @@ jobs:
         run: |
           set -euo pipefail
           pacman -Syu --noconfirm
+          # base-devel brings makepkg's helpers (fakeroot, debugedit), which the
+          # distro's own packages are built with.
           pacman -S --noconfirm --needed \
-            archiso squashfs-tools libisoburn mtools dosfstools zstd
+            archiso squashfs-tools libisoburn mtools dosfstools zstd \
+            base-devel fakeroot curl jq
           # mkarchiso verifies the [cachyos] packages against the build host's
           # keyring, so the CachyOS signing key has to be trusted in here.
           pacman-key --init
@@ -86,6 +95,21 @@ jobs:
             exit 1
           fi
 
+      - name: Prepare the unprivileged build user
+        run: |
+          set -euo pipefail
+          # makepkg refuses to run as root, so the build runs as an ordinary
+          # user, as it does on a CachyOS host. mkarchiso and pacstrap then make
+          # their own user namespace for the pacstrap mounts, which needs a
+          # subuid range and newuidmap (from shadow, already installed).
+          useradd -m -u 1000 builder
+          echo 'builder:100000:65536' >>/etc/subuid
+          echo 'builder:100000:65536' >>/etc/subgid
+          # Only if a future PKGBUILD declares makedepends: makepkg -s installs
+          # them through sudo, inside this throwaway container.
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
       - name: Check package pins against the repos
         run: .github/scripts/check-pins.sh
 
@@ -94,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           start=$(date +%s)
-          scripts/build-iso.sh 2>&1 | tee build.log
+          runuser -u builder -- env HOME=/home/builder bash scripts/build-iso.sh 2>&1 | tee build.log
           echo "$(( $(date +%s) - start ))" > .build-seconds
 
       - name: Report a failed build
@@ -171,8 +195,38 @@ jobs:
             echo "mkarchiso: $(pacman -Q archiso | awk '{ print $2 }')"
           } > out/BUILD-INFO.txt
 
+      - name: Prune older ISO artifacts
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Every ISO this workflow has uploaded, including the ones named after
+          # the distro's earlier name.
+          ARTIFACT_PREFIX: '(otter|agentos)-iso'
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts"
+          # The account keeps one ISO. Every artifact this workflow uploaded
+          # before this run goes now, and the upload below replaces it, so at
+          # rest there is exactly one 451 MB artifact instead of a stack. The
+          # name pattern is the artifact naming this workflow uses, so nothing
+          # another workflow uploaded is touched.
+          ids=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                   -H 'Accept: application/vnd.github+json' \
+                   "$api?per_page=100" \
+                 | jq -r --arg pattern "${ARTIFACT_PREFIX}-[0-9a-f]{7,40}$" \
+                     '.artifacts[] | select(.name | test($pattern)) | .id')
+          for id in $ids; do
+            curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" \
+              -o /dev/null
+            echo "pruned artifact $id"
+          done
+          echo "pruned $(wc -w <<<"${ids:-}") artifact(s)"
+
       - name: Upload the ISO
         id: upload
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: otter-iso-${{ github.sha }}
@@ -182,7 +236,9 @@ jobs:
             out/SHA256SUMS
             out/BUILD-INFO.txt
           if-no-files-found: error
-          retention-days: 14
+          # One ISO is kept at rest by the prune step; two days is only the
+          # backstop for a run that is abandoned.
+          retention-days: 2
           # The ISO is already compressed; store it instead of re-deflating it.
           compression-level: 0
 
@@ -190,6 +246,7 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
+          UPLOADS: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
           ARTIFACT: otter-iso-${{ github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -213,6 +270,10 @@ jobs:
               echo "| sha256 | \`$(awk -F': ' '/^sha256:/ { print $2 }' out/BUILD-INFO.txt)\` |"
             fi
             if [[ $JOB_STATUS == success ]]; then
-              echo "| artifact | \`$ARTIFACT\` (retained 14 days) |"
+              if [[ $UPLOADS == true ]]; then
+                echo "| artifact | \`$ARTIFACT\` (kept as the only one, 2-day backstop) |"
+              else
+                echo "| artifact | none — pull request and scheduled runs prove the build and upload nothing |"
+              fi
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"

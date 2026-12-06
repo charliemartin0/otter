@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Preflight for the ISO build: every `package=version` pin in
-# profiles/otter/packages.x86_64 must still resolve against the repos the
+# profiles/otter/packages.x86_64 must still resolve against the remote repos the
 # profile builds from.
 #
 # CachyOS and Arch are rolling, so a repo bump deletes the pinned version. Run
 # on its own this turns that into a one-minute failure that names the pin and
 # the version the repo carries now, instead of a `target not found` buried in a
-# twenty-minute pacstrap log. Runs inside the build container, as root.
+# pacstrap log.
+#
+# Repos served from a local file:// path are left out. The distro's own [otter]
+# repo is built by scripts/build-repo.sh as part of the ISO build, so on a clean
+# checkout it does not exist yet; it cannot drift, and its absence must not hide
+# the CachyOS and Arch pins this script exists to check. A broken local repo
+# fails the build itself, loudly.
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -23,36 +29,52 @@ remedy=${remedy//<profile>/$profile_dir}
 
 mkdir -p -- "$work_dir"
 
-# Same rewriting scripts/build-iso.sh does: the mirrorlists live in the profile,
-# not at /etc/pacman.d on the build host.
+# Same rewriting scripts/build-iso.sh does for the build host: the mirrorlists
+# live in the profile, not at /etc/pacman.d here.
 conf=$work_dir/pacman-build.conf
+# Comments are stripped and a repo served from a local file:// path is left out
+# with its whole section, so what pacman reads here is only remote repos.
 sed "s|^Include = /etc/pacman.d/|Include = ${repo_root}/${profile_dir}/airootfs/etc/pacman.d/|" \
-    "$profile_dir/airootfs/etc/pacman.conf" >"$conf"
-if ! pacman-conf --config "$conf" >/dev/null; then
+    "$profile_dir/airootfs/etc/pacman.conf" \
+    | awk '
+        function flush() { if (buffer != "" && !local) printf "%s", buffer; buffer = ""; local = 0 }
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+        /^\[/ { flush(); buffer = $0 "\n"; next }
+        { if (buffer == "") { print; next }
+          buffer = buffer $0 "\n"
+          if ($0 ~ /^Server *= *file:\/\//) local = 1 }
+        END { flush() }
+    ' >"$conf"
+mapfile -t repos < <(pacman-conf --config "$conf" --repo-list || true)
+if (( ${#repos[@]} == 0 )); then
     echo "::error title=pacman.conf::cannot parse the generated pacman.conf ($conf)"
     exit 1
 fi
+printf 'check-pins: remote repos: %s\n' "${repos[*]}"
 
 if ! pacman -Sy --config "$conf" --noconfirm >"$work_dir/sync.log" 2>&1; then
     {
         echo '## ISO build blocked: repo sync failed'
         echo
-        echo 'The build could not read the CachyOS/Arch package databases. Last lines of `pacman -Sy`:'
+        echo 'The build could not read the remote package databases. Last lines of `pacman -Sy`:'
         echo
         echo '```'
         tail -n 20 "$work_dir/sync.log"
         echo '```'
     } | tee -a "$summary"
-    echo "::error title=Repo sync::pacman -Sy against the profile's repos failed; see the job summary"
+    echo "::error title=Repo sync::pacman -Sy against the profile's remote repos failed; see the job summary"
     exit 1
 fi
 
 mapfile -t packages < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$profile_dir/packages.x86_64")
 
 problems=()
+pins=()
 table_rows=()
 for spec in "${packages[@]}"; do
     [[ $spec == *=* ]] || continue
+    pins+=("$spec")
     name=${spec%%=*}
     want=${spec#*=}
     # pacman -Si prints one block per repo, highest priority first; the first
@@ -61,7 +83,7 @@ for spec in "${packages[@]}"; do
     have=$(awk -F': ' '/^Version/ { print $2; exit }' <<<"$info")
     repo=$(awk -F': ' '/^Repository/ { print $2; exit }' <<<"$info")
     if [[ -z $have ]]; then
-        problems+=("$name is pinned to $want but is in no repo the profile configures")
+        problems+=("$name is pinned to $want but is in no remote repo the profile configures")
         table_rows+=("| $name | $want | missing | pin broken |")
     elif [[ $have != "$want" ]]; then
         problems+=("$name is pinned to $want but [$repo] now carries $have")
@@ -72,16 +94,16 @@ for spec in "${packages[@]}"; do
     fi
 done
 
-# Only worth resolving the whole list when each pin still exists: a broken pin
-# already explains the failure.
-if (( ${#problems[@]} == 0 )); then
-    if ! pacman -S --print --print-format '%n %v' --config "$conf" -- "${packages[@]}" \
+# Resolving the pins as pacman would catches a dependency the repos broke
+# underneath them, which a version comparison alone does not.
+if (( ${#problems[@]} == 0 && ${#pins[@]} > 0 )); then
+    if ! pacman -S --print --print-format '%n %v' --config "$conf" -- "${pins[@]}" \
             >"$work_dir/resolve.txt" 2>"$work_dir/resolve.err"; then
         while IFS= read -r error; do
-            problems+=("the resolver rejects the package list: $error")
+            problems+=("the resolver rejects the pinned packages: $error")
         done < <(grep -E '^error:' "$work_dir/resolve.err" || true)
         if (( ${#problems[@]} == 0 )); then
-            problems+=("the resolver rejects the package list; see $work_dir/resolve.err")
+            problems+=("the resolver rejects the pinned packages; see $work_dir/resolve.err")
         fi
     fi
 fi
