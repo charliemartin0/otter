@@ -34,21 +34,25 @@ Everything after `--` runs on the server instead of opening a shell.
 
 ## Transport
 
-`auto` prefers **Tailscale SSH** — the peer advertises SSH host keys in
-`tailscale status --json` — and falls back to **OpenSSH** over the tailnet when
-the tailnet policy refuses it, saying so. No key is distributed for the first
-path; the second costs a password or a key on the server's admin account.
+**v0.1's one path is Tailscale's own SSH as `root@`**: the server's `tailscale up
+--ssh` advertises it, the tailnet's `ssh` rule grants the raft as `root`, and
+`otter-client ssh` emits exactly `tailscale ssh root@<node>` (`--user` asks for
+another account). No key is distributed.
 
-Two things the VMs measured (2026-12-06), both worth knowing before you debug a
-refusal:
+    otter-client ssh otter -- uptime        # tailscale ssh root@otter …
+    otter-client ssh otter --user alice -- uptime
 
-- With `tailscale up --ssh` on the server, **tailscaled owns port 22**, so an
-  OpenSSH connection is answered by Tailscale's SSH server and the tailnet's
-  `ssh` rule — not by the local sshd. The fallback therefore only gets through
-  to sshd on a server that does not advertise `--ssh`.
-- That rule's `users:` entry picks the account. A raft granted as `root` answers
-  `tailscale ssh root@<server>` and refuses the local user with
-  `tailnet policy does not permit you to SSH as user "..."`; use `--user root`.
+OpenSSH is a fallback with a stated precondition, not a second path. With
+`--ssh` on the server, tailscaled owns port 22: an OpenSSH connection is answered
+by Tailscale's SSH server and the rule's `users:` entry, so sshd never sees it —
+
+    $ ssh otter 'hostname'
+    tailscale: tailnet policy does not permit you to SSH as user "charlie"
+
+`--transport openssh` and `/etc/ssh/ssh_config.d/50-otter.conf` are for a server
+joined **without** `--ssh`, where sshd answers and the admin account is the way
+in. `auto` prefers Tailscale SSH when the peer advertises it and says which it
+used. The docs and the CLI name the same path; they cannot disagree.
 
 ## When the server is off
 

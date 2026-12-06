@@ -53,51 +53,62 @@ is visible instead of mysterious.
 assume it: prefer members that are online, take the first by name among those,
 and say which one was used and how many matched. Zero matches is an error that
 lists the members the tailnet *does* have, so a wrong tag diagnoses itself.
+### C2 — SSH: Tailscale's own, as `root@`, is v0.1's one path
 
-### C2 — Tailscale SSH is preferred; sshd stays; OpenSSH is the fallback
+#9's brief says to prefer Tailscale's identity-based SSH over distributing keys,
+because the tailnet is the trust boundary in this design. It is better for
+exactly that reason: no `authorized_keys` to hand out, no key to rotate when a
+client is replaced, and the policy that already decides who sees what decides
+who may log in.
 
-#9's brief says to prefer Tailscale's own identity-based SSH over distributing
-keys, because the tailnet is the trust boundary in this design. It is better
-for exactly that reason: no `authorized_keys` to hand out, no key to rotate on
-a client that is replaced, and the ACL — which already decides who sees what —
-decides who may log in.
+**The one path v0.1 ships and documents is `tailscale ssh root@<node>`.** The
+server's `tailscale up` carries `--ssh` (one line in
+`pkg/otter-installer/lib/role.sh`, in #9 because it is what makes the acceptance
+item true), the tailnet's `ssh` rule grants the raft as `root`, and
+`otter-client ssh` emits exactly that command — `root@` is the CLI's default for
+the Tailscale transport, so the CLI and this document cannot disagree. Measured
+on two VMs (2026-12-06):
 
-So the server's `tailscale up` now carries `--ssh` (`pkg/otter-installer/lib/role.sh`,
-one line, in this issue because it is what makes the acceptance item true), and
-`otter-client ssh` prefers `tailscale ssh` whenever the peer advertises SSH host
-keys in `tailscale status --json`.
+    [charlie@otter-client /]$ tailscale ssh root@otter-2 'id -un; cat /etc/otter/host.conf'
+    root
+    OTTER_ROLE="server"
 
-**Why sshd is still there.** `tailscale up --ssh` advertises the capability; it
-does not grant it. The grant is an `ssh` rule in the tailnet policy, and a tagged
-node is not `autogroup:self`, so a tailnet whose policy has no rule for it refuses
-`tailscale ssh` to the server. The server keeps its sshd (admin account only,
-`otter-agent` `nologin`, root refused - #6's config, untouched), and the client
-falls back to OpenSSH over the tailnet when Tailscale SSH is refused.
+**Why OpenSSH is not that path.** `tailscale up --ssh` makes tailscaled answer
+port 22 for tailnet connections; the local sshd never sees an `ssh <name>` from
+another tailnet member, and the rule's `users:` entry — not sshd's own accounts
+— decides which account the session becomes. So the local user is refused:
 
-**Measured, and it changes what "fallback" means** (two VMs, 2026-12-06). With
-`--ssh` on the server, tailscaled **owns port 22**: an OpenSSH connection to the
-tailnet name is answered by Tailscale's SSH server, never by the local sshd, and
-the tailnet's `ssh` rule decides which account it becomes. Observed:
-
-    $ ssh otter-2 'hostname'
+    [charlie@otter-client /]$ ssh otter-2 'hostname'
     tailscale: tailnet policy does not permit you to SSH as user "charlie"
     Connection closed by 100.64.120.36 port 22
 
-    $ tailscale ssh root@otter-2 'id -un; cat /etc/otter/host.conf'
-    root
-    OTTER_ROLE="server" ...
+The package still ships `/etc/ssh/ssh_config.d/50-otter.conf` (bounded
+`ConnectTimeout`, keepalives) and `otter-client ssh --transport openssh`, because
+they are what works against a server joined **without** `--ssh` — and because
+`--ssh` is one flag the installer could stop passing. It is a fallback with a
+stated precondition, not a second supported path: the docs say so, and the client
+says which it used.
 
-So the OpenSSH fallback is real only against a server that does **not** run
-`--ssh`; against one that does, the tailnet's `ssh` rule is the only way in, and
-its `users:` entry decides the account. #9 ships both and says which happened.
-Choosing between them for v0.2 is a policy question: a rule that maps the raft to
-`root` makes `--user root` the answer, a rule for the admin account makes the
-local user the answer. What the client must not do is pretend - the message names
-the refusal and the fallback, and this paragraph says what the fallback needs.
+`--user` overrides the account on either transport; `--transport` forces one.
 
-`--transport openssh|tailscale` forces either, and `auto` (the default) prefers
-Tailscale SSH when the peer advertises it. This is a deliberate, stated departure
-from D8's "tailscale `--ssh` is v0.2+", and D8 is amended to match.
+**Open question for v0.2 — identity from the tailnet, or sshd's own accounts.**
+Both work; they cost different things, and v0.1 does not settle it.
+
+- *Tailnet identity (what ships).* The ACL says who may log in, and `users:`
+  names the account, so the raft's grant is `root` and every session is a root
+  shell on the server. No key or password crosses the wire, and a client that is
+  replaced needs nothing. The cost: the admin account is not the one you log in
+  as, `authorized_keys` and sshd's own account model stop mattering, and a rule
+  written carelessly hands out root.
+- *sshd's own accounts.* Drop `--ssh` from the server: sshd answers port 22
+  again, the admin account (with a key, per #6's config) is the way in, and the
+  tailnet is then only the transport, not the authorisation. The cost: a key or
+  a password has to exist on both sides, which is the class of handling this
+  design set out to avoid, and #8's credential story grows.
+
+A hybrid (both advertised, the admin account granted in the rule) is possible
+but needs the rule's `users:` to name the admin instead of `root`, which is a
+tailnet-policy change, not a client one.
 
 ### C3 — Unreachable fails, it does not hang
 

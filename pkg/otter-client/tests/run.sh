@@ -117,7 +117,10 @@ expect_eq "find --name <unknown>: exit 2" 2 "$rc"
 
 # --- ssh: transport auto prefers Tailscale SSH when the peer advertises it --
 out=$("$cli" ssh --name otter -- uptime 2>&1)
-expect_in "ssh: auto on an sshHostKeys peer uses tailscale ssh" "tailscale ssh otter.tailnet-abc.ts.net uptime" "$out"
+expect_in "ssh: auto on an sshHostKeys peer uses tailscale ssh as root" "tailscale ssh root@otter.tailnet-abc.ts.net uptime" "$out"
+
+out=$("$cli" ssh --name otter --user alice -- uptime 2>&1)
+expect_in "ssh: --user overrides the tailscale account" "tailscale ssh alice@otter.tailnet-abc.ts.net uptime" "$out"
 
 # --- ssh: openssh when asked, with the bound on the command line ------------
 out=$("$cli" ssh --name otter --transport openssh --batch -- uptime 2>&1)
