@@ -81,9 +81,16 @@ as_agent() {
     uid=$(agent_uid) ||
         die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it before holt can do anything"
     home=$(agent_home)
-    runuser -u "$OTTER_AGENT_USER" -- env \
-        HOME="$home" USER="$OTTER_AGENT_USER" LOGNAME="$OTTER_AGENT_USER" \
-        XDG_RUNTIME_DIR="/run/user/$uid" "$@"
+    # runuser keeps the caller's cwd, and from an admin's home (mode 0700) the
+    # agent user cannot enter it: podman then fails with "cannot chdir to ..."
+    # and 'doctor' reports a present image as MISSING. Run every agent-side
+    # command from / instead, in a subshell so the caller's cwd is not moved.
+    (
+        cd /
+        exec runuser -u "$OTTER_AGENT_USER" -- env \
+            HOME="$home" USER="$OTTER_AGENT_USER" LOGNAME="$OTTER_AGENT_USER" \
+            XDG_RUNTIME_DIR="/run/user/$uid" "$@"
+    )
 }
 
 # The host's own name, so the Capy device list and the tailnet show one name
