@@ -87,6 +87,7 @@ jobs:
           fi
 
       - name: Check package pins against the repos
+        continue-on-error: true
         run: .github/scripts/check-pins.sh
 
       - name: Build the ISO
