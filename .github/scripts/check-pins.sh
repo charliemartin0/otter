@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Preflight for the ISO build: every `package=version` pin in
-# profiles/agentos/packages.x86_64 must still resolve against the repos the
+# profiles/otter/packages.x86_64 must still resolve against the repos the
 # profile builds from.
 #
 # CachyOS and Arch are rolling, so a repo bump deletes the pinned version. Run
@@ -12,13 +12,14 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd -- "$repo_root"
 
-profile_dir=${PROFILE_DIR:-profiles/agentos}
+profile_dir=${PROFILE_DIR:-profiles/${PROFILE:-otter}}
 work_dir=${WORK_DIR:-.work/pin-check}
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 remedy='To bump a pin: `pacman -Si <package>` for the version the repos carry
-now, update the `package=version` line in `profiles/agentos/packages.x86_64`,
-then rebuild and boot-test with `scripts/build-iso.sh` and
-`scripts/run-qemu.sh`. See `profiles/agentos/README.md` (Pinning).'
+now, update the `package=version` line in <profile>/packages.x86_64, then
+rebuild and boot-test with `scripts/build-iso.sh` and `scripts/run-qemu.sh`.
+See <profile>/README.md (Pinning).'
+remedy=${remedy//<profile>/$profile_dir}
 
 mkdir -p -- "$work_dir"
 
@@ -89,7 +90,7 @@ if (( ${#problems[@]} > 0 )); then
     {
         echo '## ISO build blocked: package pins no longer match the repos'
         echo
-        echo 'The CachyOS/Arch repos moved under `profiles/agentos/packages.x86_64`, so the image cannot be built from them as pinned:'
+        printf 'The CachyOS/Arch repos moved under `%s/packages.x86_64`, so the image cannot be built from them as pinned:\n' "$profile_dir"
         echo
         printf -- '- %s\n' "${problems[@]}"
         echo

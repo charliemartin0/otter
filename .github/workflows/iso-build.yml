@@ -2,7 +2,7 @@ name: ISO build
 
 # Rebuilds the live ISO from a clean checkout on every push to main, on every
 # pull request, and once a day. It doubles as the drift alarm for the pinned
-# CachyOS and Arch packages in profiles/agentos/packages.x86_64: when a repo
+# CachyOS and Arch packages in profiles/otter/packages.x86_64: when a repo
 # bump removes a pinned version, the run fails naming the pin, and nothing is
 # uploaded.
 #
@@ -36,9 +36,9 @@ permissions:
 env:
   REMEDY: >-
     To bump a pin: `pacman -Si <package>` for the version the repos carry now,
-    update the `package=version` line in `profiles/agentos/packages.x86_64`,
+    update the `package=version` line in `profiles/otter/packages.x86_64`,
     then rebuild and boot-test with `scripts/build-iso.sh` and
-    `scripts/run-qemu.sh`. See `profiles/agentos/README.md` (Pinning).
+    `scripts/run-qemu.sh`. See `profiles/otter/README.md` (Pinning).
 
 jobs:
   iso:
@@ -121,7 +121,7 @@ jobs:
           } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
           if [[ -n $missing ]]; then
             while IFS= read -r target; do
-              echo "::error title=Package pin missing::${target} is pinned in profiles/agentos/packages.x86_64 but is not in the repos"
+              echo "::error title=Package pin missing::${target} is pinned in profiles/otter/packages.x86_64 but is not in the repos"
             done <<<"$missing"
           else
             echo '::error title=ISO build::mkarchiso exited non-zero; see the job summary'
@@ -131,9 +131,16 @@ jobs:
         run: |
           set -euo pipefail
           floor_bytes=$((400 * 1024 * 1024))
-          mapfile -t isos < <(find out -maxdepth 1 -type f -name 'agentos-*.iso')
+          profile_dir=profiles/${PROFILE:-otter}
+          iso_name=$(awk -F'"' '/^iso_name=/ { print $2 }' "$profile_dir/profiledef.sh")
+          install_dir=$(awk -F'"' '/^install_dir=/ { print $2 }' "$profile_dir/profiledef.sh")
+          if [[ -z $iso_name || -z $install_dir ]]; then
+            echo "::error title=profiledef.sh::cannot read iso_name and install_dir from $profile_dir/profiledef.sh"
+            exit 1
+          fi
+          mapfile -t isos < <(find out -maxdepth 1 -type f -name "${iso_name}-*.iso")
           if (( ${#isos[@]} != 1 )); then
-            echo "::error title=ISO missing::expected exactly one out/agentos-*.iso, found ${#isos[@]}"
+            echo "::error title=ISO missing::expected exactly one out/${iso_name}-*.iso, found ${#isos[@]}"
             exit 1
           fi
           iso=${isos[0]}
@@ -148,11 +155,11 @@ jobs:
           # Torito boot record and the kernel and initramfs inside the ISO.
           xorriso -indev "$iso" -report_el_torito plain 2>&1 | grep -q 'Boot record  : El Torito' \
             || { echo "::error title=No boot record::${iso} has no El Torito boot record"; exit 1; }
-          boot_files=$(xorriso -indev "$iso" -ls /agentos/boot/x86_64 2>/dev/null || true)
-          for want in vmlinuz-linux-cachyos initramfs-linux-cachyos.img; do
-            grep -q -- "$want" <<<"$boot_files" \
-              || { echo "::error title=Incomplete ISO::${iso} is missing /agentos/boot/x86_64/$want"; exit 1; }
-          done
+          boot_files=$(xorriso -indev "$iso" -ls "/${install_dir}/boot/x86_64" 2>/dev/null || true)
+          grep -q 'vmlinuz-' <<<"$boot_files" \
+            || { echo "::error title=Incomplete ISO::${iso} has no kernel in /${install_dir}/boot/x86_64"; exit 1; }
+          grep -qE 'initramfs-[^ ]*\.img' <<<"$boot_files" \
+            || { echo "::error title=Incomplete ISO::${iso} has no initramfs in /${install_dir}/boot/x86_64"; exit 1; }
           (cd out && sha256sum -- "$(basename "$iso")" > SHA256SUMS)
           {
             echo "commit: ${GITHUB_SHA}"
@@ -168,7 +175,7 @@ jobs:
         id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: agentos-iso-${{ github.sha }}
+          name: otter-iso-${{ github.sha }}
           path: |
             out/*.iso
             out/*.pkgs.txt
@@ -183,7 +190,7 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-          ARTIFACT: agentos-iso-${{ github.sha }}
+          ARTIFACT: otter-iso-${{ github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
