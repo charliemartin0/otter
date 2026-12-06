@@ -83,14 +83,24 @@ tailscale_up_key() {
 
 # Why the join failed, in words a person standing at the console can act on.
 tailscale_failure() {
-    local log=$1
+    local log=$1 text
+    # Tailscale's settings error ends with a suggested command line holding
+    # --auth-key and --timeout; classifying on it would report a timeout for a
+    # failure that never waited on one.
+    text=$(grep -vE '^[[:space:]]+(tailscale|ts) up|re-run your command' "$log" 2>/dev/null || true)
     if ! control_plane_ready; then
         printf '%s' "Cannot reach the Tailscale control plane (controlplane.tailscale.com does not resolve).
     Nothing joined the tailnet. Check the network first: 'ip -br address',
     'ip route', 'resolvectl status'. A VM needs its NAT/slirp interface up."
         return
     fi
-    if grep -qiE 'expired|too many|auth ?key|invalid key|not permitted|unauthori[sz]ed|401|blocked' "$log"; then
+    if grep -qiE 'non-default flags' <<<"$text"; then
+        printf '%s' "Tailscale refused to change its settings: an earlier attempt left a non-default flag set, usually an --advertise-tags the auth key could not grant.
+    Nothing joined the tailnet. On the installed system, 'sudo tailscale up
+    --reset' clears the stale flags and starts a fresh login."
+        return
+    fi
+    if grep -qiE 'expired|too many|auth ?key|invalid key|not permitted|unauthori[sz]ed|401|blocked' <<<"$text"; then
         printf '%s' "The Tailscale auth key was rejected: it is invalid, expired or already used.
     Nothing joined the tailnet. Create a new key in the Tailscale admin console
     (Settings -> Keys; give the key the raft tag if this machine should carry
@@ -98,13 +108,13 @@ tailscale_failure() {
     system with 'sudo tailscale up'."
         return
     fi
-    if grep -qiE 'timeout|timed out|deadline exceeded' "$log"; then
+    if grep -qiE 'timeout|timed out|deadline exceeded' <<<"$text"; then
         printf '%s' "Tailscale ran out of time waiting for the sign-in to be approved.
     The machine is not on the tailnet. Run 'sudo tailscale up' on the installed
     system when you have a browser at hand: it prints the same login URL."
         return
     fi
-    if grep -qiE 'dial tcp|no such host|connection refused|network is unreachable|i/o timeout|tls' "$log"; then
+    if grep -qiE 'dial tcp|no such host|connection refused|network is unreachable|i/o timeout|tls' <<<"$text"; then
         printf '%s' "Cannot reach the Tailscale control plane from this machine.
     Nothing joined the tailnet. Check the network ('ip route', 'resolvectl
     status') and try again."
@@ -151,7 +161,10 @@ join_tailnet() {
         # in words the admin can act on (re-tag the node, or recreate the key).
         warn "this auth key is not allowed to apply $tag (tags are fixed when the key is created)"
         warn "joining without the tag: re-tag the node in the Tailscale admin console, or recreate the key with the tag"
-        if "$up" --hostname="$hostname" --authkey="$key" --timeout=600s; then
+        # The tagged attempt already set --advertise-tags on the backend, and
+        # 'tailscale up' then refuses to change any setting unless every
+        # non-default flag is mentioned again. --reset clears them first.
+        if "$up" --reset --hostname="$hostname" --authkey="$key" --timeout=600s; then
             TS_TAGGED=no
         else
             ts_stop
