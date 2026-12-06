@@ -1,0 +1,211 @@
+name: ISO build
+
+# Rebuilds the live ISO from a clean checkout on every push to main, on every
+# pull request, and once a day. It doubles as the drift alarm for the pinned
+# CachyOS and Arch packages in profiles/agentos/packages.x86_64: when a repo
+# bump removes a pinned version, the run fails naming the pin, and nothing is
+# uploaded.
+#
+# Why a container: mkarchiso is an Arch tool and does not exist on
+# ubuntu-latest, so the job runs Arch's own image and calls the unchanged
+# scripts/build-iso.sh. The container is privileged only for the mounts
+# pacstrap makes inside the new rootfs (/proc, /sys, /dev, /run): a rootless
+# build as a user does the same mounts through mkarchiso's own user namespace,
+# which a stock container does not grant. Nothing else needs privilege.
+
+on:
+  push:
+    branches:
+      - main
+      - feat/archiso-profile
+  pull_request:
+  schedule:
+    # Daily, so a repo bump surfaces without waiting for a commit.
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+# One build per branch: a new push cancels the run it supersedes, and the
+# nightly run on main shares main's group.
+concurrency:
+  group: iso-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REMEDY: >-
+    To bump a pin: `pacman -Si <package>` for the version the repos carry now,
+    update the `package=version` line in `profiles/agentos/packages.x86_64`,
+    then rebuild and boot-test with `scripts/build-iso.sh` and
+    `scripts/run-qemu.sh`. See `profiles/agentos/README.md` (Pinning).
+
+jobs:
+  iso:
+    name: Build and verify the live ISO
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: archlinux:latest
+      options: --privileged
+    steps:
+      - name: Install git for the checkout
+        run: pacman -Syu --noconfirm --needed git
+
+      - name: Check out the commit under test
+        uses: actions/checkout@v4
+
+      - name: Install the build toolchain
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed \
+            archiso squashfs-tools libisoburn mtools dosfstools zstd
+          # mkarchiso verifies the [cachyos] packages against the build host's
+          # keyring, so the CachyOS signing key has to be trusted in here.
+          pacman-key --init
+          for attempt in 1 2 3; do
+            pacman-key --recv-keys F3B607488DB35A47 --keyserver keyserver.ubuntu.com && break
+            echo "fetching the CachyOS key failed (attempt $attempt), retrying"
+            sleep 10
+          done
+          if ! pacman-key --list-keys F3B607488DB35A47 >/dev/null 2>&1; then
+            echo '::error title=CachyOS signing key::could not fetch key F3B607488DB35A47 from the keyserver; the [cachyos] packages cannot be verified without it'
+            exit 1
+          fi
+          pacman-key --lsign-key F3B607488DB35A47
+          pacman -Q archiso mkinitcpio
+
+      - name: Check free disk
+        run: |
+          set -euo pipefail
+          free_mib=$(df -Pm / | awk 'NR == 2 { print $4 }')
+          echo "free space on /: ${free_mib} MiB"
+          if (( free_mib < 8000 )); then
+            echo "::error title=Not enough disk::${free_mib} MiB free on the runner; an ISO build needs about 8 GiB"
+            exit 1
+          fi
+
+      - name: Check package pins against the repos
+        run: .github/scripts/check-pins.sh
+
+      - name: Build the ISO
+        id: build
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          scripts/build-iso.sh 2>&1 | tee build.log
+          echo "$(( $(date +%s) - start ))" > .build-seconds
+
+      - name: Report a failed build
+        if: failure() && steps.build.outcome == 'failure'
+        run: |
+          set -uo pipefail
+          missing=$(sed -n 's/.*target not found: //p' build.log | tr -d '\r' | sort -u || true)
+          {
+            echo '## ISO build failed'
+            echo
+            if [[ -n $missing ]]; then
+              echo 'A pinned package left the repos while the build was running:'
+              echo
+              while IFS= read -r target; do echo "- \`$target\`"; done <<<"$missing"
+              echo
+              echo "$REMEDY"
+            else
+              echo 'mkarchiso exited non-zero. Last 40 lines of the build log:'
+              echo
+              echo '```'
+              tail -n 40 build.log
+              echo '```'
+            fi
+          } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [[ -n $missing ]]; then
+            while IFS= read -r target; do
+              echo "::error title=Package pin missing::${target} is pinned in profiles/agentos/packages.x86_64 but is not in the repos"
+            done <<<"$missing"
+          else
+            echo '::error title=ISO build::mkarchiso exited non-zero; see the job summary'
+          fi
+
+      - name: Verify the ISO
+        run: |
+          set -euo pipefail
+          floor_bytes=$((400 * 1024 * 1024))
+          mapfile -t isos < <(find out -maxdepth 1 -type f -name 'agentos-*.iso')
+          if (( ${#isos[@]} != 1 )); then
+            echo "::error title=ISO missing::expected exactly one out/agentos-*.iso, found ${#isos[@]}"
+            exit 1
+          fi
+          iso=${isos[0]}
+          size=$(stat -c %s -- "$iso")
+          size_mib=$(( size / 1024 / 1024 ))
+          echo "ISO: $iso, ${size_mib} MiB"
+          if (( size < floor_bytes )); then
+            echo "::error title=ISO too small::${iso} is ${size_mib} MiB, under the 400 MiB floor (a good image is about 452 MiB); not uploading it"
+            exit 1
+          fi
+          # A partial or bootless image is not worth uploading: require the El
+          # Torito boot record and the kernel and initramfs inside the ISO.
+          xorriso -indev "$iso" -report_el_torito plain 2>&1 | grep -q 'Boot record  : El Torito' \
+            || { echo "::error title=No boot record::${iso} has no El Torito boot record"; exit 1; }
+          boot_files=$(xorriso -indev "$iso" -ls /agentos/boot/x86_64 2>/dev/null || true)
+          for want in vmlinuz-linux-cachyos initramfs-linux-cachyos.img; do
+            grep -q -- "$want" <<<"$boot_files" \
+              || { echo "::error title=Incomplete ISO::${iso} is missing /agentos/boot/x86_64/$want"; exit 1; }
+          done
+          (cd out && sha256sum -- "$(basename "$iso")" > SHA256SUMS)
+          {
+            echo "commit: ${GITHUB_SHA}"
+            echo "ref: ${GITHUB_REF}"
+            echo "run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "iso: $(basename "$iso")"
+            echo "size-bytes: $size"
+            echo "sha256: $(awk '{ print $1 }' out/SHA256SUMS)"
+            echo "mkarchiso: $(pacman -Q archiso | awk '{ print $2 }')"
+          } > out/BUILD-INFO.txt
+
+      - name: Upload the ISO
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentos-iso-${{ github.sha }}
+          path: |
+            out/*.iso
+            out/*.pkgs.txt
+            out/SHA256SUMS
+            out/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 14
+          # The ISO is already compressed; store it instead of re-deflating it.
+          compression-level: 0
+
+      - name: Write the run summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          ARTIFACT: agentos-iso-${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          {
+            if [[ $JOB_STATUS != success ]]; then
+              echo '## ISO build: **FAILED** — no artifact uploaded'
+              echo
+              echo "The run [${GITHUB_RUN_ID}]($RUN_URL) on \`$GITHUB_REF\` did not produce an ISO. The failing step above names the cause; if it is a package pin, $REMEDY"
+            else
+              echo '## ISO build: success'
+            fi
+            echo
+            echo '| | |'
+            echo '| --- | --- |'
+            echo "| ref | \`$GITHUB_REF\` |"
+            echo "| commit | \`$GITHUB_SHA\` |"
+            [[ -f .build-seconds ]] && echo "| build time | $(cat .build-seconds)s |"
+            if [[ -f out/BUILD-INFO.txt ]]; then
+              echo "| ISO | $(awk -F': ' '/^iso:/ { print $2 }' out/BUILD-INFO.txt), $(( $(awk -F': ' '/^size-bytes:/ { print $2 }' out/BUILD-INFO.txt) / 1024 / 1024 )) MiB |"
+              echo "| sha256 | \`$(awk -F': ' '/^sha256:/ { print $2 }' out/BUILD-INFO.txt)\` |"
+            fi
+            if [[ $JOB_STATUS == success ]]; then
+              echo "| artifact | \`$ARTIFACT\` (retained 14 days) |"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
