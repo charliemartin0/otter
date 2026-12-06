@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034
 
-iso_name="agentos"
-iso_label="AGENTOS_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y%m)"
-iso_publisher="Agent Distro <https://github.com/charliemartin0/agent-distro>"
+iso_name="otter"
+iso_label="OTTER_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y%m)"
+iso_publisher="Agent Distro <https://github.com/charliemartin0/otter>"
 iso_application="Agent Distro live shell"
 iso_version="$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y.%m.%d)"
-install_dir="agentos"
+install_dir="otter"
 arch="x86_64"
 bootmodes=('bios.syslinux'
            'uefi.systemd-boot')

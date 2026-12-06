@@ -4,7 +4,7 @@
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-profile_name=${PROFILE:-agentos}
+profile_name=${PROFILE:-otter}
 profile_dir=$repo_root/profiles/$profile_name
 out_dir=${OUT_DIR:-$repo_root/out}
 work_dir=${WORK_DIR:-$repo_root/.work/$profile_name}
