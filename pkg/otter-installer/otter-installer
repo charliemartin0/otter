@@ -1,0 +1,471 @@
+#!/usr/bin/env bash
+# otter-installer - install otter from the live ISO.
+#
+# One disk, UEFI + systemd-boot, one ext4 root, DHCP via systemd-networkd, a
+# Tailscale join, this machine's role in /etc/otter/host.conf, and - for the
+# server role - the generic agent layer and the holt package in the order
+# pkg/otter-holt/README.md requires (design: docs/design/server-role.md).
+#
+# Reached from the live console: /root/.bash_profile runs it on tty1 and on the
+# serial console, so a headless machine reaches it too. Exiting it leaves a
+# root shell on the live ISO, which is the documented escape hatch; a second
+# console refuses to start a second installer unless it is told to take over.
+set -euo pipefail
+
+prog=otter-installer
+
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+libdir=$(dirname -- "$self")/../lib/otter-installer
+# shellcheck source=/dev/null
+. "$libdir/common.sh"
+# shellcheck source=/dev/null
+. "$libdir/target.sh"
+# shellcheck source=/dev/null
+. "$libdir/role.sh"
+
+LOCK=$RUN_DIR/installer.lock
+PIDFILE=$RUN_DIR/installer.pid
+PHASE=$RUN_DIR/installer.phase
+
+TAKEOVER=0
+DISK=
+HOSTNAME=otter
+ROLE=
+ADMIN_USER=
+ADMIN_PASSWORD=
+SSH_KEY_FILE=
+TS_AUTH_KEY=
+TS_NAME=
+TS_TAGGED=no
+TS_JOINED=no
+SERVER_PAIRED=no
+LIVE_OTTER_MOUNTS=0
+
+usage() {
+    cat <<EOF
+usage: $prog [--takeover]
+
+Installs otter onto one disk from the live ISO. It asks for the disk, the host
+name, the role (server or client), the admin account and the Tailscale
+credentials, then installs and reboots.
+
+  --takeover   take over from an installer already running on another console
+               (refused once that one has started writing the disk)
+  -h, --help   this text
+
+The escape hatch: exit this program (Ctrl-D answers the question it is on) and
+the console is a plain root shell on the live ISO; run $prog again from there.
+EOF
+}
+
+require_root() {
+    (( EUID == 0 )) || die "run this as root (it partitions a disk)"
+}
+
+require_tools() {
+    local tool missing=()
+    for tool in sgdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab blkid lsblk jq tee; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    ((${#missing[@]} == 0)) ||
+        die "the live environment is missing: ${missing[*]} (this is not a complete otter ISO)"
+    for tool in tailscaled tailscale podman; do
+        command -v "$tool" >/dev/null 2>&1 ||
+            warn "$tool is missing from the live environment: its install step will fail"
+    done
+}
+
+acquire_lock() {
+    install -d -m 0755 "$RUN_DIR"
+    exec 9>"$LOCK"
+    if flock -n 9; then
+        printf '%s\n' "$$" >"$PIDFILE"
+        return 0
+    fi
+
+    local other other_tty phase
+    other=$(cat "$PIDFILE" 2>/dev/null || true)
+    other_tty=$(ps -o tty= -p "${other:-0}" 2>/dev/null | tr -d ' ' || true)
+    phase=$(cat "$PHASE" 2>/dev/null || true)
+
+    if (( TAKEOVER != 1 )); then
+        say "otter-installer: another installer is already running on another console"
+        say "  pid ${other:-?} on ${other_tty:-?}${phase:+ (phase: $phase)}"
+        say ""
+        say "Only one installer may write a disk at a time, so this console stays a"
+        say "root shell on the live ISO. To install from this console instead:"
+        say ""
+        say "    $prog --takeover"
+        say ""
+        exit 1
+    fi
+
+    case $phase in
+        writing* | installing*)
+            die "refusing to take over: the other installer (pid ${other:-?}) is already $phase.
+    Do not interrupt it. If it has really hung, reboot the live ISO."
+            ;;
+    esac
+
+    local i
+    if [[ -z $other ]]; then
+        for i in $(seq 1 50); do
+            if flock -n 9; then
+                printf '%s\n' "$$" >"$PIDFILE"
+                say "took the installer lock (the previous holder recorded no pid; it was still starting)"
+                return 0
+            fi
+            sleep 0.1
+        done
+        die "the installer lock is held but $PIDFILE is empty: another console's installer may still be starting. Wait a moment and try again."
+    fi
+
+    kill -TERM "$other" 2>/dev/null || true
+    for i in $(seq 1 50); do
+        if flock -n 9; then
+            printf '%s\n' "$$" >"$PIDFILE"
+            say "took over from pid $other on ${other_tty:-another console}"
+            return 0
+        fi
+        sleep 0.1
+    done
+    die "could not take the installer lock from pid $other"
+}
+
+set_phase() {
+    printf '%s\n' "$*" >"$PHASE"
+}
+
+on_exit() {
+    local rc=$?
+    ts_stop
+    cleanup_live_mounts
+    # Only the instance that owns the lock clears the lock's bookkeeping: a
+    # console that merely asked and was told "another installer is running"
+    # must not delete the pidfile the real installer is using.
+    if [[ -r $PIDFILE && $(<"$PIDFILE") == "$$" ]]; then
+        rm -f -- "$PIDFILE" "$PHASE"
+    fi
+    if (( rc != 0 )); then
+        printf '\n%s: the install did not finish (exit %d).\n' "$prog" "$rc" >&2
+        printf 'Nothing was left running on the live system; the disk state is whatever the last step wrote.\n' >&2
+        printf 'The live ISO is still here: %s\n' "$RUN_DIR/tailscaled.log" >&2
+    fi
+    return $rc
+}
+
+choose_disk() {
+    local -a paths=()
+    local path size model pick p known
+    step "Target disk"
+    say "  This disk will be erased: GPT, a 1 GiB EFI system partition, one ext4 root."
+    say ""
+    while IFS='|' read -r path size model; do
+        paths+=("$path")
+        printf '  %d) %-10s %6s  %s\n' "${#paths[@]}" "$path" "$size" "$model" >&2
+    done < <(list_target_disks)
+
+    if ((${#paths[@]} == 0)); then
+        die "no whole disk found to install to (is one attached?)
+    lsblk reports:
+$(lsblk -o NAME,SIZE,TYPE,MODEL 2>&1 | sed 's/^/      /')"
+    fi
+    say ""
+
+    while :; do
+        ask "Disk (number or /dev/...)" "${paths[0]}"
+        pick=$REPLY
+        if [[ $pick =~ ^[0-9]+$ ]] && ((pick >= 1 && pick <= ${#paths[@]})); then
+            DISK=${paths[pick - 1]}
+        else
+            DISK=$pick
+        fi
+        [[ $DISK == /dev/* && -b $DISK ]] || {
+            warn "'$DISK' is not a block device"
+            continue
+        }
+        known=0
+        for p in "${paths[@]}"; do [[ $p == "$DISK" ]] && known=1; done
+        ((known)) || {
+            warn "$DISK is not in the list above (a partition, or the live medium?)"
+            continue
+        }
+        if disk_is_busy "$DISK"; then
+            warn "$DISK (or one of its partitions) is mounted; refusing to touch it"
+            continue
+        fi
+        break
+    done
+
+    lsblk -o NAME,SIZE,TYPE,MOUNTPOINT "$DISK" | sed 's/^/  /'
+    ask_word "Type ERASE to wipe $DISK" ERASE ||
+        die "not confirmed: nothing was changed"
+}
+
+ask_questions() {
+    local answer
+
+    step "Host name"
+    say "  This is the machine's name: /etc/hostname, and the name Tailscale gives"
+    say "  it on the tailnet (MagicDNS). No address is ever configured anywhere."
+    while :; do
+        ask "Host name" "$HOSTNAME"
+        answer=$REPLY
+        validate_hostname "$answer" && break
+        warn "'$answer' is not a valid host name"
+    done
+    HOSTNAME=$answer
+
+    step "Role"
+    say "  server  the always-on machine that hosts a Capy worker (holt + a kit)"
+    say "  client  a machine that joins the tailnet; #9 builds the rest of this role"
+    while :; do
+        ask "Role (server or client)" server
+        answer=$REPLY
+        case $answer in
+            server | client) ROLE=$answer; break ;;
+            *) warn "answer 'server' or 'client'" ;;
+        esac
+    done
+    info "role: $ROLE, tailnet tag: $(role_tag "$ROLE")"
+
+    step "Admin account"
+    say "  The human account: sudo, SSH, the console. Root's password stays locked."
+    if [[ $ROLE == server ]]; then
+        say "  The agent account otter-agent takes uid 1000 first; this one gets uid >= 1001."
+    fi
+    while :; do
+        ask "Admin user name" otter
+        answer=$REPLY
+        validate_username "$answer" && break
+        warn "'$answer' is not usable here (lower-case, no 'root', no 'otter-agent')"
+    done
+    ADMIN_USER=$answer
+
+    local first second
+    while :; do
+        ask_secret "Password for $ADMIN_USER: "
+        first=$REPLY
+        [[ ${#first} -ge 8 ]] || {
+            warn "at least 8 characters"
+            continue
+        }
+        ask_secret "Repeat password: "
+        second=$REPLY
+        [[ $first == "$second" ]] || {
+            warn "the passwords do not match"
+            continue
+        }
+        break
+    done
+    ADMIN_PASSWORD=$first
+
+    say ""
+    say "  Optional: an SSH public key for $ADMIN_USER. With one, sshd refuses"
+    say "  passwords; without one it accepts them (key auth is the better answer)."
+    ask "SSH public key (Enter to skip)" ""
+    answer=$REPLY
+    if [[ -n $answer ]]; then
+        [[ $answer =~ ^(ssh-|ecdsa-|sk-ssh) ]] ||
+            die "that does not look like an SSH public key (it should start with ssh-ed25519, ssh-rsa, ...)"
+        SSH_KEY_FILE=$RUN_DIR/ssh-key.pub
+        umask 077
+        printf '%s\n' "$answer" >"$SSH_KEY_FILE"
+    fi
+
+    step "Tailscale"
+    if [[ -n ${TAILSCALE_AUTHKEY:-} ]]; then
+        TS_AUTH_KEY=$TAILSCALE_AUTHKEY
+        info "using the auth key from the environment (TAILSCALE_AUTHKEY)"
+        info "it is used once by tailscaled and never written to any config file"
+    else
+        say "  Join the tailnet now. Paste an auth key (hidden input, used once, never"
+        say "  written to /etc/otter or anywhere else), or press Enter and Tailscale"
+        say "  prints a login URL to open on any device with a browser."
+        ask_secret "Auth key (hidden; Enter for a URL): "
+        TS_AUTH_KEY=$REPLY
+    fi
+}
+
+summary_and_confirm() {
+    local ssh_text tailnet_text
+    if [[ -n $SSH_KEY_FILE ]]; then
+        ssh_text="public key supplied, passwords refused"
+    else
+        ssh_text="password auth"
+    fi
+    if [[ -n $TS_AUTH_KEY ]]; then
+        tailnet_text="$(role_tag "$ROLE") (auth key)"
+    else
+        tailnet_text="$(role_tag "$ROLE") (browser login)"
+    fi
+
+    step "Ready to install"
+    printf '  %-14s %s\n' "disk" "$DISK (all of it, erased)"
+    printf '  %-14s %s\n' "host name" "$HOSTNAME"
+    printf '  %-14s %s\n' "role" "$ROLE"
+    printf '  %-14s %s\n' "admin" "$ADMIN_USER"
+    printf '  %-14s %s\n' "ssh" "$ssh_text"
+    printf '  %-14s %s\n' "tailnet" "$tailnet_text"
+    printf '  %-14s %s\n' "boot" "UEFI, systemd-boot, ext4 root on ${DISK}2"
+    say ""
+    ask_yn "Install otter and erase $DISK?" n || die "not confirmed: nothing was changed"
+}
+
+# A failed join has to be visible and has to stop the install unless the person
+# at the console says otherwise: a machine that silently believes it is on the
+# tailnet is exactly the failure this acceptance item exists to prevent.
+join_with_continuation() {
+    local role=$1
+    TS_JOINED=no
+    if join_tailnet "$role" "$HOSTNAME"; then
+        TS_JOINED=yes
+        return 0
+    fi
+    say ""
+    warn "the machine is installed but is NOT on the tailnet"
+    if ask_yn "Continue the install without a tailnet join? (join later with 'sudo tailscale up')" n; then
+        warn "continuing without the tailnet; /etc/otter/host.conf records OTTER_TAILSCALE_JOINED=no"
+        TS_TAGGED=no
+        TS_NAME=$HOSTNAME
+        return 0
+    fi
+    die "stopped after the Tailscale failure: the disk is installed up to this point, nothing else was changed"
+}
+
+install_system() {
+    set_phase writing
+    step "Partitioning and formatting $DISK"
+    partition_disk "$DISK"
+    format_and_mount "$DISK"
+    lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT "$DISK" | sed 's/^/  /'
+
+    set_phase installing-packages
+    step "Installing the base system"
+    refresh_live_db
+    pacstrap_base
+
+    step "Configuring the installed system"
+    ROOT_UUID=$(configure_base "$HOSTNAME")
+    install_bootloader "$ROOT_UUID"
+    in_target_sh 'systemctl enable tailscaled.service >/dev/null'
+    info "tailscaled: enabled (its state directory is filled by the join below)"
+
+    set_phase configuring
+    if [[ $ROLE == server ]]; then
+        # The order this must not change: the agent user takes uid 1000 before
+        # the admin account exists.
+        step "Server role, step 1/7: the agent layer"
+        create_agent_user
+        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" "$SSH_KEY_FILE"
+        create_kit_dirs
+        configure_sshd "$([[ -n $SSH_KEY_FILE ]] && echo no || echo yes)"
+
+        server_install_holt
+        set_phase joining-tailnet
+        step "Tailscale"
+        join_with_continuation server
+    else
+        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" "$SSH_KEY_FILE"
+        set_phase joining-tailnet
+        step "Tailscale"
+        join_with_continuation client
+    fi
+
+    write_host_conf "$ROLE" "$HOSTNAME" "$TS_NAME" "$TS_TAGGED" "$ADMIN_USER"
+
+    if [[ $ROLE == server ]]; then
+        step "Server role, step 4/7: the kit image"
+        server_build_image
+        server_enable_holt
+        server_offer_pair
+        server_motd
+        # host.conf is step 7 and was written above; nothing here changes it.
+    else
+        client_stub
+    fi
+}
+
+finish() {
+    set_phase installed
+    step "Installed"
+    say "  disk        $DISK"
+    say "  host name   $HOSTNAME"
+    say "  role        $ROLE"
+    say "  tailnet     $TS_NAME ($(role_tag "$ROLE"))"
+    say "  config      /etc/otter/host.conf on the installed machine"
+    say ""
+    say "  Check it after the reboot, as $ADMIN_USER:"
+    say "    cat /etc/otter/host.conf"
+    say "    systemctl status systemd-networkd tailscaled"
+    say "    tailscale status"
+    if [[ $ROLE == server ]]; then
+        say "    systemctl status holt; sudo otter-holt doctor"
+    fi
+    say ""
+
+    if ask_yn "Reboot into the installed system now?" y; then
+        sync
+        umount -R -- "$TARGET" 2>/dev/null || true
+        rm -f -- "$PIDFILE" "$PHASE"
+        reboot
+        sleep 60
+    else
+        say "The target is still mounted at $TARGET. Run 'reboot' when you are ready."
+    fi
+}
+
+main() {
+    while (($#)); do
+        case $1 in
+            --takeover) TAKEOVER=1 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "unknown argument '$1' (try --help)" ;;
+        esac
+        shift
+    done
+
+    trap on_exit EXIT
+
+    require_root
+    require_tools
+    acquire_lock
+
+    say ""
+    say "${B}Otter installer${N}"
+    say "Installs otter on one disk: UEFI boot with systemd-boot, one ext4 root,"
+    say "DHCP through systemd-networkd, Tailscale on the tailnet, and this"
+    say "machine's role in /etc/otter/host.conf."
+    say ""
+    say "It erases the disk it is told to and nothing else. Exiting this program"
+    say "(Ctrl-D, or 'q' where the question allows it) leaves a root shell on the"
+    say "live ISO, and $prog starts again from there."
+
+    step "Boot mode"
+    if [[ -d /sys/firmware/efi ]]; then
+        info "UEFI: systemd-boot goes on the disk's EFI system partition, mounted at /boot"
+    else
+        die "this ISO booted in BIOS/legacy mode; the v0.1 installer installs UEFI + systemd-boot only.
+    Reboot the ISO through its UEFI entry (in QEMU: attach the OVMF firmware) and run this again.
+    Nothing has been changed."
+    fi
+
+    step "Network"
+    ip -br address show scope global 2>/dev/null | sed 's/^/  /' || true
+    if network_ready; then
+        info "network: up (this is the DHCP bring-up the installed system repeats at boot)"
+    else
+        die "no default route or no working DNS.
+    The live environment brings up systemd-networkd with DHCP on the wired
+    interface. Check 'ip -br address', 'ip route' and 'resolvectl status'; a VM
+    needs its NAT/slirp interface up. Nothing has been changed."
+    fi
+
+    choose_disk
+    ask_questions
+    summary_and_confirm
+    install_system
+    finish
+}
+
+main "$@"
