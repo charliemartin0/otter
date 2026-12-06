@@ -5,8 +5,8 @@
 # Bump a pin only after a successful boot test; see README.md.
 
 base
-linux-cachyos=7.3.7-2
-mkinitcpio-archiso=73-1
+linux-cachyos=7.3.6-1
+mkinitcpio-archiso=72-1
 
 # syslinux provides the BIOS bootloader; systemd-boot comes from systemd (base).
 syslinux
