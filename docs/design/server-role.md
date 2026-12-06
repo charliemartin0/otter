@@ -77,23 +77,29 @@ account; `otter-agent` cannot log in at all.
     OTTER_HOLT_CPUS=
     OTTER_HOLT_MEMORY=
 
-The unit (indicative, final wording is implementation's):
+The unit (as exercised in a QEMU/KVM VM by otter#21; the shipped file is this
+plus its comments):
 
     [Unit]
     Description=Otter holt: keeps a Capy dock kit alive
     Wants=network-online.target
     After=network-online.target tailscaled.service
+    StartLimitIntervalSec=300
+    StartLimitBurst=12
 
     [Service]
     User=otter-agent
     Group=otter-agent
     EnvironmentFile=/etc/otter/holt.conf
-    Environment=XDG_RUNTIME_DIR=/run/user/%U
+    Environment=XDG_RUNTIME_DIR=/run/user/1000
+    ExecStartPre=+/usr/bin/install -d -o otter-agent -g otter-agent -m 0755 /run/otter/holt
     ExecStartPre=-/usr/bin/podman rm -f kit
     ExecStart=/usr/bin/otter-holt run
-    ExecStop=/usr/bin/podman stop -t 10 kit
+    ExecStop=-/usr/bin/podman stop -t 10 kit
     Restart=always
     RestartSec=5
+    RestartPreventExitStatus=0
+    Delegate=yes
     TimeoutStartSec=300
 
     [Install]
@@ -166,7 +172,8 @@ reboot. A **system unit** in `/usr/lib/systemd/system/` with
 `User=otter-agent` matches how servers are normally managed but was not
 exercised by the spike.
 
-**Recommendation: system unit.** Package-owned file (user units live in a home
+**Recommendation: system unit, now proven — with three details the naive
+sketch gets wrong.** Package-owned file (user units live in a home
 directory a package must not touch); `systemctl status holt` and
 `journalctl -u holt` work over plain SSH from the admin account, which is
 exactly the acceptance verification in #7; per-user unit management for a
@@ -174,13 +181,32 @@ exactly the acceptance verification in #7; per-user unit management for a
 `runuser -u otter-agent -- systemctl --user`, i.e. the CLI would have to wrap
 everything. Linger is still enabled — rootless Podman behind a system unit
 needs `/run/user/1000` to exist, and linger creates it at boot without a
-login. The wrapper sets `XDG_RUNTIME_DIR=/run/user/%U` explicitly (unit above).
+login.
 
-The delta from the spike is one session-directory detail; it is listed as an
-unproven item below and must be verified by the implementation issue. If it
-turns out to fight systemd, the user-unit shape from the spike is the fallback
-and nothing else in this design changes — paths, mapping, config and CLI all
-stay as specified.
+This was the design's flagged-unproven delta, and the first VM attempt
+(otter#21, `renders/AGEN-10/serial-run1.txt`) failed exactly there, surfacing
+three details the indicative unit above now carries because each one fails
+quietly if missed:
+
+1. **`%U` expands to 0 here, not 1000.** In a system unit the specifier
+   resolves against the manager's user (root), not the `User=` account, so
+   the draft's `Environment=XDG_RUNTIME_DIR=/run/user/%U` showed
+   `systemctl show -p Environment` → `/run/user/0`, sending every `podman`
+   call to `lstat /run/user/0: no such file or directory`. The path is
+   literal, `/run/user/1000`.
+2. **`Delegate=yes` is required.** Without a delegated cgroup subtree the
+   container fails with `error opening namespace handles: Permission denied`
+   — rootless Podman cannot create the container's cgroup under a root-owned
+   system unit cgroup without it.
+3. **`ExecStop` carries the `-` prefix.** A unit that parks before ever
+   starting a container has nothing to stop; an unprefixed failing `ExecStop`
+   turns the park into `failed` instead of `inactive`, hiding the
+   `pairing-needed` state behind a crash state.
+
+With those three, the system unit works in a real VM boot and the user-unit
+fallback was never needed. The rejected alternative, for the record: the
+spike's user unit in `~/.config/systemd/user/` plus linger, proven to a
+reboot but needing per-user wrappering for a `nologin` account.
 
 ### D4 — Kit state: bind directories under `/var/lib/otter/kits/`, not a named volume
 
@@ -283,31 +309,48 @@ dead device id.
 
 **Options.** The spike's raw unit (`ExecStart=podman run`, `Restart=always`)
 crash-restarts cleanly, but an unpaired dock exits asking for a TTY, so a
-fresh server would burn five restarts per burst into
-`StartLimitBurst` failure — "looping until failed", which is precisely what
-#7's last acceptance item forbids.
+fresh server would restart forever — and the VM showed systemd's default
+start limits never stop it, precisely what #7's last acceptance item
+forbids.
 
-**Recommendation: a wrapper gate.** `/usr/bin/otter-holt run` does three
-things before `exec`'ing the podman run: if the pairing credential
-(`$OTTER_HOLT_STATE/dock/credential.json`) is absent, or the previous start
-exited at the pairing prompt, it writes `pairing-needed` to
-`/run/otter/holt/status`, logs one line (`holt: waiting for pairing — run
-'sudo otter-holt pair'`), and exits 0. Exit 0 parks the unit in `inactive`
-(distinct from `failed`, and distinct from admin-stopped, which the admin did
-on purpose and does not want a status marker for); the code never lands in a
-log because dock never gets far enough to print one. Anything non-zero from
-the container still reaches systemd, which restarts after 5 s
-(`Restart=always`), and a genuine rapid crash-loop goes to `failed` by
-systemd's own rate limit within seconds — visible, not spinning.
+**Recommendation: a wrapper gate.** `/usr/bin/otter-holt run` checks the
+pairing state before `exec`'ing the podman run: if the pairing credential
+(`$OTTER_HOLT_STATE/dock/credential.json`) is absent, *or* dock just reported
+it unusable, it writes `pairing-needed` to `/run/otter/holt/status`, logs one
+line (`holt: waiting for pairing — run 'sudo otter-holt pair'`), and exits 0.
+Exit 0 parks the unit in `inactive` (distinct from `failed`, and distinct
+from admin-stopped, which the admin did on purpose and does not want a status
+marker for) — which takes `RestartPreventExitStatus=0`, because
+`Restart=always` otherwise restarts even clean exits and would turn the park
+into a loop; the pairing code never lands in a log because dock never gets
+far enough to print one.
 
-Denied-vs-crashed detection in detail: file-absence is checked directly on the
-host state directory (possible because D4 made it a plain path). The
-mid-flight revocation case (file exists, Capy says no) is detected by what
-dock prints when it exits; the exact exit behaviour of a revoked-but-credentialed
-dock was **not** exercised by the spike and is listed as an unproven item —
-implementation must observe it once and tune the wrapper's match, or fall back
-to letting systemd's rate limit park the unit with the marker written by a
-`OnFailure` drop-in if the output cannot be recognised.
+Park conditions, both measured in the VM (otter#21,
+`renders/AGEN-10/key-evidence.txt`):
+
+- **absent credential** — wiped state directory; file-absence is checked
+  directly on the host state path (possible because D4 made it a plain path).
+  The gate parks at zero restarts: `ActiveState=inactive`, `Result=success`,
+  `NRestarts=0`, still that way 35 s later.
+- **unusable credential** — revoked device: dock exits with
+  `/home/capy/.capy/dock/credential.json: is not a dock credential`, and that
+  exact string is the wrapper's first match (`the only copy: the container
+  runs --rm`, so the wrapper captures dock's output). A revoked kit parks
+  instead of crash-looping — `NRestarts=0`, 30 s later still `inactive`,
+  no `failed` state.
+
+**The crash half, and why the gate is not the loop protection.** A starter
+draft claimed "systemd's own rate limit" catches a genuine rapid crash-loop;
+that is false at `RestartSec=5`. The default `StartLimitBurst=5` starts per
+`StartLimitIntervalSec=10` can never trip when restarts are 5 s apart — a VM
+run watched the counter reach 9 and keep going — so the unit sets
+`StartLimitIntervalSec=300`/`StartLimitBurst=12` explicitly, and the loop ends
+at the twelfth start with `Result=start-limit-hit` and `ActiveState=failed`.
+The two layers have distinct jobs: the *gate* handles the common cases
+(unpaired, revoked) at zero restarts with an actionable instruction, and the
+*start limit* is the backstop that parks a genuinely pathological kit after
+about a minute of continuous failure. Any non-pairing, non-zero container
+exit still reaches systemd and restarts after 5 s (`Restart=always`).
 
 ### D8 — Discovery surface for the client (#9): identity, not addresses
 
@@ -412,22 +455,21 @@ bigger image label.
 ```mermaid
 flowchart TD
     B[boot: multi-user.target] --> G[otter-holt run gate]
-    G -->|credential.json absent| P["write /run/otter/holt/status=pairing-needed\nunit inactive (parked)\ndoctor: run 'sudo otter-holt pair'"]
+    G -->|"credential absent (wiped) or revoked\n(dock: is not a dock credential)"| P["write /run/otter/holt/status=pairing-needed\nexit 0, RestartPreventExitStatus=0\nunit inactive (parked), NRestarts=0\ndoctor: run 'sudo otter-holt pair'"]
     G -->|paired| R[podman run ... capy dock as uid 1000]
     R -->|exit 0 admin stop| S[unit inactive, no marker]
     R -->|crash, exit != 0| X[systemd restarts, RestartSec=5]
-    X -->|rapid loop| F["unit failed (StartLimitBurst) — visible, not spinning"]
-    R -->|dock exits at pairing prompt\n(revoked device)| G
+    X -->|12 starts in 300 s| F["Result=start-limit-hit, ActiveState=failed — visible, not spinning"]
 ```
 
-| Event | Behaviour | Spike evidence |
+| Event | Behaviour | Evidence |
 | --- | --- | --- |
-| Boot | unit starts from `multi-user.target`; linger provides `/run/user/1000` without a login | user-unit+linger variant proven through a real reboot; system-unit delta unproven (below) |
-| Dock process killed | container exits non-zero, systemd restarts in 5 s, same state dir, no re-pair | proven (`NRestarts=1`) |
+| Boot | unit starts from `multi-user.target`; linger provides `/run/user/1000` without a login | user-unit variant through a real reboot (spike); system unit + literal `XDG_RUNTIME_DIR` + `Delegate=yes` in the QEMU VM (otter#21) |
+| Dock process killed | container exits non-zero, systemd restarts in 5 s, same state dir, no re-pair | proven (`NRestarts=1`, spike); crash-loop half in the VM: 12th start ends `Result=start-limit-hit` (otter#21) |
 | Container recreated | state dir mounted at `/home/capy/.capy` re-pairs instantly, same device id | proven |
-| Image rebuilt | pairing and worktrees unaffected | proven (`--no-cache`) |
-| Package upgrade | new Containerfile; admin runs `otter-holt rebuild` + restart; manual by design in v0.1 | restart semantics proven; manual flow new |
-| Volume wiped / device revoked | parked in `pairing-needed`; re-pair creates a *new* device id; doctor prints "revoke the old device" | revocation flow per Capy docs, not spike-proven end to end |
+| Image rebuilt | pairing and worktrees unaffected | proven (`--no-cache`, spike); `otter-holt rebuild` exit 0, Dock 0.11.0 recorded (VM, otter#21) |
+| Package upgrade | new Containerfile; admin runs `otter-holt rebuild` + restart; manual by design in v0.1 | rebuild measured in the VM; upgrade-flow UX still manual by design |
+| Volume wiped / device revoked | park conditions both measured: absent file, and dock's `credential.json: is not a dock credential` for a revoked device — `inactive`, `NRestarts=0`, no loop; re-pair creates a *new* device id; doctor prints "revoke the old device" | VM measured (otter#21), on top of Capy's documented revocation flow |
 | Second kit (v0.4) | template unit `holt@<kit>`, new state dir per kit; paths and config already namespaced | not built, deliberately |
 
 **Health/signalling, smallest honest set.** Primary signal: the device's
@@ -496,27 +538,41 @@ failed states are visible on next login and doctor explains both.
   That is Capy's security design working as intended, not a defect to engineer
   around.
 
-### What the spike proved vs what implementation must prove
+### What the spike and the VM proved vs what is still open
 
-Proven (PR #12, extended by the reboot verification): glibc container, non-root
-uid 1000, `--userns=keep-id`, binary under `/opt/capy` beyond the volume, volume
-state surviving rebuild + recreate + reboot, systemd restart on kill, linger
-boot, env/log hygiene, container-as-own-device, `dock doctor` in-container.
+Proven by the spike (PR #12, extended by the reboot verification): glibc
+container, non-root uid 1000, `--userns=keep-id`, binary under `/opt/capy`
+beyond the volume, volume state surviving rebuild + recreate + reboot, systemd
+restart on kill, linger boot, env/log hygiene, container-as-own-device,
+`dock doctor` in-container.
 
-Not proven, and therefore the first verification steps of the implementation
-issue for #7:
+Proven by the implementation's QEMU VM run (otter#21, evidence in
+`renders/AGEN-10/` of the captain drive): the **system unit** (D3) with its
+three necessary details (literal `XDG_RUNTIME_DIR=/run/user/1000`,
+`Delegate=yes`, `-` prefixed `ExecStop`); the **bind-directory kit state**
+(D4) end to end — gate reads the pairing file from it, containers write to
+it; the **revoked-credential park** (D7) via dock's
+`is not a dock credential` string; the **explicit start limit** (D7) —
+defaults provably never trip at `RestartSec=5`; the **D3 + D9 container
+checks** on the unit's own kit (uid 1000, keep-id, `--cpus`/`--memory`
+knobs), `otter-holt rebuild` (exit 0, Dock version recorded), `pair`
+refusing a non-TTY with an actionable message (exit 2), and the in-container
+`capy dock doctor` from the host `doctor`.
 
-1. Rootless Podman under a **system unit** (`User=`, `XDG_RUNTIME_DIR=/run/user/%U`,
-   linger) on this CachyOS base. Fallback: the spike's user unit, unchanged
-   paths.
-2. **Bind-directory state** replacing the named volume (same semantics;
-   spike bind-mounted `src`, but the *pairing* state dir was a volume).
-3. Dock's exact **exit behaviour on a revoked-but-credentialed device**
-   (D7's detection); observe once, tune the wrapper.
-4. **Interactive pairing via `runuser` from a non-login agent account** in the
-   installer's TTY (spike paired from an interactive login shell).
-5. `--userns=keep-id:uid=` availability/behaviour, only if Charlie rejects
+Still open — the first verification steps that remain for #11 or whoever
+extends the role:
+
+1. **Interactive pairing via `runuser` from a non-login agent account** in
+   the installer's TTY, with a person approving the code in Capy's web app —
+   the VM proved the refusal path (no TTY → clear message, exit 2) and the
+   `runuser`-to-agent mechanics, but no human has approved a real pairing on
+   an otter install yet.
+2. `--userns=keep-id:uid=` availability/behaviour, only if Charlie rejects
    uid-1000-for-the-agent in open question 1.
+3. **Reboot of the system-unit shape** — the VM runs were live boots of a
+   verification ISO, not a reboot cycle of the system unit; the spike's
+   reboot proof covered the user-unit shape. Low risk, worth one boot loop
+   in #11.
 
 ## Deferred to v0.2+ (with reasons)
 
