@@ -22,6 +22,14 @@ FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff6
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8
 
+# ripgrep, pandoc and poppler-utils are the research tools (#10): search file
+# contents, convert between document formats, and read PDFs (pdftotext,
+# pdftoppm, pdfinfo, pdffonts, pdftohtml). Pandoc is ~175 MB on its own - it
+# embeds its writers and readers - and that is the price of the format support;
+# the upstream static 3.x tarball costs the same, so this is a version choice
+# (bookworm's 2.17, apt-maintained) rather than a size one. There is no TeX in
+# the image, so pandoc's *PDF* output is unavailable; HTML, DOCX, ODT, EPUB,
+# LaTeX source and plain text are not affected.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates \
@@ -31,11 +39,124 @@ RUN apt-get update \
       jq \
       less \
       openssh-client \
+      pandoc \
+      poppler-utils \
       procps \
       ripgrep \
       tar \
       unzip \
  && rm -rf /var/lib/apt/lists/*
+
+# Chromium, headless only, driven by Playwright.
+#
+# The browser is `chrome-headless-shell`, the build `chromium.launch()` runs in
+# headless mode: the ordinary way an agent loads a page. There is no X server
+# and no headed browser, which is why `playwright install-deps` is *not* used
+# here - that helper installs the headed Chromium's dependency set, adding
+# xvfb, libgl1-mesa-dri, libllvm15 and libz3-4 (~170 MB) that the headless
+# shell neither links nor uses. The list below is exactly what `ldd` reports
+# for the shell, installed with --no-install-recommends. The build refuses a
+# binary with an unresolved library further down, so a browser that gains a
+# dependency upstream fails the build instead of failing at launch.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      fonts-ipafont-gothic \
+      fonts-liberation \
+      fonts-noto-color-emoji \
+      fonts-unifont \
+      fonts-wqy-zenhei \
+      libasound2 \
+      libatk-bridge2.0-0 \
+      libatk1.0-0 \
+      libatspi2.0-0 \
+      libblkid1 \
+      libbsd0 \
+      libcap2 \
+      libdbus-1-3 \
+      libdrm2 \
+      libexpat1 \
+      libffi8 \
+      libgbm1 \
+      libgcrypt20 \
+      libglib2.0-0 \
+      libgpg-error0 \
+      liblz4-1 \
+      liblzma5 \
+      libmd0 \
+      libmount1 \
+      libnspr4 \
+      libnss3 \
+      libpcre2-8-0 \
+      libselinux1 \
+      libsystemd0 \
+      libudev1 \
+      libwayland-server0 \
+      libx11-6 \
+      libxau6 \
+      libxcb1 \
+      libxcomposite1 \
+      libxdamage1 \
+      libxdmcp6 \
+      libxext6 \
+      libxfixes3 \
+      libxi6 \
+      libxkbcommon0 \
+      libxrandr2 \
+      libxrender1 \
+      libzstd1 \
+      zlib1g \
+ && rm -rf /var/lib/apt/lists/*
+
+# Node.js, because Playwright is a JavaScript library and pnpm, tsx and the MCP
+# servers an agent reaches for are Node tools too. Debian's nodejs is 18, below
+# Playwright's Node >= 20 floor, so this is the upstream tarball, pinned and
+# multi-arch by TARGETARCH. The bundled C++ headers (~64 MB, for node-gyp) are
+# dropped: node-gyp fetches the matching headers when a native module needs
+# them.
+ARG NODE_VERSION=22.20.0
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      amd64|"") node_arch=x64 ;; \
+      arm64)    node_arch=arm64 ;; \
+      *) echo "unsupported build arch for node: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.gz" -o /tmp/node.tar.gz \
+ && tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1 \
+ && rm -rf /tmp/node.tar.gz \
+      /usr/local/CHANGELOG.md \
+      /usr/local/LICENSE \
+      /usr/local/README.md \
+      /usr/local/include/node \
+      /usr/local/share/doc \
+      /usr/local/share/man \
+ && node --version
+
+# Playwright, pinned so a rebuild is reproducible, with its browsers under /opt
+# (outside $HOME, like Dock) and world-readable so the uid 1000 kit can launch
+# them. --only-shell keeps the download to chrome-headless-shell + ffmpeg;
+# installing a browser installed a *full* Chromium as well (another ~170 MB)
+# that nothing here would use. An agent that needs another browser or a headed
+# one sets PLAYWRIGHT_BROWSERS_PATH to a writable directory first - see the
+# package README.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    NODE_PATH=/usr/local/lib/node_modules
+
+ARG PLAYWRIGHT_VERSION=1.65.2
+RUN npm install --global --no-fund --no-audit "playwright@${PLAYWRIGHT_VERSION}" \
+ && playwright install --only-shell chromium \
+ && npm cache clean --force \
+ && rm -rf /root/.npm /tmp/* \
+ && chmod -R a+rX /opt/ms-playwright
+
+# The build guard for the line above: a missing shared library is a broken
+# browser, and it must fail here, in the build, not in an agent's session.
+RUN for bin in /opt/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do \
+      [ -x "$bin" ] || { printf 'no headless shell at %s\n' "$bin" >&2; exit 1; }; \
+      missing=$(ldd "$bin" | grep 'not found' || true); \
+      if [ -n "$missing" ]; then \
+        printf 'missing shared libraries for %s:\n%s\n' "$bin" "$missing" >&2; exit 1; \
+      fi; \
+    done
 
 RUN groupadd -g 1000 capy \
  && useradd -u 1000 -g 1000 -m -s /bin/bash capy \
