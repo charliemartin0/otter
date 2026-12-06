@@ -102,7 +102,7 @@ base_packages() {
     printf '%s\n' \
         base linux-cachyos mkinitcpio e2fsprogs dosfstools \
         archlinux-keyring cachyos-keyring efibootmgr \
-        systemd-sysvcompat sudo nano less openssh tailscale \
+        systemd-sysvcompat sudo nano less openssh tailscale jq \
         otter-release
 }
 

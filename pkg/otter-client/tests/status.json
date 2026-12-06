@@ -1,0 +1,43 @@
+{
+  "Version": "1.86.2",
+  "BackendState": "Running",
+  "Self": {
+    "ID": "nSELF",
+    "HostName": "laptop",
+    "DNSName": "laptop.tailnet-abc.ts.net.",
+    "OS": "linux",
+    "Tags": ["tag:raft-client"],
+    "Online": true,
+    "TailscaleIPs": ["100.64.0.2"]
+  },
+  "Peer": {
+    "nSERVER1": {
+      "ID": "nSERVER1",
+      "HostName": "otter",
+      "DNSName": "otter.tailnet-abc.ts.net.",
+      "OS": "linux",
+      "Tags": ["tag:raft-server"],
+      "Online": true,
+      "TailscaleIPs": ["100.64.0.1"],
+      "sshHostKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureOnly"]
+    },
+    "nSERVER2": {
+      "ID": "nSERVER2",
+      "HostName": "otter-2",
+      "DNSName": "otter-2.tailnet-abc.ts.net.",
+      "OS": "linux",
+      "Tags": ["tag:raft-server"],
+      "Online": false,
+      "LastSeen": "2026-12-06T17:04:11Z",
+      "TailscaleIPs": ["100.64.0.3"]
+    },
+    "nNAS": {
+      "ID": "nNAS",
+      "HostName": "nas",
+      "DNSName": "nas.tailnet-abc.ts.net.",
+      "OS": "linux",
+      "Online": true,
+      "TailscaleIPs": ["100.64.0.4"]
+    }
+  }
+}

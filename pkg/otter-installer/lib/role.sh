@@ -151,6 +151,16 @@ join_tailnet() {
 
     local up=tailscale_up_url
     local -a args=(--hostname="$hostname" --advertise-tags="$tag" --timeout=600s)
+    local -a ssh_args=()
+    # The server also answers SSH through Tailscale's own identity-based path
+    # (design D8, amended by #9): the tailnet ACL decides who may log in, so no
+    # key has to be handed to a client for `tailscale ssh` to work. Its sshd
+    # stays, admin-only, for the tailnet whose policy does not grant it - the
+    # client prefers Tailscale SSH and falls back to OpenSSH.
+    if [[ $role == server ]]; then
+        args+=(--ssh)
+        ssh_args+=(--ssh)
+    fi
     if [[ $mode == key ]]; then
         up=tailscale_up_key
         args+=(--authkey="$key")
@@ -167,7 +177,7 @@ join_tailnet() {
         # The tagged attempt already set --advertise-tags on the backend, and
         # 'tailscale up' then refuses to change any setting unless every
         # non-default flag is mentioned again. --reset clears them first.
-        if "$up" --reset --hostname="$hostname" --authkey="$key" --timeout=600s; then
+        if "$up" --reset --hostname="$hostname" --authkey="$key" --timeout=600s "${ssh_args[@]}"; then
             TS_TAGGED=no
         else
             ts_stop
@@ -337,15 +347,68 @@ cleanup_live_mounts() {
     LIVE_OTTER_MOUNTS=0
 }
 
-client_stub() {
-    install -Dm0644 "$SHARE/client-role.md" "$TARGET/usr/share/doc/otter-host/client-role.md"
-    say ""
-    info "this machine is a client: it is on the tailnet and nothing else yet."
-    info "discovery, SSH to the server and Capy's client are #9's; what it consumes"
-    info "is /etc/otter/host.conf (role, tailnet name, tag) and D8's convention"
-    info "that servers carry tag:raft-server. The stub is"
-    info "/usr/share/doc/otter-host/client-role.md on the installed machine."
+# ---------------------------------------------------------------------------
+# The client role: find a server by tailnet identity and SSH to it, bounded.
+# Design: docs/design/client-role.md. Nothing here writes an address, a host
+# name or a key: the server is whatever carries tag:raft-server right now, and
+# /etc/otter/host.conf records only that tag (this host's identity) plus this
+# machine's own tailnet name.
+
+client_install() {
+    in_target <<'EOF'
+set -euo pipefail
+pacman -S --noconfirm --needed otter-client
+pacman -Q otter-client
+EOF
+    info "otter-client installed into the target from [otter]"
+
+    # Discovery and the SSH bound are only real if the two programs they need
+    # are the ones the installed machine will boot with.
+    in_target_sh 'test -x /usr/bin/otter-client' ||
+        die "otter-client is not executable in the target"
+    [[ -f $TARGET/etc/ssh/ssh_config.d/50-otter.conf ]] ||
+        die "the target has no /etc/ssh/ssh_config.d/50-otter.conf: ssh would not be bounded"
+    grep -q '^Include /etc/ssh/ssh_config.d/\*.conf' "$TARGET/etc/ssh/ssh_config" ||
+        die "the target's /etc/ssh/ssh_config does not include ssh_config.d: 50-otter.conf would be ignored"
+    info "ssh: bounded by /etc/ssh/ssh_config.d/50-otter.conf (ConnectTimeout $(ssh_config_timeout))"
 }
+
+ssh_config_timeout() {
+    local t
+    t=$(sed -nE 's/^[[:space:]]*ConnectTimeout[[:space:]]+([0-9]+).*/\1/p' \
+        "$TARGET/etc/ssh/ssh_config.d/50-otter.conf" 2>/dev/null | head -n1)
+    printf '%s' "${t:-?}"
+}
+
+client_motd() {
+    install -d -m 0755 "$TARGET/etc"
+    cat >"$TARGET/etc/motd" <<EOF
+Otter client - role: client, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
+
+  tailnet   sudo tailscale status
+  servers   otter-client find          (members carrying $(role_tag server))
+  connect   otter-client ssh [name]    bounded; /etc/ssh/ssh_config.d/50-otter.conf
+  health    otter-client doctor
+  config    /etc/otter/host.conf
+
+Sessions run in Capy's cloud against the server's kit: open Capy in a browser
+on any machine. Nothing here pairs a kit or starts a session for you.
+EOF
+}
+
+client_next_steps() {
+    say ""
+    info "this machine is a client: it finds servers by tailnet identity and SSHes to them."
+    info "As $ADMIN_USER, on the installed machine:"
+    info "  tailscale status      the tailnet, by name, never an address"
+    info "  otter-client find     servers carrying $(role_tag server)"
+    info "  otter-client ssh      a session on the first of them that is up"
+    info "  otter-client doctor   the workup, with a bounded SSH probe"
+    info "  ssh <server-name>     plain ssh works too, bounded by 50-otter.conf"
+    info "Sessions are Capy's, in its cloud, against the server's kit: open Capy in a"
+    info "browser on a machine that has one. This console cannot pair or start one."
+}
+
 
 # ---------------------------------------------------------------------------
 # Step 7: this host's record. Nothing else on the machine hard-codes a name or
@@ -373,6 +436,13 @@ OTTER_TAILSCALE_STATE="/var/lib/tailscale/tailscaled.state"
 OTTER_INSTALLED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 EOF
     chmod 0644 "$conf"
+    if [[ $role == client ]]; then
+        cat >>"$conf" <<EOF
+# What this client looks for (design D8): a tag, not an address. Every tailnet
+# member carrying it is a candidate server, so a second one needs no change here.
+OTTER_RAFT_SERVERS_TAG="$(role_tag server)"
+EOF
+    fi
     say ""
     say "  /etc/otter/host.conf on the installed machine:"
     grep -v '^#' "$conf" | sed 's/^/    /'
