@@ -218,7 +218,7 @@ ask_questions() {
 
     step "Role"
     say "  server  the always-on machine that hosts a Capy worker (holt + a kit)"
-    say "  client  a machine that joins the tailnet; #9 builds the rest of this role"
+    say "  client  a machine that finds servers by tailnet identity and SSHes to them"
     while :; do
         ask "Role (server or client)" server
         answer=$REPLY
@@ -382,7 +382,10 @@ install_system() {
         server_motd
         # host.conf is step 7 and was written above; nothing here changes it.
     else
-        client_stub
+        step "Client role: discovery, SSH, and Capy's client"
+        client_install
+        client_motd
+        client_next_steps
     fi
 }
 
@@ -401,6 +404,8 @@ finish() {
     say "    tailscale status"
     if [[ $ROLE == server ]]; then
         say "    systemctl status holt; sudo otter-holt doctor"
+    else
+        say "    otter-client find; otter-client doctor"
     fi
     say ""
 

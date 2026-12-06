@@ -384,9 +384,11 @@ metadata, all set by the installer (#6):
   when the joined node's actual tags do not match the role it installed
   (that warning lands with #6's installer).
 - **SSH**: standard sshd on the admin account only (key auth, set by #6);
-  `otter-agent` is `nologin`. `tailscale up --ssh` (Tailscale-managed SSH,
-  zero sshd config) is the obvious simplification but is untested here and
-  left as v0.2+.
+  `otter-agent` is `nologin`. `tailscale up --ssh` (Tailscale-managed SSH, zero
+  sshd config) was left as v0.2+ here; **#9 brought it into v0.1** as the
+  client's preferred path, with sshd kept admin-only as the fallback for a
+  tailnet whose policy does not grant it — see
+  `docs/design/client-role.md`, C2, and the amended `--ssh` in the installer.
 
 The server-side health command line for the client story:
 `ssh <magic-dns-name> 'sudo otter-holt doctor'` plus Capy's own device
