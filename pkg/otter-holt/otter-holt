@@ -48,11 +48,15 @@ usage: $prog <verb>
             person with a browser to approve the code in Capy
   rebuild   rebuild the image from the packaged Containerfile; needs root and
             network, and is pairing-neutral
+  token     store the kit's GitHub fine-grained token, read from stdin (never
+            from an argument: argv is visible in ps), or remove it with
+            --remove; the kit is mounted read-only at /run/secrets/otter/
   doctor    report the health of the unit, the kit, the image and the
             credentials seam; run it as root (or as the agent user)
 
 config   $conf
 state    $OTTER_HOLT_STATE (mounted at /home/capy/.capy)
+secrets  $OTTER_HOLT_CREDENTIALS (mounted read-only at /run/secrets/otter)
 unit     $unit
 
 This package does not create the agent user or the kit directories, and does
@@ -68,6 +72,16 @@ info() { printf '%s: %s\n' "$prog" "$*" >&2; }
 agent_uid() { id -u "$OTTER_AGENT_USER" 2>/dev/null; }
 
 agent_home() { getent passwd "$OTTER_AGENT_USER" | cut -d: -f6; }
+
+# A GitHub token is one line of letters, digits and underscores: fine-grained
+# tokens start github_pat_, classic ones gh[opsu]_. This is a shape check only -
+# whether GitHub accepts the token is a network question - but it is the same
+# check the container makes, so 'doctor' and the kit never disagree.
+token_shape_ok() {
+    local t=${1:-}
+    [[ -n $t && $t != *[!A-Za-z0-9_]* ]] || return 1
+    (( ${#t} >= 20 && ${#t} <= 512 ))
+}
 
 # Run a command as the agent user. Inside the service it is already that user;
 # from a root shell (pair, rebuild, doctor) it drops to the user the way the
@@ -188,6 +202,13 @@ cmd_run() {
     rm -f -- "$status_file"
     : >"$last_log" 2>/dev/null || last_log=/dev/null
 
+    # #8: the token is optional, so this never parks the unit and never fails
+    # the start. It is the one line that makes "why has this kit stopped
+    # pushing?" answerable from the journal alone.
+    if [[ ! -s $OTTER_HOLT_CREDENTIALS/github-token ]]; then
+        info "no GitHub token for kit $OTTER_HOLT_KIT: the kit starts, and gh and git push to GitHub fail until one is stored ('sudo $prog token')"
+    fi
+
     local rc=0
     set +e
     podman run --rm --name "$container" "${flags[@]}" \
@@ -268,8 +289,202 @@ cmd_rebuild() {
     info "image rebuilt: Dock ${version:-version unknown}; 'systemctl restart $unit' to run it"
 }
 
+# Store the kit's GitHub token, or remove it. The value is read from stdin and
+# only from stdin: as an argument it would sit in `ps` and /proc/<pid>/cmdline
+# for the life of the call. It is written as the agent user, 0600, into the one
+# directory the unit mounts read-only into that kit - and nowhere else.
+cmd_token() {
+    local remove=no
+    case ${1:-} in
+        '') ;;
+        --remove) remove=yes ;;
+        -h | --help) usage; exit 0 ;;
+        *)
+            die "the token is read from stdin, never from an argument (argv is visible in ps): '$prog token < file'"
+            ;;
+    esac
+
+    local uid
+    uid=$(agent_uid) ||
+        die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it before holt can store anything for it"
+    if (( EUID != 0 )) && [[ $EUID != "$uid" ]]; then
+        die "store the token as root (sudo $prog token) or as $OTTER_AGENT_USER: it is written as that user"
+    fi
+
+    local dir=$OTTER_HOLT_CREDENTIALS
+    local tok=$dir/github-token
+    [[ -d $dir ]] ||
+        die "credentials directory $dir is missing: the installer (#6) creates /var/lib/otter/kits/$OTTER_HOLT_KIT/credentials as 0700 $OTTER_AGENT_USER; '$prog doctor' names it"
+    [[ ! -L $dir ]] || die "$dir is a symlink: refusing to write a token through it"
+
+    # The only place a token may land: the kit's own directory, 0700, owned by
+    # the agent user. A mistyped OTTER_HOLT_CREDENTIALS must not publish it.
+    local perm owner
+    perm=$(stat -c %a -- "$dir" 2>/dev/null) || die "cannot stat $dir"
+    owner=$(stat -c %u -- "$dir" 2>/dev/null) || die "cannot stat $dir"
+    [[ $perm == 700 ]] ||
+        die "$dir is mode $perm, not 0700: refusing to write a token there (the installer creates it 0700)"
+    [[ $owner == "$uid" ]] ||
+        die "$dir is owned by uid $owner, not $uid ($OTTER_AGENT_USER): refusing to write a token there"
+
+    if [[ $remove == yes ]]; then
+        rm -f -- "$tok" || die "cannot remove $tok"
+        info "removed $tok: gh and git push to GitHub fail in the kit until a token is stored again"
+        info "a running kit keeps the gh copy it made at start until 'sudo systemctl restart $unit'"
+        return
+    fi
+
+    local token=
+    if [[ -t 0 ]]; then
+        printf 'GitHub token (fine-grained; input is not echoed): ' >&2
+        IFS= read -rsr token || true
+        printf '\n' >&2
+    else
+        IFS= read -r token || true
+    fi
+    token=${token%$'\r'}
+    [[ -n $token ]] || die "no token on stdin: nothing written"
+    token_shape_ok "$token" ||
+        die "that is not one GitHub token (${#token} bytes: a token is one line of letters, digits and underscores, 20-512 of them): nothing written"
+    case $token in
+        github_pat_*) ;;
+        *) info "note: that is a classic token, not the fine-grained kind (#8 asks for fine-grained, scoped to one repository)" ;;
+    esac
+
+    # Write to a dotfile beside the target and rename: a reader (the kit has the
+    # directory mounted) never sees a half-written token.
+    local tmp
+    tmp=$(as_agent mktemp -p "$dir" .github-token.XXXXXX) ||
+        die "cannot create a temporary file in $dir as $OTTER_AGENT_USER"
+    # shellcheck disable=SC2064 # $tmp has to expand now, while it exists
+    trap "as_agent rm -f -- '$tmp' 2>/dev/null || true" EXIT
+    printf '%s\n' "$token" | as_agent tee -- "$tmp" >/dev/null ||
+        die "cannot write $tmp as $OTTER_AGENT_USER"
+    as_agent chmod 0600 -- "$tmp" || die "cannot set $tmp to 0600"
+    as_agent mv -f -- "$tmp" "$tok" || die "cannot move $tmp into place as $tok"
+    trap - EXIT
+
+    local size mode
+    size=$(stat -c %s -- "$tok" 2>/dev/null) || die "wrote $tok but cannot stat it"
+    mode=$(stat -c '%a %u:%g' -- "$tok" 2>/dev/null) || die "wrote $tok but cannot stat it"
+    info "stored $tok ($mode, $size bytes) for kit $OTTER_HOLT_KIT"
+    local extra
+    extra=$(find "$dir" -mindepth 1 -maxdepth 1 -type f ! -name github-token ! -name '.github-token.*' 2>/dev/null)
+    if [[ -n $extra ]]; then
+        info "warning: $dir also holds $(tr '\n' ' ' <<<"$extra"): the whole directory is mounted into the kit, and this seam carries github-token only - model keys never live on the server"
+    fi
+    info "'sudo systemctl restart $unit' so the running kit's gh config points at it"
+}
+
 report() { printf '  %-16s %s\n' "$1" "$2"; }
 hint() { printf '  %-16s %s\n' '' "$1"; }
+
+# The three #8 helpers below run inside cmd_doctor and count a finding the same
+# way it does (bash scopes `problems` dynamically to the caller): a missing
+# token is survivable and only hinted, anything stored but unusable is a
+# problem.
+
+# The host-side state: the file the unit mounts read-only into the kit.
+doctor_token() {
+    [[ -d $OTTER_HOLT_CREDENTIALS ]] || return 0 # the directory loop reported it
+    local tok=$OTTER_HOLT_CREDENTIALS/github-token
+    local state=absent size=0 body= perm= owner=
+    if [[ -e $tok ]]; then
+        if [[ ! -f $tok ]]; then
+            state=not-a-file
+        else
+            size=$(stat -c %s -- "$tok" 2>/dev/null) || size=0
+            perm=$(stat -c %a -- "$tok" 2>/dev/null) || perm=unknown
+            owner=$(stat -c %u -- "$tok" 2>/dev/null) || owner=unknown
+            # `$(<file 2>/dev/null)` reads nothing in bash: the extra
+            # redirection defeats the no-command special case (a VM caught it
+            # reporting a 94-byte token as "none stored").
+            body=$(cat -- "$tok" 2>/dev/null) || body=
+            body=${body%$'\r'}
+            if [[ -z $body ]]; then state=empty
+            elif token_shape_ok "$body"; then state=present
+            else state=malformed; fi
+        fi
+    fi
+    case $state in
+        present)
+            local ownerlabel
+            ownerlabel=$(stat -c '%U:%G' -- "$tok" 2>/dev/null) || ownerlabel=unknown
+            report github-token "$perm $ownerlabel $size bytes, stored $(stat -c '%y' -- "$tok" | cut -d. -f1)"
+            local uid=
+            uid=$(agent_uid) || uid=1000
+            if [[ $perm != 600 ]]; then
+                hint "the file is mode $perm, not 0600: any OS user can read this kit's token ('sudo $prog token' rewrites it 0600)"
+                problems=$((problems + 1))
+            elif [[ $owner != "$uid" ]]; then
+                hint "the file is owned by uid $owner, not $uid ($OTTER_AGENT_USER): the kit will not be able to read it ('sudo $prog token' rewrites it as the agent user)"
+                problems=$((problems + 1))
+            fi
+            ;;
+        absent | empty)
+            report github-token "none stored: the kit runs, and gh and git push to GitHub fail"
+            hint "store one on the server, from stdin and never as an argument: 'sudo $prog token < file'"
+            ;;
+        unreadable)
+            report github-token "MISSING a readable $tok"
+            hint "store it again as the agent user: 'sudo $prog token < file'"
+            problems=$((problems + 1))
+            ;;
+        not-a-file)
+            report github-token "NOT A FILE $tok: this seam stores one plain file"
+            problems=$((problems + 1))
+            ;;
+        malformed)
+            report github-token "NOT A TOKEN $tok ($size bytes): one line of letters, digits and underscores"
+            hint "store it again: 'sudo $prog token < file'"
+            problems=$((problems + 1))
+            ;;
+    esac
+}
+
+# The whole directory is what gets mounted, so anything else in it is a secret
+# the kit can read that this seam never put there. That is the boundary, not a
+# style point: model keys live in Capy's web app and never on the server.
+doctor_token_extra_files() {
+    [[ -d $OTTER_HOLT_CREDENTIALS ]] || return 0
+    local names=() f
+    while IFS= read -r f; do
+        names+=("${f##*/}")
+    done < <(find "$OTTER_HOLT_CREDENTIALS" -mindepth 1 -maxdepth 1 ! -name github-token ! -name '.github-token.*' 2>/dev/null)
+    (( ${#names[@]} )) || return 0
+    report credentials+ "also holds ${names[*]}"
+    hint "the whole directory is mounted into the kit: this seam carries that kit's GitHub token and nothing else, and model keys never live on the server - take the rest out"
+    problems=$((problems + 1))
+}
+
+# Whether the token in the running kit works, in words that tell a rejected
+# token apart from a github.com the kit cannot reach.
+doctor_github_auth() {
+    local out= rc=0
+    set +e
+    out=$(as_agent timeout 30 podman exec "$container" gh auth status 2>&1)
+    rc=$?
+    set -e
+    if [[ $out == *"Logged in to github.com"* ]]; then
+        report github "gh auth status: logged in to github.com ($(grep -Eo 'account [^ ]+|as [^ ]+' <<<"$out" | head -n1 | sed 's/^account //; s/^as //'))"
+        return 0
+    fi
+    if [[ $out =~ (HTTP\ 401|Bad\ credentials|Requires\ authentication|authentication\ failed) ]]; then
+        report github "github.com REJECTED the token (401): expired, revoked, or not scoped to the repo"
+        hint "store a fresh fine-grained token (contents: read, that repository): 'sudo $prog token', then 'sudo systemctl restart $unit'"
+        problems=$((problems + 1))
+        return 1
+    fi
+    if (( rc == 124 )) || [[ $out =~ (dial\ tcp|no\ such\ host|Could\ not\ resolve|network\ is\ unreachable|Temporary\ failure|context\ deadline) ]]; then
+        report github "could not reach github.com: this says nothing about the token"
+        hint "check the kit's network: podman exec $container getent hosts github.com"
+        return 1
+    fi
+    report github "gh auth status failed (exit $rc): $(tail -n1 <<<"$out")"
+    hint "gh and git are wired at image build time: if the image predates that, 'sudo $prog rebuild && sudo systemctl restart $unit'"
+    problems=$((problems + 1))
+    return 1
+}
 
 cmd_doctor() {
     local uid= problems=0
@@ -346,13 +561,8 @@ cmd_doctor() {
             problems=$((problems + 1))
         fi
     done
-    if [[ -d $OTTER_HOLT_CREDENTIALS ]]; then
-        local nfiles
-        nfiles=$(find "$OTTER_HOLT_CREDENTIALS" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | wc -l)
-        if (( nfiles == 0 )); then
-            hint "no #8 credential files yet: the kit starts and warns without one"
-        fi
-    fi
+    doctor_token
+    doctor_token_extra_files
 
     local running=
     if [[ -n $uid ]]; then
@@ -393,6 +603,23 @@ cmd_doctor() {
     fi
 
     if [[ -n $running ]]; then
+        printf '\n  credentials inside %s (#8)\n' "$container"
+        local cstatus= csrc=0
+        set +e
+        cstatus=$(as_agent podman exec "$container" otter-credentials status 2>&1)
+        csrc=$?
+        set -e
+        printf '%s\n' "$cstatus"
+        if (( csrc == 0 )); then
+            doctor_github_auth || true
+        elif [[ $cstatus == *"executable file not found"* || $cstatus == *"no such file or directory"* ]]; then
+            report image "the kit's image predates the credentials wiring (no otter-credentials in it)"
+            hint "rebuild it: 'sudo $prog rebuild && sudo systemctl restart $unit'"
+            problems=$((problems + 1))
+        else
+            hint "no usable GitHub token in the kit: the line above says which, and 'sudo $prog token' stores one"
+            problems=$((problems + 1))
+        fi
         printf '\n  capy dock doctor (inside %s)\n' "$container"
         if ! as_agent podman exec "$container" capy dock doctor; then
             hint "capy dock doctor did not pass: journalctl -u $unit -n 50"
@@ -424,6 +651,7 @@ case ${1:-} in
     run) cmd_run ;;
     pair) cmd_pair ;;
     rebuild) cmd_rebuild ;;
+    token) shift; cmd_token "$@" ;;
     doctor) cmd_doctor ;;
     -h | --help | help) usage ;;
     '') usage >&2; exit 2 ;;

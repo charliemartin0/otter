@@ -1,0 +1,16 @@
+#!/bin/sh
+# otter-entrypoint - the kit container's first process.
+#
+# It wires the #8 credentials seam and then becomes Dock, unchanged:
+#
+#   1. otter-credentials sync turns /run/secrets/otter/github-token (mounted
+#      read-only by holt) into the gh config directory gh and git read.
+#   2. exec capy "$@" is the image's old ENTRYPOINT/CMD, byte for byte.
+#
+# A missing, empty or malformed token prints one line on stderr - which podman
+# puts in the journal - and the container keeps running. That is the contract:
+# a kit without a GitHub token still starts, and `otter-holt doctor` says why
+# git and gh will fail.
+set -u
+/usr/local/bin/otter-credentials sync || true
+exec /opt/capy/bin/capy "$@"
