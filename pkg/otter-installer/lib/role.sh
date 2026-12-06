@@ -70,14 +70,17 @@ tailscale_up_url() {
 
 # Auth-key login: capture first, print afterwards with anything key-shaped
 # redacted, so a rejected key can never be copied out of the console or a
-# serial transcript.
+# serial transcript. Tailscale names a key identifier in its rejection line
+# ('backend error: invalid key: API key <id> not valid'), which is not the
+# secret but is still a key-shaped token; mask it with the keys themselves.
 tailscale_up_key() {
     local rc=0
     set +e
     ts up "$@" >"$TS_UP_LOG" 2>&1
     rc=$?
     set -e
-    sed -E 's/tskey-[A-Za-z0-9_.-]+/tskey-REDACTED/g' "$TS_UP_LOG" | sed 's/^/  /'
+    sed -E -e 's/tskey-[A-Za-z0-9_.-]+/tskey-REDACTED/g' \
+           -e 's/(API key )[A-Za-z0-9_.-]+/\1REDACTED/g' "$TS_UP_LOG" | sed 's/^/  /'
     return $rc
 }
 
