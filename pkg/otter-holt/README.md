@@ -9,9 +9,11 @@ layer the installer creates. Design: `docs/design/server-role.md` (PR #20).
 | Path | What it is |
 | --- | --- |
 | `/usr/lib/systemd/system/holt.service` | System unit, `User=otter-agent`, `Restart=always`, `RestartSec=5` |
-| `/usr/bin/otter-holt` | `run`, `pair`, `rebuild`, `doctor` |
+| `/usr/bin/otter-holt` | `run`, `pair`, `rebuild`, `token`, `doctor` |
 | `/etc/otter/holt.conf` | `EnvironmentFile` for the unit, `backup=` (so edits survive as `.pacnew`) |
 | `/usr/share/otter/holt/Containerfile` | Image build context for `capy-dock`-shaped kit image (Debian bookworm-slim, uid 1000 `capy`, Dock under `/opt/capy`) |
+| `/usr/share/otter/holt/otter-credentials` | Goes into the image at `/usr/local/bin/otter-credentials`: turns the mounted token into gh's config, and reports what the kit can see |
+| `/usr/share/otter/holt/otter-entrypoint` | Goes into the image as `ENTRYPOINT`: runs the sync above, then `exec capy "$@"` |
 | `/usr/share/doc/otter-holt/README.md` | This file |
 
 What it deliberately does **not** own, and never creates: the `otter-agent`
@@ -69,13 +71,130 @@ image built before the unit is started; network up before step 4.
 - `rebuild` is pairing-neutral: the state lives in the bind directory, so an
   image rebuild and `systemctl restart holt` never re-pair.
 - `doctor` is the local workup: config, agent user, unit state, status marker,
-  pairing credential and its device id, the three kit directories, the
-  container, the image age and the resolved Dock version, linger, and
+  pairing credential and its device id, the three kit directories, the kit's
+  GitHub token (host file and, inside the running container, `gh auth status`),
+  the container, the image age and the resolved Dock version, linger, and
   `capy dock doctor` inside the running container. It also states the same-uid
   limit in plain words.
 
 `systemctl status holt` and `journalctl -u holt` are the primary signals; the
 unit is quiet in steady state.
+
+## The kit's GitHub token (#8)
+
+One GitHub fine-grained token per kit: stored once on the server, mounted into
+that kit and into nothing else. The contract is `docs/design/server-role.md`
+§ "To #8 — the credential seam"; this is the package's implementation of it.
+
+| Where | What | Who writes it |
+| --- | --- | --- |
+| `$OTTER_HOLT_CREDENTIALS/github-token` on the host | the token, `0600`, owned by `otter-agent`, in the kit's `0700` credentials directory | `otter-holt token` |
+| `/run/secrets/otter/` in the kit | that same directory, mounted **read-only** | `run` (`-v …:/run/secrets/otter:ro`), and `pair` and the probe, which share its flags |
+| `~/.config/gh/hosts.yml` in the kit | gh's own config file for `github.com`, `0600`, written from the token at container start, gone with the container | `otter-credentials sync`, first thing in `otter-entrypoint` |
+| `/etc/gitconfig` in the image | `credential.https://github.com.helper = !/usr/bin/gh auth git-credential`, plus `url.insteadOf` for the ssh URLs repositories print | the Containerfile, at build time |
+
+### Storing, rotating, removing
+
+The token is read from **stdin**, never from an argument: argv is visible in
+`ps` to every user on the host for the life of the call.
+
+```sh
+sudo otter-holt token < ~/github-token.txt     # from a file
+sudo otter-holt token                          # or type it; input is not echoed
+sudo systemctl restart holt                    # so the kit's gh config is rewritten
+```
+
+`token` refuses to write anywhere except the kit's own credentials directory,
+and refuses that directory if it is not `0700` and owned by `otter-agent` — a
+mistyped `OTTER_HOLT_CREDENTIALS` cannot publish a token. It writes with
+`umask 077` to a dotfile beside the target and renames it, so a running kit
+never has the directory open on a half-written token. It prints the path, the
+mode and the byte count, never the value.
+
+**Rotation** is the same command with the new token, then
+`systemctl restart holt`: the kit's `hosts.yml` is written at container start,
+so a restart is what makes the new token the one gh and git use. Rebuild the
+image for nothing — rotation never touches a layer. **Removing** it is
+`sudo otter-holt token --remove` (the kit keeps the copy it made at start until
+it restarts, and that copy is inside the container, never on the host).
+
+### What a shell in the worktree gets
+
+- `gh auth status`, `gh repo view`, `gh pr create …` — the token; `gh auth
+  status` names the token's real account, because gh asks GitHub whose token it
+  is.
+- `git push`, `git clone`, `git fetch` over **https**, in any directory: the
+  repository-level helper answers from the same `hosts.yml`.
+- `git@github.com:owner/repo` URLs, because `/etc/gitconfig` rewrites them to
+  https. The image has no ssh key and no agent, so https is the only transport
+  a kit has; the rewrite is what keeps a pasted ssh URL from failing.
+
+### Absent, empty, invalid: the kit still starts
+
+That is the acceptance path, and it is deliberate rather than incidental:
+
+| State on the server | The kit | `otter-holt doctor` |
+| --- | --- | --- |
+| no `github-token`, or an empty file | starts and runs; `run` logs one line before the container and `otter-entrypoint` one after | `github-token  none stored: the kit runs, and gh and git push to GitHub fail` + the command that stores one |
+| present, `0600`, owned by the agent | starts; `gh auth status` in the kit reports the account | `github-token  600 otter-agent:otter-agent 93 bytes, stored …` and `github  gh auth status: logged in to github.com (…)` |
+| present but `0644`, or owned by someone else | starts; the kit may or may not read it | a problem, with the mode that is wrong and the command that rewrites it |
+| present but not one token line | starts; `otter-credentials` says so in the journal | a problem: `NOT A TOKEN …` |
+| present and well-formed but GitHub rejects it (revoked, wrong scope) | starts; `gh` and `git` fail with a 401 | `github  github.com REJECTED the token (401) …` and how to store a fresh one |
+| present but the host cannot reach github.com | starts | says so and says that this is the network, not the token |
+
+Nothing in this seam gates a start: `run` parks only for pairing, and the
+entrypoint never fails on credentials. "Why did the kit stop pushing?" is
+answered by `journalctl -u holt` (two lines, one from each side) and by
+`otter-holt doctor`, without reading a log inside the container.
+
+### Isolation, stated exactly
+
+- The kit sees `/run/secrets/otter/` read-only and nothing else of the host:
+  not the host's `~/.config/gh`, not `/var/lib/otter/` (its own `home/` and
+  `src/` are the only other mounts), not another kit's credentials directory.
+- The token is **not an environment variable anywhere**: the seam adds no
+  environment variable at all — gh's own default config directory is used — so
+  `podman inspect` and `ps e` show the image's own `PATH`/`HOME`/`LANG` and
+  nothing that mentions GitHub. That is why `holt.conf` never gets a token and
+  the container is not run with `--env`, and why the design forbids a unit
+  `Environment=` line.
+- It is **not an image layer**: no build step reads a token, so `podman save`,
+  the image store, and every kit built from the same image carry none.
+- The copy inside the kit is `~/.config/gh/hosts.yml`, mode `0600`, inside the
+  container: it dies with the container and lives nowhere on the host.
+- `otter-credentials` and `doctor` never print the token, not even masked. A
+  bare `gh auth status` **does**: the gh 2.23 in this image prints the token's
+  first 34 characters before masking the rest (observed in a VM). Those 34
+  characters do not authenticate anything, but they are the token's own id —
+  keep `gh auth status` output out of issues and logs, and quote
+  `otter-holt doctor` instead.
+- What this does **not** buy: rootless Podman is not a sandbox against uid 1000
+  or root. The agent user can read its own token, and root can read every kit's
+  — single-admin server, stated so nobody rediscovers it as a surprise. What it
+  does buy is no token in the host environment, no token in the host's `~/.capy`
+  or `~/.config/gh`, and nothing readable by any other OS user.
+
+### Why `hosts.yml` says `user: x-access-token`
+
+gh's config wants a username beside the token, and a token does not say who owns
+it without a network call, which a container start may not be able to make.
+`x-access-token` is GitHub's documented username for a token-as-password
+(`https://x-access-token:<token>@github.com/…`) and works for fine-grained and
+classic PATs, so git's helper sends it as the username and the token as the
+password. `gh` itself resolves the account name over the API and prints the
+real one — observed in a VM: `✓ Logged in to github.com as charliemartin0`.
+Nothing here invents an identity: every API call returns what the token itself
+is permitted.
+
+### What this seam is not: model keys
+
+It carries one thing — that kit's GitHub token — and model keys are not here
+and cannot be added here. Model keys live in **Capy's web app**, where a
+session gets them from Capy, not from the server. The reason is not tidiness:
+the whole directory is mounted into the kit, so a second file in it is a second
+secret every process in that container can read, on a host where rootless
+Podman fences neither the agent uid nor root. `otter-holt doctor` reports any
+other file in the directory by name, as a problem.
 
 ## Research tools in the kit image (#10)
 
