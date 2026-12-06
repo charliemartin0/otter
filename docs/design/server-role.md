@@ -383,15 +383,25 @@ metadata, all set by the installer (#6):
   used") — so the doc promises no key reuse, and the installer should warn
   when the joined node's actual tags do not match the role it installed
   (that warning lands with #6's installer).
-- **SSH**: standard sshd on the admin account only (key auth, set by #6);
-  `otter-agent` is `nologin`. `tailscale up --ssh` (Tailscale-managed SSH, zero
-  sshd config) was left as v0.2+ here; **#9 brought it into v0.1** as the
-  client's preferred path, with sshd kept admin-only as the fallback for a
-  tailnet whose policy does not grant it — see
-  `docs/design/client-role.md`, C2, and the amended `--ssh` in the installer.
+- **SSH**: one rule decides, and it lives in the tailnet. `tailscale up
+  --ssh` — which #9 brought into v0.1 and the installer now passes — makes
+  tailscaled answer port 22 for tailnet connections, and the rule's
+  `users:` entry, not sshd's accounts, decides which account a session
+  becomes; the v0.1 path measured across both VMs is
+  `tailscale ssh root@<node>` (`renders/AGEN-15`,
+  `docs/design/client-role.md` C2). Local sshd stays admin-only (key auth,
+  set by #6; `otter-agent` is `nologin`) as the fallback for a server joined
+  *without* `--ssh`. Either way, reaching a tagged server at all is tailnet
+  policy, not installed state: **a tagged device has no user identity**, so
+  a member's device needs an explicit `ssh` rule (or `tcp:22` grant)
+  naming the account — our two-VM tailnet grants the raft as `root`
+  (`renders/AGEN-11`, and the AGEN-15 measurement above rides on it). A
+  fresh tailnet without such a rule strands the server, and nothing
+  installed on the server can fix that from inside.
 
 The server-side health command line for the client story:
-`ssh <magic-dns-name> 'sudo otter-holt doctor'` plus Capy's own device
+`tailscale ssh root@<magic-dns-name> 'otter-holt doctor'` (the v0.1 path
+above; the session is already root, so no `sudo`) plus Capy's own device
 online/offline state.
 
 ### D9 — Resource limits: config knobs exist, default off
@@ -442,8 +452,13 @@ with an auth key minted with the tag matching the role being installed**
 from the installer's `--advertise-tags` (D8). After the join, verify the
 node's actual `tailscale status` tags against the role and warn on mismatch
 — a node tagged as the other role is invisible to the wrong half of the
-raft's ACLs. Do not promise key reuse even for keys with the reusable flag
-set: every enrolment measured spent its key.
+raft's ACLs. **Constraint on the retry path:** a join whose `--advertise-tags`
+was refused leaves the flag in the node's stored state, and a later
+`tailscale up` refuses to change anything unless every non-default flag is
+restated — the retry must start from `tailscale up --reset` (otter#28),
+or it reports a settings conflict instead of joining. Do not promise key
+reuse even for keys with the reusable flag set: every enrolment measured
+spent its key.
 
 ### To #8 — the credential seam
 
@@ -465,12 +480,15 @@ set: every enrolment measured spent its key.
 
 ### To #9 — the client's finding surface
 
-Everything the client needs is in D8: MagicDNS name, `tag:raft-server`, sshd to
-the admin account, no other listening service. Discovery rests entirely on the
-server's join key having carried `tag:raft-server` (D8: the tag comes from the
-key), so the client's tag queries — and any ACLs built on them — only hold if
-the server was enrolled with the right key. Nothing about the kit is
-addressable over the tailnet, and Capy sessions do not traverse it.
+Everything the client needs is in D8: MagicDNS name, `tag:raft-server`, and
+the tailnet `ssh` rule that lets a member device reach a tagged server at
+all — the v0.1 path is `tailscale ssh root@<name>`, with sshd the
+admin-only fallback for a server joined without `--ssh`. That rule is
+policy on the tailnet, not anything the server installs. Discovery rests
+entirely on the server's join key having carried `tag:raft-server` (D8: the
+tag comes from the key), so the client's tag queries — and any ACLs built on
+them — only hold if the server was enrolled with the right key. Nothing about
+the kit is addressable over the tailnet, and Capy sessions do not traverse it.
 
 ### To #10 — the research tools
 
