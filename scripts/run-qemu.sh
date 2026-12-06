@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Boot a built ISO headlessly in QEMU/KVM and drive its serial console.
-# Usage: scripts/run-qemu.sh [iso]   (defaults to the newest out/agentos-*.iso)
+# Usage: scripts/run-qemu.sh [iso]   (defaults to the newest out/otter-*.iso)
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-iso=${1:-$(find "$repo_root/out" -maxdepth 1 -name 'agentos-*.iso' -printf '%T@ %p\n' \
+iso=${1:-$(find "$repo_root/out" -maxdepth 1 -name 'otter-*.iso' -printf '%T@ %p\n' \
     | sort -n | tail -1 | cut -d' ' -f2-)}
 [[ -n ${iso:-} && -f $iso ]] || {
     printf 'run-qemu: no ISO found; run scripts/build-iso.sh first\n' >&2
