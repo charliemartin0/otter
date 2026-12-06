@@ -30,6 +30,9 @@ cat >"$stub/ssh" <<'EOF'
 #!/usr/bin/env bash
 for arg in "$@"; do
     if [[ $arg == "true" ]]; then
+        if [[ -n ${STUB_SSH_MESSAGE:-} ]]; then
+            printf '%s\n' "$STUB_SSH_MESSAGE" >&2
+        fi
         exit "${STUB_SSH_RC:-0}"
     fi
 done
@@ -145,6 +148,14 @@ expect_in "doctor: the role from host.conf" "client" "$out"
 expect_in "doctor: the discovery tag" "tag:raft-server" "$out"
 expect_in "doctor: the probe says how it authenticated" "reachable, key authentication" "$out"
 expect_in "doctor: says sessions are not this machine's" "Capy sessions run in Capy's cloud" "$out"
+
+# --- doctor's probe classifies what came back, and never exits non-zero ----
+out=$(STUB_SSH_RC=255 STUB_SSH_MESSAGE="ssh: connect to host otter port 22: Connection timed out" "$cli" doctor 2>&1)
+expect_in "doctor: a timed-out probe reads as unreachable" "unreachable" "$out"
+expect_missing "doctor: an unreachable server is not an error exit" "otter-client:" "$out"
+
+out=$(STUB_SSH_RC=255 STUB_SSH_MESSAGE="charlie@otter: Permission denied (publickey,password)." "$cli" doctor 2>&1)
+expect_in "doctor: a password-only server reads as reachable" "reachable, wants a password" "$out"
 
 # --- host.conf is optional, and the convention still applies ---------------
 json=$(OTTER_HOST_CONF=/nonexistent "$cli" find --json 2>&1)

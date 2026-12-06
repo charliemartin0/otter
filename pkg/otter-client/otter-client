@@ -324,32 +324,28 @@ cmd_ssh() {
 # takes this machine's key, "Permission denied" means the host is there and
 # wants a password, anything else is classified as unreachable.
 probe_ssh() {
-    local host=$1 out rc
+    local host=$1 out rc line
     set +e
     out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) \
         ssh -o BatchMode=yes -o ConnectTimeout="$DEFAULT_CONNECT_TIMEOUT" \
         -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "$host" true 2>&1)
     rc=$?
     set -e
-    case $out in
-        "") [[ $rc == 0 ]] && { printf 'reachable, key authentication'; return 0; } ;;
-    esac
-    case $out in
-        *"Permission denied"* | *"publickey,password"*)
-            printf 'reachable, wants a password (or a key)'
-            ;;
-        *"timed out"* | *"No route to host"* | *"Network is unreachable"*)
-            ((rc == 124)) && printf 'unreachable: no answer within %ds' "$DEFAULT_CONNECT_TIMEOUT"
-            ((rc != 124)) && printf 'unreachable: %s' "${out%%$'\n'*}"
-            ;;
-        *"Connection refused"*)
-            printf 'reachable, but sshd refused the connection'
-            ;;
-        *)
-            ((rc == 124)) && printf 'unreachable: no answer within %ds' "$DEFAULT_CONNECT_TIMEOUT"
-            ((rc != 124)) && printf '%s' "${out%%$'\n'*}"
-            ;;
-    esac
+    line=${out%%$'\n'*}
+    # Always returns 0: doctor reports the classification, it does not fail on
+    # an unreachable server (that is what the line is for).
+    if ((rc == 0)); then
+        printf 'reachable, key authentication'
+    elif [[ $out == *"Permission denied"* || $out == *"publickey,password"* ]]; then
+        printf 'reachable, wants a password (or a key)'
+    elif [[ $out == *"Connection refused"* ]]; then
+        printf 'reachable, but sshd refused the connection'
+    elif ((rc == 124)); then
+        printf 'unreachable: no answer within %ds' "$DEFAULT_CONNECT_TIMEOUT"
+    else
+        printf 'unreachable: %s' "${line:-no answer}"
+    fi
+    return 0
 }
 
 cmd_doctor() {
