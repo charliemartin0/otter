@@ -404,6 +404,7 @@ finish() {
     say "    tailscale status"
     if [[ $ROLE == server ]]; then
         say "    systemctl status holt; sudo otter-holt doctor"
+        say "    sudo otter-raft add-client   (add a second machine: it runs the printed line)"
     else
         say "    otter-client find; otter-client doctor"
     fi
