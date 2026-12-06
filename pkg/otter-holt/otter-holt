@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# otter-holt - the holt server role's daemon and admin CLI.
+#
+#   run      the unit's ExecStart: start the kit, or park the unit when the kit
+#            still needs pairing (exit 0, no restart, no crash-loop)
+#   pair     interactive first pairing / re-pairing, as the agent user
+#   rebuild  rebuild the kit image from the packaged Containerfile
+#   doctor   report the health of the unit, the kit state and the image
+#
+# This package owns the Capy-shaped half of the server role. The generic half -
+# the otter-agent user, /var/lib/otter/kits/<kit>/, linger - belongs to the
+# installer (#6); see /usr/share/doc/otter-holt/README.md for the order it has
+# to do those in. Nothing here creates a user or a /var/lib/otter path.
+set -euo pipefail
+
+prog=${0##*/}
+conf=${OTTER_HOLT_CONF:-/etc/otter/holt.conf}
+container=kit
+unit=holt.service
+containerfile=/usr/share/otter/holt/Containerfile
+build_context=/usr/share/otter/holt
+status_dir=/run/otter/holt
+status_file=$status_dir/status
+last_log=$status_dir/last-run.log
+
+if [[ -r $conf ]]; then
+    # shellcheck source=/dev/null
+    . "$conf"
+fi
+
+: "${OTTER_AGENT_USER:=otter-agent}"
+: "${OTTER_HOLT_KIT:=kit-1}"
+: "${OTTER_HOLT_IMAGE:=otter-holt:local}"
+: "${OTTER_HOLT_STATE:=/var/lib/otter/kits/kit-1/home}"
+: "${OTTER_HOLT_REPOS:=/var/lib/otter/kits/kit-1/src}"
+: "${OTTER_HOLT_CREDENTIALS:=/var/lib/otter/kits/kit-1/credentials}"
+: "${OTTER_HOLT_CPUS:=}"
+: "${OTTER_HOLT_MEMORY:=}"
+
+usage() {
+    cat <<EOF
+usage: $prog <verb>
+
+  run       unit ExecStart: start the kit, or park the unit when it still
+            needs pairing (exits 0 and writes $status_file, so systemd
+            does not restart-loop an unpaired server)
+  pair      pair the kit interactively; needs root and a terminal, and a
+            person with a browser to approve the code in Capy
+  rebuild   rebuild the image from the packaged Containerfile; needs root and
+            network, and is pairing-neutral
+  doctor    report the health of the unit, the kit, the image and the
+            credentials seam; run it as root (or as the agent user)
+
+config   $conf
+state    $OTTER_HOLT_STATE (mounted at /home/capy/.capy)
+unit     $unit
+
+This package does not create the agent user or the kit directories, and does
+not enable the unit: the installer (#6) does, in the order listed in
+/usr/share/doc/otter-holt/README.md. Until it has, 'doctor' names what is
+missing and 'run' parks instead of crashing.
+EOF
+}
+
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 2; }
+info() { printf '%s: %s\n' "$prog" "$*" >&2; }
+
+agent_uid() { id -u "$OTTER_AGENT_USER" 2>/dev/null; }
+
+agent_home() { getent passwd "$OTTER_AGENT_USER" | cut -d: -f6; }
+
+# Run a command as the agent user. Inside the service it is already that user;
+# from a root shell (pair, rebuild, doctor) it drops to the user the way the
+# installer intends, without giving the account a login shell.
+as_agent() {
+    if (( EUID != 0 )); then
+        "$@"
+        return
+    fi
+    local uid home
+    uid=$(agent_uid) ||
+        die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it before holt can do anything"
+    home=$(agent_home)
+    runuser -u "$OTTER_AGENT_USER" -- env \
+        HOME="$home" USER="$OTTER_AGENT_USER" LOGNAME="$OTTER_AGENT_USER" \
+        XDG_RUNTIME_DIR="/run/user/$uid" "$@"
+}
+
+# The host's own name, so the Capy device list and the tailnet show one name
+# (D8). /etc/hostname, not the hostname(1) binary: inetutils is not a
+# dependency of this package.
+host_name() {
+    local name=
+    if [[ -r /etc/hostname ]]; then
+        name=$(</etc/hostname)
+        name=${name%%.*}
+    fi
+    printf '%s\n' "${name:-otter}"
+}
+
+# Flags shared by run, pair and the non-interactive probe.
+run_flags() {
+    flags=(
+        --hostname "$(host_name)"
+        --userns=keep-id
+        --stop-timeout 10
+        -v "$OTTER_HOLT_STATE:/home/capy/.capy"
+        -v "$OTTER_HOLT_REPOS:/home/capy/repos"
+    )
+    if [[ -d $OTTER_HOLT_CREDENTIALS ]]; then
+        flags+=(-v "$OTTER_HOLT_CREDENTIALS:/run/secrets/otter:ro")
+    fi
+    if [[ -n $OTTER_HOLT_CPUS ]]; then
+        flags+=(--cpus "$OTTER_HOLT_CPUS")
+    fi
+    if [[ -n $OTTER_HOLT_MEMORY ]]; then
+        flags+=(--memory "$OTTER_HOLT_MEMORY")
+    fi
+}
+
+# The marker is the design's one runtime signal: absent means normal.
+park() {
+    if ! { mkdir -p -- "$status_dir" && printf 'pairing-needed\n' >"$status_file"; } 2>/dev/null; then
+        printf 'holt: cannot write %s - is /run writable by %s?\n' "$status_file" "$OTTER_AGENT_USER" >&2
+    fi
+    printf 'holt: %s\n' "$1" >&2
+    exit 0
+}
+
+# Dock's output when it wants a person to pair again (wiped state, or a device
+# revoked in Capy). The first alternative is observed, not guessed: a dock that
+# finds an unusable credential.json exits 1 with
+#   "  /home/capy/.capy/dock/credential.json: is not a dock credential"
+# (seen in a VM on 2026-12-06). The rest are the neighbouring wordings a
+# revoked device or a wiped state could produce. The pattern deliberately
+# avoids network errors, so a transient failure still reaches systemd as a
+# crash and gets restarted.
+denied_at_exit() {
+    local log=$1
+    [[ -r $log ]] || return 1
+    grep -Eiq '(not a dock credential|pair a device|pairing (code|required|needed)|not paired|no paired device|re-?pair|device[^:]* (was )?(revoked|not found|unknown)|invalid device|credential[^:]* (invalid|expired|revoked|rejected)|unauthori[sz]ed)' "$log"
+}
+
+device_id() {
+    local cred=$OTTER_HOLT_STATE/dock/credential.json
+    [[ -r $cred ]] || return 0
+    grep -Eo '"device_?[iI]d"[[:space:]]*:[[:space:]]*"[^"]+"' "$cred" 2>/dev/null |
+        head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true
+}
+
+dock_version() {
+    as_agent podman run --rm --network=none --entrypoint /bin/cat \
+        "$OTTER_HOLT_IMAGE" /opt/capy/dock-version 2>/dev/null | head -n1
+}
+
+podman_probe() {
+    as_agent timeout 120 podman run --rm --name "${container}-probe" "${flags[@]}" \
+        "$OTTER_HOLT_IMAGE" dock status
+}
+
+cmd_run() {
+    local uid
+    uid=$(agent_uid) ||
+        die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it before $unit can start"
+    (( EUID != 0 )) ||
+        die "run is $unit's ExecStart and must run as $OTTER_AGENT_USER; use 'systemctl start $unit'"
+    [[ $EUID == "$uid" ]] ||
+        die "run must run as $OTTER_AGENT_USER (uid $uid): as another uid, --userns=keep-id would map the wrong user"
+
+    run_flags
+    mkdir -p -- "$status_dir" 2>/dev/null || true
+
+    if [[ ! -d $OTTER_HOLT_STATE ]]; then
+        park "waiting for pairing (state directory $OTTER_HOLT_STATE is missing - run 'sudo otter-holt doctor')"
+    fi
+    if [[ ! -f $OTTER_HOLT_STATE/dock/credential.json ]]; then
+        park "waiting for pairing - run 'sudo otter-holt pair'"
+    fi
+
+    # Paired: this start is normal, so no marker.
+    rm -f -- "$status_file"
+    : >"$last_log" 2>/dev/null || last_log=/dev/null
+
+    local rc=0
+    set +e
+    podman run --rm --name "$container" "${flags[@]}" \
+        "$OTTER_HOLT_IMAGE" dock --dir /home/capy/repos 2>&1 | tee -- "$last_log"
+    rc=${PIPESTATUS[0]}
+    set -e
+
+    if (( rc == 0 )); then
+        rm -f -- "$status_file"
+        exit 0
+    fi
+    if denied_at_exit "$last_log"; then
+        park "waiting for pairing (Dock exited $rc asking to pair again) - run 'sudo otter-holt pair'"
+    fi
+    exit "$rc"
+}
+
+cmd_pair() {
+    (( EUID == 0 )) || die "pairing writes to $OTTER_HOLT_STATE and has to drop to $OTTER_AGENT_USER: run 'sudo $prog pair'"
+    agent_uid >/dev/null ||
+        die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it first"
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        die "pairing needs an interactive terminal (run it at the console, or 'ssh -t'): Dock refuses to print a pairing code without one"
+    fi
+    [[ -d $OTTER_HOLT_STATE ]] ||
+        die "state directory $OTTER_HOLT_STATE is missing: run the installer (#6) step that creates /var/lib/otter/kits/$OTTER_HOLT_KIT"
+
+    cat <<EOF
+holt: pairing kit $OTTER_HOLT_KIT
+
+  1. On any device already paired with Capy, open
+     https://capy.ai/settings/devices and choose "Pair a device".
+  2. When the container below prints a code, type it there and check the
+     hostname and device name before you approve.
+  3. When Capy shows the device as connected, press Ctrl-C here. holt keeps no
+     pairing code in its logs.
+
+EOF
+
+    run_flags
+    local rc=0
+    set +e
+    as_agent podman run --rm --interactive --tty --name "${container}-pair" "${flags[@]}" \
+        "$OTTER_HOLT_IMAGE" dock --dir /home/capy/repos
+    rc=$?
+    set -e
+
+    if [[ ! -f $OTTER_HOLT_STATE/dock/credential.json ]]; then
+        die "no pairing credential appeared under $OTTER_HOLT_STATE/dock (the pairing run exited $rc): nothing is paired, and $unit was not started"
+    fi
+
+    # Non-interactive probe (D6): proves a fresh container starts paired from
+    # the bind directory, not merely that a file exists.
+    if ! podman_probe >/dev/null 2>&1; then
+        info "the pairing probe did not report success; 'sudo $prog doctor' has the details"
+    fi
+
+    local dev
+    dev=$(device_id)
+    info "kit $OTTER_HOLT_KIT paired${dev:+ as $dev}"
+    rm -f -- "$status_file"
+    systemctl start "$unit" ||
+        die "paired, but $unit failed to start: 'sudo $prog doctor' and 'journalctl -u $unit'"
+    info "$unit started; the kit stays up from here"
+}
+
+cmd_rebuild() {
+    (( EUID == 0 )) || die "rebuild builds the image as $OTTER_AGENT_USER: run 'sudo $prog rebuild'"
+    agent_uid >/dev/null ||
+        die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it first"
+    [[ -r $containerfile ]] || die "missing $containerfile: is otter-holt installed?"
+
+    info "building $OTTER_HOLT_IMAGE as $OTTER_AGENT_USER (needs network; pairing state is untouched)"
+    as_agent podman build --tag "$OTTER_HOLT_IMAGE" --file "$containerfile" "$build_context"
+
+    local version=
+    version=$(dock_version) || true
+    info "image rebuilt: Dock ${version:-version unknown}; 'systemctl restart $unit' to run it"
+}
+
+report() { printf '  %-16s %s\n' "$1" "$2"; }
+hint() { printf '  %-16s %s\n' '' "$1"; }
+
+cmd_doctor() {
+    local uid= problems=0
+    uid=$(agent_uid) || true
+
+    if (( EUID != 0 )) && [[ $uid != "$EUID" ]]; then
+        die "run as root (sudo $prog doctor) or as $OTTER_AGENT_USER: the podman and systemd checks need one of those"
+    fi
+
+    printf '%s - kit %s on %s\n\n' "$prog doctor" "$OTTER_HOLT_KIT" "$(host_name)"
+
+    if [[ -r $conf ]]; then
+        report config "$conf"
+    else
+        report config "MISSING $conf"
+        problems=$((problems + 1))
+    fi
+
+    if [[ -z $uid ]]; then
+        report agent-user "MISSING $OTTER_AGENT_USER: the installer creates it, and nothing can run until it has"
+        problems=$((problems + 1))
+    else
+        report agent-user "$OTTER_AGENT_USER, uid $uid, shell $(getent passwd "$OTTER_AGENT_USER" | cut -d: -f7)"
+    fi
+
+    local active= enabled= marker=
+    active=$(systemctl is-active "$unit" 2>/dev/null) || true
+    enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+    report unit "$unit: ${active:-unknown}, ${enabled:-unknown}"
+    if [[ -n $enabled && $enabled != enabled ]]; then
+        hint "not enabled for boot: systemctl enable $unit"
+        problems=$((problems + 1))
+    fi
+
+    if [[ -s $status_file ]]; then
+        marker=$(<"$status_file")
+    fi
+    if [[ -n $marker ]]; then
+        report status "parked: $marker"
+        problems=$((problems + 1))
+    else
+        report status "no marker (normal)"
+    fi
+
+    if [[ $active == failed ]]; then
+        hint "the unit failed: journalctl -u $unit -n 50"
+        problems=$((problems + 1))
+    elif [[ $active != active && -z $marker ]]; then
+        hint "not running and not parked: systemctl start $unit"
+        problems=$((problems + 1))
+    fi
+
+    local cred=$OTTER_HOLT_STATE/dock/credential.json dev=
+    dev=$(device_id)
+    if [[ -f $cred ]]; then
+        report pairing "credential present${dev:+ for $dev}, $(stat -c '%A %U:%G' "$cred" 2>/dev/null)"
+        if [[ -n $marker ]]; then
+            hint "if the device was revoked in Capy, revoke the old row under Settings -> Devices before re-pairing: re-pairing creates a new device id"
+        fi
+    else
+        report pairing "MISSING $cred - run 'sudo $prog pair'"
+        problems=$((problems + 1))
+    fi
+
+    local dir label
+    for dir in "$OTTER_HOLT_STATE" "$OTTER_HOLT_REPOS" "$OTTER_HOLT_CREDENTIALS"; do
+        label=state
+        [[ $dir == "$OTTER_HOLT_REPOS" ]] && label=repos
+        [[ $dir == "$OTTER_HOLT_CREDENTIALS" ]] && label=credentials
+        if [[ -d $dir ]]; then
+            report "$label" "$dir $(stat -c '%A %u:%g' "$dir" 2>/dev/null)"
+        else
+            report "$label" "MISSING $dir (installer step)"
+            problems=$((problems + 1))
+        fi
+    done
+    if [[ -d $OTTER_HOLT_CREDENTIALS ]]; then
+        local nfiles
+        nfiles=$(find "$OTTER_HOLT_CREDENTIALS" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | wc -l)
+        if (( nfiles == 0 )); then
+            hint "no #8 credential files yet: the kit starts and warns without one"
+        fi
+    fi
+
+    local running=
+    if [[ -n $uid ]]; then
+        running=$(as_agent podman ps --filter "name=^${container}$" --format '{{.Status}}' 2>/dev/null) || true
+    fi
+    if [[ -n $running ]]; then
+        report container "$running (name $container)"
+    else
+        report container "not running"
+        if [[ $active == active ]]; then
+            hint "the unit is active but there is no container: journalctl -u $unit -n 50"
+            problems=$((problems + 1))
+        fi
+    fi
+
+    local created= age= version=
+    created=$(as_agent podman image inspect --format '{{.Created.Unix}}' "$OTTER_HOLT_IMAGE" 2>/dev/null) || true
+    if [[ -z $created ]]; then
+        report image "MISSING $OTTER_HOLT_IMAGE - run 'sudo $prog rebuild'"
+        problems=$((problems + 1))
+    else
+        age=$(( ($(date +%s) - created) / 86400 ))
+        version=$(dock_version) || true
+        report image "$OTTER_HOLT_IMAGE, built $(date -d "@$created" -u '+%Y-%m-%d %H:%M UTC'), ${age}d old, Dock ${version:-unknown}"
+        if (( age > 30 )); then
+            hint "the image is stale: after a package upgrade run 'sudo $prog rebuild && sudo systemctl restart $unit'"
+        fi
+    fi
+
+    if [[ -n $uid ]]; then
+        local linger=
+        linger=$(loginctl show-user "$OTTER_AGENT_USER" -p Linger --value 2>/dev/null) || true
+        report linger "$OTTER_AGENT_USER: ${linger:-unknown} (needed for /run/user/$uid at boot)"
+        if [[ $linger != yes ]]; then
+            hint "loginctl enable-linger $OTTER_AGENT_USER (installer step)"
+            problems=$((problems + 1))
+        fi
+    fi
+
+    if [[ -n $running ]]; then
+        printf '\n  capy dock doctor (inside %s)\n' "$container"
+        if ! as_agent podman exec "$container" capy dock doctor; then
+            hint "capy dock doctor did not pass: journalctl -u $unit -n 50"
+            problems=$((problems + 1))
+        fi
+    fi
+
+    cat <<'EOF'
+
+  notes
+  - Rootless Podman is not a sandbox against uid 1000 or root: the kit's
+    pairing credential (and the #8 token, once it exists) is readable by the
+    agent user and by root. That is the documented limit, not a fault. What
+    the container buys is no token in the host environment, no token in the
+    host's ~/.capy, and nothing readable by other OS users.
+  - The device's online/offline state in Capy is the signal a session cares
+    about; this command is the local workup behind it.
+EOF
+
+    if (( problems == 0 )); then
+        printf '\n%s: healthy\n' "$prog"
+        exit 0
+    fi
+    printf '\n%s: %d thing(s) to fix above\n' "$prog" "$problems"
+    exit 1
+}
+
+case ${1:-} in
+    run) cmd_run ;;
+    pair) cmd_pair ;;
+    rebuild) cmd_rebuild ;;
+    doctor) cmd_doctor ;;
+    -h | --help | help) usage ;;
+    '') usage >&2; exit 2 ;;
+    *) die "unknown verb: $1 (try '$prog --help')" ;;
+esac
