@@ -1,0 +1,33 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-holt
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter holt: the Capy dock server role (systemd unit, image build context, CLI)'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+depends=('podman')
+
+# holt.conf is machine configuration, not package data: an upgrade that changes
+# a default leaves holt.conf.pacnew next to the host's values.
+backup=('etc/otter/holt.conf')
+
+# What this package deliberately does NOT own (design D2): the otter-agent user
+# and its subuid range, /var/lib/otter-agent, /var/lib/otter/kits/**, linger and
+# /etc/otter/host.conf. Those are system identity and per-host state, which the
+# installer (#6) creates; a package that created a user could never cleanly
+# remove it again, and an installed server must survive `pacman -Rns otter-holt`.
+# The unit is installed but not enabled: the installer enables it after the
+# image exists, so a first boot never races a missing image.
+#
+# The image itself is built on the server (D5) by `otter-holt rebuild`; this
+# package ships the build context, not the image.
+
+package() {
+    install -Dm0644 "$startdir/holt.service" "$pkgdir/usr/lib/systemd/system/holt.service"
+    install -Dm0755 "$startdir/otter-holt" "$pkgdir/usr/bin/otter-holt"
+    install -Dm0644 "$startdir/holt.conf" "$pkgdir/etc/otter/holt.conf"
+    install -Dm0644 "$startdir/Containerfile" "$pkgdir/usr/share/otter/holt/Containerfile"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-holt/README.md"
+}
