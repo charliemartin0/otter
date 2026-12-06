@@ -253,6 +253,228 @@ flatpak_install() {
 }
 
 # ---------------------------------------------------------------------------
+# appimage: a release channel's own file, installed under /opt.
+#
+# Three channel shapes, because the applications that matter use one each: an
+# electron-builder manifest (`latest-linux.yml`: version and file name), a GitHub
+# release page (the tag is the version, the asset name carries it), and a plain
+# endpoint whose redirect names the file (Capy's /download/linux/x64/appimage).
+# Each resolves to the same three facts - URL, version, file name - and the
+# version is what makes a second run a no-op instead of a 166 MB download.
+#
+# The file is installed as /opt/<item>/<item>.AppImage whatever the channel calls
+# it, so an upgrade replaces it in place and the desktop entry never changes.
+
+OPT_ROOT=${OTTER_APPS_OPT:-/opt}
+BIN_DIR=${OTTER_APPS_BIN:-/usr/local/bin}
+DESKTOP_DIR=${OTTER_APPS_DESKTOP:-/usr/share/applications}
+APPIMAGE_CONNECT_TIMEOUT=15
+APPIMAGE_MAX_TIME=300
+
+appimage_file() { printf '%s/%s/%s.AppImage' "$OPT_ROOT" "$1" "$1"; }
+appimage_version_file() { printf '%s/%s/version' "$OPT_ROOT" "$1"; }
+appimage_icon_file() { printf '%s/%s/%s.png' "$OPT_ROOT" "$1" "$1"; }
+appimage_bin() { printf '%s/%s' "$BIN_DIR" "$1"; }
+appimage_desktop_file() { printf '%s/%s.desktop' "$DESKTOP_DIR" "$1"; }
+
+# version_from_name <file>: the version a release file name carries. The last
+# dotted number is the one; `x86_64` is not, because a dot must follow it.
+version_from_name() {
+    printf '%s' "$1" | grep -oE '[-_][0-9]+(\.[0-9]+)+' | tail -n1 | sed 's/^[-_]//'
+}
+
+# appimage_resolve <name>: sets RESOLVED_URL, RESOLVED_VERSION, RESOLVED_FILE, or
+# FAIL_REASON.
+RESOLVED_URL=
+RESOLVED_VERSION=
+RESOLVED_FILE=
+appimage_resolve() {
+    local name=$1 channel body tag base asset final
+    channel=${ITEM_CHANNEL[$name]:-}
+    RESOLVED_URL=
+    RESOLVED_VERSION=
+    RESOLVED_FILE=
+
+    [[ -n $channel ]] || {
+        FAIL_REASON="the catalog names no download channel for $name"
+        return 1
+    }
+
+    case $channel in
+        *.yml | *.yaml)
+            body=$(curl -fsSL --max-time 20 --connect-timeout "$APPIMAGE_CONNECT_TIMEOUT" -- "$channel" 2>/dev/null) || {
+                FAIL_REASON="could not read the release manifest at $channel"
+                return 1
+            }
+            RESOLVED_VERSION=$(printf '%s\n' "$body" |
+                sed -nE 's/^version:[[:space:]]*"?([^"[:space:]]+)"?.*$/\1/p' | head -n1)
+            RESOLVED_FILE=$(printf '%s\n' "$body" |
+                sed -nE 's/^[[:space:]]*-[[:space:]]*url:[[:space:]]*"?([^"[:space:]]+)"?.*$/\1/p' | head -n1)
+            [[ -n $RESOLVED_FILE ]] || {
+                FAIL_REASON="the manifest at $channel names no file"
+                return 1
+            }
+            RESOLVED_URL=${channel%/*}/$RESOLVED_FILE
+            [[ -n $RESOLVED_VERSION ]] || RESOLVED_VERSION=$(version_from_name "$RESOLVED_FILE")
+            ;;
+        */releases/latest | */releases/latest/)
+            final=$(curl -fsSIL --max-time 20 --connect-timeout "$APPIMAGE_CONNECT_TIMEOUT" \
+                -o /dev/null -w '%{url_effective}' -- "$channel" 2>/dev/null) || {
+                FAIL_REASON="could not reach the release page $channel"
+                return 1
+            }
+            tag=${final##*/releases/tag/}
+            [[ -n $tag && $tag != "$final" ]] || {
+                FAIL_REASON="could not read the release tag GitHub redirected to from $channel"
+                return 1
+            }
+            asset=${ITEM_ASSET[$name]:-}
+            [[ -n $asset ]] || {
+                FAIL_REASON="the catalog needs appimage_asset ('name-{tag}.AppImage') for a GitHub release channel"
+                return 1
+            }
+            asset=${asset//\{tag\}/$tag}
+            base=${channel%/releases/latest}
+            RESOLVED_URL=$base/releases/download/$tag/$asset
+            RESOLVED_FILE=$asset
+            RESOLVED_VERSION=$(version_from_name "$asset")
+            [[ -n $RESOLVED_VERSION ]] || RESOLVED_VERSION=$tag
+            ;;
+        *)
+            # A plain endpoint: the redirect is the answer. Capy's canonical
+            # download URL redirects to downloads.capy.ai/stable/capy-<ver>-...,
+            # which is why the version can be read without downloading anything.
+            if [[ $channel == *.AppImage ]]; then
+                RESOLVED_URL=$channel
+            else
+                final=$(curl -fsSIL --max-time 20 --connect-timeout "$APPIMAGE_CONNECT_TIMEOUT" \
+                    -o /dev/null -w '%{url_effective}' -- "$channel" 2>/dev/null) || {
+                    FAIL_REASON="could not reach the download channel $channel"
+                    return 1
+                }
+                RESOLVED_URL=$final
+            fi
+            RESOLVED_FILE=${RESOLVED_URL%%[?#]*}
+            RESOLVED_FILE=${RESOLVED_FILE##*/}
+            RESOLVED_VERSION=$(version_from_name "$RESOLVED_FILE")
+            ;;
+    esac
+
+    [[ -n $RESOLVED_URL ]] || {
+        FAIL_REASON="the channel $channel resolved to no file"
+        return 1
+    }
+    return 0
+}
+
+appimage_installed() { [[ -x $(appimage_file "$1") ]]; }
+
+appimage_update_pending() {
+    local name=$1 installed
+    appimage_installed "$name" || return 1
+    installed=$(cat -- "$(appimage_version_file "$name")" 2>/dev/null || true)
+    [[ -n $installed ]] || return 1
+    appimage_resolve "$name" 2>/dev/null || return 1
+    [[ -n $RESOLVED_VERSION && $RESOLVED_VERSION != "$installed" ]]
+}
+
+# appimage_install_icon <name>: the image's own icon, extracted from the image
+# and kept beside it, so Icon= can name a file and no icon theme is involved.
+# Best effort: an AppImage without a PNG still installs, with a neutral icon.
+appimage_install_icon() {
+    local name=$1 file icon
+    file=$(appimage_file "$name")
+    [[ -x $file ]] || return 1
+
+    log "appimage: extracting the icon from $file"
+    (cd "${file%/*}" && "$file" --appimage-extract '*.png' >>"$LOG" 2>&1) || true
+    icon=$(find "${file%/*}/squashfs-root" -type f -name '*.png' -printf '%s %p\n' 2>/dev/null |
+        LC_ALL=C sort -n | tail -n1 | cut -d' ' -f2-)
+    if [[ -z $icon ]]; then
+        (cd "${file%/*}" && "$file" --appimage-extract .DirIcon >>"$LOG" 2>&1) || true
+        icon=${file%/*}/squashfs-root/.DirIcon
+    fi
+    if [[ -n $icon && -e $icon ]]; then
+        cp -Lf -- "$icon" "$(appimage_icon_file "$name")" 2>/dev/null || true
+    fi
+    rm -rf -- "${file%/*}/squashfs-root"
+}
+
+# appimage_write_desktop <name>: a system-wide entry whose Exec is the stable
+# /usr/local/bin name, so an upgraded AppImage needs no new entry.
+appimage_write_desktop() {
+    local name=$1 icon
+    icon=$(appimage_icon_file "$name")
+    [[ -r $icon ]] || icon=application-x-executable
+
+    install -d -m 0755 -- "$DESKTOP_DIR" "$BIN_DIR" || return 1
+    ln -sfn -- "$(appimage_file "$name")" "$(appimage_bin "$name")" || return 1
+    cat >"$(appimage_desktop_file "$name")" <<EOF
+[Desktop Entry]
+Type=Application
+Name=${ITEM_TITLE[$name]}
+Comment=${ITEM_SUMMARY[$name]}
+Exec=$(appimage_bin "$name") %U
+Icon=$icon
+Terminal=false
+Categories=Utility;
+EOF
+    chmod 0644 -- "$(appimage_desktop_file "$name")"
+}
+
+appimage_install() {
+    local name=$1 file dir tmp version
+    file=$(appimage_file "$name")
+    dir=${file%/*}
+
+    appimage_resolve "$name" || return 1
+    version=$RESOLVED_VERSION
+
+    if [[ -x $file && -n $version ]] &&
+        [[ $(cat -- "$(appimage_version_file "$name")" 2>/dev/null || true) == "$version" ]]; then
+        ITEM_DETAIL="appimage $version"
+        return 0
+    fi
+
+    # A type-2 AppImage mounts itself through FUSE; a machine that has never had
+    # one stops with a dlopen error on the first launch instead of this line.
+    if ! command -v fusermount >/dev/null 2>&1 && ! command -v fusermount3 >/dev/null 2>&1 &&
+        ! pacman -Qq fuse2 >/dev/null 2>&1; then
+        log "appimage: installing fuse2, which the AppImage runtime mounts through"
+        logged pacman -S --needed --noconfirm -- fuse2 ||
+            log "appimage: fuse2 did not install; this image may need --appimage-extract-and-run"
+    fi
+
+    install -d -m 0755 -- "$dir" || {
+        FAIL_REASON="could not create $dir"
+        return 1
+    }
+    tmp=$dir/.download.part
+    log "appimage: downloading $RESOLVED_URL"
+    if ! logged curl -fL --retry 3 --connect-timeout "$APPIMAGE_CONNECT_TIMEOUT" \
+        --max-time "$APPIMAGE_MAX_TIME" -o "$tmp" -- "$RESOLVED_URL"; then
+        rm -f -- "$tmp"
+        FAIL_REASON="could not download $RESOLVED_URL (see the log)"
+        return 1
+    fi
+    if ! chmod 0755 -- "$tmp" || ! mv -f -- "$tmp" "$file"; then
+        rm -f -- "$tmp"
+        FAIL_REASON="could not install $file"
+        return 1
+    fi
+    printf '%s\n' "${version:-unknown}" >"$(appimage_version_file "$name")"
+
+    appimage_install_icon "$name"
+    if ! appimage_write_desktop "$name"; then
+        FAIL_REASON="the AppImage is in $dir but its desktop entry could not be written"
+        return 1
+    fi
+
+    ITEM_DETAIL="appimage ${version:-unknown}"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # The one interface the pass uses.
 
 # item_supported <name>: a catalog item may name the architectures it exists
@@ -272,6 +494,7 @@ source_installed() {
         repo) repo_installed "$name" ;;
         aur) aur_installed "$name" ;;
         flatpak) flatpak_installed "$name" ;;
+        appimage) appimage_installed "$name" ;;
         *) return 1 ;;
     esac
 }
@@ -282,6 +505,7 @@ source_install() {
         repo) repo_install "$name" ;;
         aur) aur_install "$name" ;;
         flatpak) flatpak_install "$name" ;;
+        appimage) appimage_install "$name" ;;
         *)
             FAIL_REASON="the catalog names the source '$kind', and this program does not have it"
             return 1
@@ -304,11 +528,29 @@ item_installed() {
     return 1
 }
 
-# install_item <name>: the sources in the catalog's order, the first that works
-# winning, every failure kept in the log. Sets ITEM_DETAIL on success and
+# item_update_pending <name>: 0 when the source that already provides the item
+# has a newer release. Only an AppImage knows how to ask: pacman and flatpak
+# update with the rest of the system, and an item a repository provides is never
+# replaced by this program from a second source.
+item_update_pending() {
+    local name=$1 kind
+    while IFS= read -r kind; do
+        [[ -n $kind ]] || continue
+        if source_installed "$kind" "$name"; then
+            [[ $kind == appimage ]] && appimage_update_pending "$name"
+            return
+        fi
+    done < <(printf '%s\n' "${ITEM_SOURCES[$name]}")
+    return 1
+}
+
+# install_item <name>: make the item installed. The source that already provides
+# it wins and is left alone (an AppImage provider is replaced only when its
+# channel has a newer release); otherwise the sources are tried in the catalog's
+# order, and every failure is kept in the log. Sets ITEM_DETAIL on success and
 # FAIL_REASON (the last source's reason) on failure.
 install_item() {
-    local name=$1 kind last= tried=0
+    local name=$1 kind provider= last= tried=0
     local -a kinds=()
 
     if ! item_supported "$name"; then
@@ -317,6 +559,29 @@ install_item() {
     fi
 
     mapfile -t kinds < <(printf '%s\n' "${ITEM_SOURCES[$name]}" | sed '/^$/d')
+
+    for kind in "${kinds[@]}"; do
+        if source_installed "$kind" "$name"; then
+            provider=$kind
+            break
+        fi
+    done
+
+    if [[ -n $provider ]]; then
+        if [[ $provider == appimage ]] && appimage_update_pending "$name"; then
+            note "$name: a newer release is on the channel; replacing the AppImage"
+            log "install: updating the $name AppImage"
+            if source_install appimage "$name"; then
+                record_installed "$name" appimage "$ITEM_DETAIL"
+                return 0
+            fi
+            log "install: the AppImage update failed: $FAIL_REASON"
+            return 1
+        fi
+        ITEM_DETAIL=$(source_label "$provider" "$name")
+        return 0
+    fi
+
     for kind in "${kinds[@]}"; do
         tried=$((tried + 1))
         log "source $kind: $name"
