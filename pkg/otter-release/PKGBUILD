@@ -1,11 +1,11 @@
-# Maintainer: Agent Distro <https://github.com/charliemartin0/agent-distro>
+# Maintainer: Agent Distro <https://github.com/charliemartin0/otter>
 
 pkgname=otter-release
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='Otter release identity: /etc/os-release for the Otter image'
 arch=('any')
-url='https://github.com/charliemartin0/agent-distro'
+url='https://github.com/charliemartin0/otter'
 license=('custom')
 
 # This is the distro's own identity file. pkgver is the distro version and is
