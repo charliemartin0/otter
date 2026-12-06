@@ -125,7 +125,11 @@ cat >"$DEVICES" <<'EOF'
 EOF
 
 CRED=$root/otter/raft/credentials
+CONF=$root/otter/raft/raft.conf
+POOL=$root/otter/raft/pool.key
 SECRET=tskey-client-TESTSECRET123
+POOLKEY=tskey-auth-POOLKEY123
+export OTTER_RAFT_CONF=$CONF OTTER_RAFT_POOL_KEY=$POOL
 reset_logs
 
 # --- no credential ---------------------------------------------------------
@@ -150,6 +154,10 @@ expect_missing "rotate: the secret never reaches curl's argv" "$SECRET" "$(cat "
 expect_missing "rotate: the client id never reaches curl's argv" "kid123" "$(cat "$root/argv.log")"
 expect_in "rotate: the secret reaches curl through its config" "client_secret=$SECRET" "$(cat "$root/config.log")"
 expect_in "rotate: the token endpoint is the one documented" "api.tailscale.com/api/v2/oauth/token" \
+    "$(cat "$root/config.log")"
+expect_in "rotate: requests exactly the credential's scopes" "scope=auth_keys devices:core" \
+    "$(cat "$root/config.log")"
+expect_in "rotate: requests the client tag with the token" "tags=tag:raft-client" \
     "$(cat "$root/config.log")"
 
 # --- a bad credential must not replace a good one --------------------------
@@ -282,6 +290,66 @@ rc=$?
 expect_eq "revoke: refuses an unconfirmed revoke" 1 "$rc"
 expect_in "revoke: says to pass --yes" "--yes" "$out"
 expect_eq "revoke: unconfirmed delete is not dialled" 0 "$(wc -c <"$root/delete.log")"
+
+
+# --- pool mode: the documented fallback ------------------------------------
+printf '%s\n' "$POOLKEY" >"$POOL"
+chmod 0600 "$POOL"
+reset_logs
+out=$("$cli" credential 2>&1)
+expect_in "credential: defaults to oauth" "mode: oauth" "$out"
+
+out=$("$cli" credential pool 2>&1)
+rc=$?
+expect_eq "credential pool: exit 0" 0 "$rc"
+expect_in "credential pool: records the mode" 'RAFT_CREDENTIAL="pool"' "$(cat "$CONF")"
+
+reset_logs
+out=$("$cli" add-client --name desk 2>&1)
+rc=$?
+expect_eq "add-client pool: exit 0" 0 "$rc"
+expect_in "add-client pool: serves the stored long-lived key" "otter-client join $POOLKEY" "$out"
+expect_in "add-client pool: says it is long lived" "long lived" "$out"
+expect_eq "add-client pool: calls no API" 0 "$(wc -c <"$root/argv.log")"
+
+out=$("$cli" add-client --ttl 7d 2>&1)
+expect_in "add-client pool: warns that ttl is fixed in the console" "ignored" "$out"
+
+reset_logs
+export STUB_DEVICES=$DEVICES
+out=$("$cli" clients 2>&1)
+expect_in "clients in pool mode: still uses devices:core" "laptop" "$out"
+
+out=$("$cli" credential 2>&1)
+expect_in "credential: shows the active mode" "mode: pool" "$out"
+
+out=$("$cli" credential oauth 2>&1)
+expect_in "credential oauth: switches back" 'RAFT_CREDENTIAL="oauth"' "$(cat "$CONF")"
+
+out=$("$cli" credential nonsense 2>&1)
+rc=$?
+expect_eq "credential: refuses an unknown mode" 1 "$rc"
+
+rm -f -- "$POOL"
+"$cli" credential oauth >/dev/null 2>&1
+out=$("$cli" credential pool 2>&1)
+rc=$?
+expect_eq "credential pool: refuses without a pool key" 1 "$rc"
+expect_in "credential pool: says how to store one" "rotate-credentials --pool" "$out"
+expect_in "credential pool: mode was not changed" 'RAFT_CREDENTIAL="oauth"' "$(cat "$CONF")"
+
+reset_logs
+out=$(printf '%s\n' "$POOLKEY" | "$cli" rotate-credentials --pool 2>&1)
+rc=$?
+expect_eq "rotate --pool: exit 0" 0 "$rc"
+expect_eq "rotate --pool: stores the key" "$POOLKEY" "$(cat "$POOL")"
+expect_eq "rotate --pool: mode 600" 600 "$(stat -c %a "$POOL")"
+expect_missing "rotate --pool: the key never reaches curl's argv" "$POOLKEY" "$(cat "$root/argv.log")"
+
+out=$(printf '%s\n' 'not-a-key' | "$cli" rotate-credentials --pool 2>&1)
+rc=$?
+expect_eq "rotate --pool: refuses a non-key" 1 "$rc"
+expect_eq "rotate --pool: the stored key is unchanged" "$POOLKEY" "$(cat "$POOL")"
 
 # --- help / version --------------------------------------------------------
 out=$("$cli" version)

@@ -25,6 +25,7 @@ Two commands written, one pasted. The key is shown once and stored nowhere.
 | Piece | Where | What it does |
 | --- | --- | --- |
 | Tailscale OAuth client | server, `/etc/otter/raft/credentials` (0600 root) | the authority to mint and revoke `tag:raft-client` keys |
+| Pool key (fallback) | server, `/etc/otter/raft/pool.key` (0600 root) | one long-lived `tag:raft-client` key, used when `raft.conf` says `pool` |
 | `otter-raft` | server, `/usr/bin` | `add-client`, `clients`, `revoke`, `rotate-credentials` |
 | `otter-client join` | every client, `/usr/bin` | consumes a key, asserts the tag it got, proves the path |
 
@@ -228,14 +229,50 @@ replacing the file, so a wrong secret never takes the working one away.
 On the server, `sudo otter-raft clients` failing with 401/403 is a credential
 problem (see the table above), not a tailnet problem.
 
-## Fallback: a pool of pre-minted keys
+## Fallback: one long-lived pool key (`credential pool`)
 
-The plan keeps option (b) as the fallback for an operator who will not store an
-OAuth client: mint a pool in the console once per server, and hand one out per
-client. The **client** UX is identical (`otter-client join <key>`), so the
-backing can be swapped without changing what the new machine does. It is not
-implemented, and it costs a console visit per server plus a silent exhaustion
-failure once the pool runs out.
+The OAuth path is the default. An operator who will not store an OAuth client
+can use one long-lived `tag:raft-client` key, minted in the console once per
+server, and every client joins with it. The **client** UX is identical
+(`otter-client join <key>`), so only the server's backing changes.
+
+1. In the Tailscale console, create a **reusable** auth key tagged
+   `tag:raft-client` and copy it.
+2. On the server, store it (read from stdin, 0600, never argv):
+
+   ```sh
+   sudo otter-raft rotate-credentials --pool
+   Tailscale pool auth key (tag tag:raft-client, input hidden):
+   ```
+
+   It lands at `/etc/otter/raft/pool.key`.
+3. Switch the server:
+
+   ```sh
+   sudo otter-raft credential pool
+   sudo otter-raft credential            # mode: pool
+   ```
+
+`add-client` now prints the stored key instead of minting one. `clients` and
+`revoke` still go through the OAuth client's `devices:core` scope, so
+`/etc/otter/raft/credentials` has to be stored in pool mode too — the two
+credentials do different jobs.
+
+```sh
+sudo otter-raft credential oauth   # switch back; the default
+```
+
+Honest costs of pool mode:
+
+- the key is long-lived and **readable from the file**, so "printed once"
+  becomes "the same key for every client until you rotate it"; a leak is a
+  re-enrolment, and revoking one client does not invalidate the key;
+- Tailscale's own UI decides whether a reusable key really enrols many nodes.
+  v0.1 measured one key enrolling one node even when marked reusable
+  (`API key … not valid` on the second use); if that is still true on this
+  tailnet, the pool exhausts after one client and OAuth is the only path that
+  scales. `add-client` cannot detect that for you: the second join fails on the
+  client with "not valid", and the fix is to mint a new pool key.
 
 ## Security notes
 
@@ -244,7 +281,9 @@ failure once the pool runs out.
   tailscaled as a 0600 file (`--auth-key=file:`) and deletes it on exit.
 - The OAuth client secret is read only from `/etc/otter/raft/credentials`
   (0600 root), travels to the API in a 0600 curl config (never argv), and is
-  never logged. Error paths redact `tskey-…` and Tailscale's `API key <id>`.
+  never logged. Access tokens are requested with exactly the credential's
+  scopes and tag (`scope=auth_keys devices:core`, `tags=tag:raft-client`) so a
+  misconfigured credential fails at the token boundary with a clear error. Error paths redact `tskey-…` and Tailscale's `API key <id>`.
 - The credential mints only `tag:raft-client` keys and cannot move a node into
   the server role.
 - Revoke is the only destructive verb; it is tag-filtered and confirmed.

@@ -19,8 +19,10 @@ version=0.1.0
 # narrowest scopes that let this machine mint and revoke client keys. It is
 # root-only, 0600, and nothing reads it from argv or the environment.
 CREDENTIALS=${OTTER_RAFT_CREDENTIALS:-/etc/otter/raft/credentials}
+CONF=${OTTER_RAFT_CONF:-/etc/otter/raft/raft.conf}
 API=${OTTER_RAFT_API:-https://api.tailscale.com/api/v2}
 CLIENT_TAG=${OTTER_RAFT_CLIENT_TAG:-tag:raft-client}
+DEFAULT_POOL_KEY=/etc/otter/raft/pool.key
 
 DEFAULT_TTL=24h
 # Tailscale refuses an auth key whose lifetime is over 90 days.
@@ -28,7 +30,8 @@ MAX_TTL_SECONDS=7776000
 
 RUN_TMP=
 cleanup() {
-    [[ -n $RUN_TMP ]] && rm -rf -- "$RUN_TMP"
+    if [[ -n $RUN_TMP ]]; then rm -rf -- "$RUN_TMP"; fi
+    return 0
 }
 trap cleanup EXIT
 
@@ -63,11 +66,20 @@ usage: otter-raft <command> [options]
 Mint and manage the join keys of an otter raft. The server holds a scoped
 Tailscale OAuth client; a client never visits the Tailscale console.
 
-  rotate-credentials
+  rotate-credentials [--pool]
         Store or replace the Tailscale OAuth client. The value is read from
         stdin as one line, client-id:client-secret, never from an argument
         (argv is visible in ps). On a terminal the input is not echoed.
         The new client is verified before the old one is replaced.
+        --pool stores one long-lived tag:raft-client auth key instead, for
+        the pool fallback.
+
+  credential [oauth|pool]
+        Show or set how add-client mints keys. oauth (default) mints one
+        single-use key per client through the OAuth client; pool serves the
+        long-lived key at /etc/otter/raft/pool.key. clients and revoke use
+        the OAuth client's devices:core in both modes, so pool mode keeps
+        both files.
 
   add-client [--name NAME] [--ttl 24h]
         Mint one single-use, non-ephemeral, preauthorised key carrying
@@ -133,6 +145,51 @@ require_credentials() {
         die "$CREDENTIALS has no TS_OAUTH_CLIENT_SECRET: re-run 'sudo $prog rotate-credentials'"
 }
 
+# The raft can mint keys two ways, chosen by /etc/otter/raft/raft.conf:
+#   RAFT_CREDENTIAL="oauth"  the scoped OAuth client (default)
+#   RAFT_CREDENTIAL="pool"   one long-lived tag:raft-client key minted in the
+#                            console once per server, stored 0600
+# clients/revoke always use the OAuth client's devices:core scope, so pool mode
+# stores that too; only add-client changes.
+credential_mode() {
+    local mode
+    mode=$(sed -nE 's/^RAFT_CREDENTIAL="?([^"]*)"?[[:space:]]*$/\1/p' "$CONF" 2>/dev/null | tail -n1)
+    case ${mode:-oauth} in
+        oauth | pool) printf '%s' "${mode:-oauth}" ;;
+        *) die "$CONF sets RAFT_CREDENTIAL='$mode'; it must be 'oauth' or 'pool'" ;;
+    esac
+}
+
+pool_key_path() {
+    local path
+    path=$(sed -nE 's/^RAFT_POOL_KEY="?([^"]*)"?[[:space:]]*$/\1/p' "$CONF" 2>/dev/null | tail -n1)
+    printf '%s' "${OTTER_RAFT_POOL_KEY:-${path:-$DEFAULT_POOL_KEY}}"
+}
+
+# require_secret_file PATH WHAT: the same shape require_credentials checks, for
+# the pool key: a regular file only the owner can read, owned by root or you.
+require_secret_file() {
+    local path=$1 what=$2 mode owner dir dmode
+    [[ -e $path ]] ||
+        die "no $what at $path. Store it first: 'sudo $prog rotate-credentials --pool' (docs/raft.md)"
+    [[ -f $path && ! -L $path ]] ||
+        die "$path is not a regular file (or is a symlink): refusing to read a $what through it"
+    [[ -r $path ]] || die "cannot read $path (it is 0600 root): run 'sudo $prog ...'"
+    mode=$(stat -c %a -- "$path" 2>/dev/null) || die "cannot stat $path"
+    owner=$(stat -c %u -- "$path" 2>/dev/null) || die "cannot stat $path"
+    if ((8#$mode & 077)); then
+        die "$path is mode $mode, not 0600: 'sudo chmod 600 $path' first"
+    fi
+    if [[ $owner != 0 && $owner != $EUID ]]; then
+        die "$path is owned by uid $owner, not root or you: refusing to trust a $what there"
+    fi
+    dir=$(dirname -- "$path")
+    dmode=$(stat -c %a -- "$dir" 2>/dev/null) || die "cannot stat $dir"
+    if ((8#$dmode & 022)); then
+        die "$dir is mode $dmode: group/world writable, refusing to trust a $what there"
+    fi
+}
+
 # oauth_token ID SECRET -> an API access token, from the OAuth client-credentials
 # grant. Both values travel in a 0600 curl config read from a file, because
 # anything on a command line is readable in `ps` by every user on this machine.
@@ -150,6 +207,8 @@ header = "Content-Type: application/x-www-form-urlencoded"
 data-urlencode = "client_id=$id"
 data-urlencode = "client_secret=$secret"
 data = "grant_type=client_credentials"
+data-urlencode = "scope=auth_keys devices:core"
+data-urlencode = "tags=$CLIENT_TAG"
 silent
 show-error
 max-time = 30
@@ -295,7 +354,7 @@ cmd_clients() {
 }
 
 cmd_add_client() {
-    local name='' ttl=$DEFAULT_TTL body out key id expires sec desc
+    local name='' ttl=$DEFAULT_TTL
     while (($#)); do
         case $1 in
             --name) name=${2:-}; shift 2 || shift ;;
@@ -307,6 +366,14 @@ cmd_add_client() {
         esac
     done
     [[ -n $name ]] && valid_name "$name"
+    case $(credential_mode) in
+        pool) cmd_add_pool "$name" "$ttl" ;;
+        *) cmd_add_oauth "$name" "$ttl" ;;
+    esac
+}
+
+cmd_add_oauth() {
+    local name=$1 ttl=$2 body out key id expires sec desc
     sec=$(ttl_seconds "$ttl")
     require_credentials
 
@@ -358,6 +425,30 @@ cmd_add_client() {
     printf 'Run that on the new machine, as root. List clients with: %s clients\n' "$prog" >&2
     printf 'Revoke one later with: %s revoke <hostname>\n' "$prog" >&2
     [[ -n $id ]] && printf 'key id: %s\n' "$id" >&2
+}
+
+# Pool mode: the fallback Charlie kept for an operator who will not store an
+# OAuth client. One long-lived tag:raft-client key is minted in the console per
+# server; every client joins with it. The client UX is identical.
+cmd_add_pool() {
+    local name=$1 ttl=$2 path key
+    path=$(pool_key_path)
+    require_secret_file "$path" "raft pool key"
+    key=$(head -n1 -- "$path" | tr -d '\r')
+    [[ $key == tskey-auth-* ]] ||
+        die "$path does not hold a Tailscale auth key (it must start tskey-auth-): nothing to hand out"
+    [[ $ttl == "$DEFAULT_TTL" ]] ||
+        warn "pool mode: a pool key's lifetime is fixed when it is minted in the console; --ttl $ttl is ignored"
+
+    printf '\n' >&2
+    printf '%s: serving the pool key' "$prog" >&2
+    [[ -n $name ]] && printf ' (name %s is a label only in pool mode)' "$name" >&2
+    printf ' (long lived, tag %s)\n' "$CLIENT_TAG" >&2
+    printf 'stored at %s; the same key for every client until you rotate it\n\n' "$path" >&2
+    info "  otter-client join $key"
+    info ""
+    printf 'Run that on the new machine, as root. List clients with: %s clients\n' "$prog" >&2
+    printf 'Revoke one later with: %s revoke <hostname> (devices:core; unchanged by pool mode)\n' "$prog" >&2
 }
 
 cmd_revoke() {
@@ -427,10 +518,102 @@ cmd_revoke() {
     info "revoked $host ($addr) from the tailnet: its node key is invalidated and it can no longer reach the raft"
 }
 
+write_raft_conf() {
+    local mode=$1 dir tmp
+    dir=$(dirname -- "$CONF")
+    [[ -L $dir ]] && die "$dir is a symlink: refusing to write a configuration through it"
+    if [[ ! -d $dir ]]; then
+        ((EUID == 0)) || die "$dir does not exist and creating it needs root: run 'sudo $prog credential $mode'"
+        install -d -m 0700 -- "$dir" || die "cannot create $dir"
+    fi
+    [[ -w $dir ]] || die "$dir is not writable by you: run 'sudo $prog credential $mode'"
+    tmp=$(mktemp -p "$dir" .raft.conf.XXXXXX) || die "cannot create a temporary file in $dir"
+    cat >"$tmp" <<EOF
+# /etc/otter/raft/raft.conf - how this server mints client join keys.
+# oauth: the scoped OAuth client (default). pool: one long-lived tagged key.
+# clients and revoke use the OAuth client's devices:core in either mode.
+RAFT_CREDENTIAL="$mode"
+RAFT_POOL_KEY="$(pool_key_path)"
+EOF
+    chmod 0644 "$tmp"
+    mv -f -- "$tmp" "$CONF" || die "cannot move the configuration into $CONF"
+}
+
+cmd_credential() {
+    local want=${1:-} mode
+    (($# <= 1)) || die "credential takes at most one argument: oauth or pool"
+    case $want in
+        '')
+            mode=$(credential_mode)
+            info "mode: $mode"
+            if [[ $mode == pool ]]; then
+                info "serves: $(pool_key_path) (the pool key)"
+            else
+                info "serves: $CREDENTIALS (the OAuth client)"
+            fi
+            info "clients/revoke: $CREDENTIALS (devices:core, in both modes)"
+            return 0
+            ;;
+        oauth)
+            require_credentials
+            ;;
+        pool)
+            require_secret_file "$(pool_key_path)" "raft pool key"
+            ;;
+        *)
+            die "credential takes 'oauth' or 'pool', not '$want'"
+            ;;
+    esac
+    write_raft_conf "$want"
+    info "mode: $want (written to $CONF)"
+    if [[ $want == pool ]]; then
+        info "add-client serves the long-lived key at $(pool_key_path); rotate it in the console when it expires"
+    else
+        info "add-client mints a single-use key per client through the OAuth client"
+    fi
+}
+
+cmd_store_pool_key() {
+    local line path dir tmp
+    if [[ -t 0 ]]; then
+        printf 'Tailscale pool auth key (tag %s, input hidden): ' "$CLIENT_TAG" >&2
+        IFS= read -rsr line || true
+        printf '\n' >&2
+    else
+        IFS= read -r line || true
+    fi
+    line=${line%$'\r'}
+    [[ -n $line ]] || die "no key on stdin: nothing written"
+    [[ $line != *[[:space:]]* ]] || die "the key contains whitespace: nothing written"
+    [[ $line == tskey-auth-* ]] ||
+        die "that is not a Tailscale auth key (they start tskey-auth-): nothing written"
+
+    path=$(pool_key_path)
+    dir=$(dirname -- "$path")
+    [[ -L $dir ]] && die "$dir is a symlink: refusing to write a key through it"
+    if [[ ! -d $dir ]]; then
+        ((EUID == 0)) || die "$dir does not exist and creating it needs root: run 'sudo $prog rotate-credentials --pool'"
+        install -d -m 0700 -- "$dir" || die "cannot create $dir"
+    fi
+    [[ -w $dir ]] || die "$dir is not writable by you: run 'sudo $prog rotate-credentials --pool'"
+    tmp=$(mktemp -p "$dir" .pool-key.XXXXXX) || die "cannot create a temporary file in $dir"
+    printf '%s\n' "$line" >"$tmp"
+    chmod 0600 "$tmp"
+    mv -f -- "$tmp" "$path" || die "cannot move the pool key into $path"
+    info "stored $path ($(stat -c %a -- "$path"), $(stat -c %s -- "$path") bytes)"
+    info "one long-lived key: every client joins with it until you rotate it in the console"
+    info "switch this server to it with: sudo $prog credential pool"
+}
+
 cmd_rotate_credentials() {
     local line id secret dir tmp mode
     case ${1:-} in
         '') ;;
+        --pool)
+            (($# == 1)) || die "rotate-credentials --pool takes no further arguments"
+            cmd_store_pool_key
+            return 0
+            ;;
         -h | --help) usage; exit 0 ;;
         *) die "the credential is read from stdin, never from an argument (argv is visible in ps): '$prog rotate-credentials < file'" ;;
     esac
@@ -503,6 +686,7 @@ main() {
         clients) cmd_clients "$@" ;;
         revoke) cmd_revoke "$@" ;;
         rotate-credentials) cmd_rotate_credentials "$@" ;;
+        credential) cmd_credential "$@" ;;
         version | --version) printf '%s %s\n' "$prog" "$version" ;;
         help | -h | --help) usage ;;
         *) die "unknown command '$cmd' (try: $prog help)" ;;

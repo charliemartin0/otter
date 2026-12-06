@@ -9,7 +9,7 @@ Tailscale admin console to add a machine. Design: `docs/raft.md` and
 
 | Path | What it is |
 | --- | --- |
-| `/usr/bin/otter-raft` | `rotate-credentials`, `add-client`, `clients`, `revoke`, `version` |
+| `/usr/bin/otter-raft` | `rotate-credentials`, `add-client`, `clients`, `revoke`, `credential`, `version` |
 | `/usr/share/doc/otter-raft/README.md` | This file |
 
 It owns no credential: `/etc/otter/raft/credentials` (0600 root) is created by
@@ -33,11 +33,17 @@ is never written to a log.
 ## Use
 
     sudo otter-raft rotate-credentials    # paste client-id:client-secret, hidden
+    sudo otter-raft credential            # oauth (default) or pool
     sudo otter-raft add-client --name laptop --ttl 24h
     #  -> otter-client join tskey-auth-…   (printed once; paste on the new machine)
     sudo otter-raft clients
     sudo otter-raft revoke laptop
     sudo otter-raft revoke laptop --yes   # scripts: no prompt
+
+`rotate-credentials --pool` stores one long-lived tagged key at
+`/etc/otter/raft/pool.key`, and `credential pool` makes `add-client` serve it;
+`clients`/`revoke` keep using the OAuth client in either mode. `docs/raft.md`
+has the trade-offs.
 
 `clients` shows `HOSTNAME`, `TAILNET IP`, `STATE` and `LAST SEEN` for every
 device carrying `tag:raft-client`. `revoke` accepts a hostname, MagicDNS name or
