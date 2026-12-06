@@ -1,0 +1,26 @@
+[Unit]
+Description=Capy Dock in rootless Podman
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Folders linked into the container for threads. Change this and the -v flag
+# below together.
+Environment=CAPY_DOCK_SRC=%h/.capy/work/dock-spike/src
+Environment=CAPY_DOCK_IMAGE=capy-dock:local
+ExecStartPre=-/usr/bin/podman rm -f capy-dock
+ExecStart=/usr/bin/podman run --rm \
+    --name capy-dock \
+    --hostname capy-dock \
+    --userns=keep-id \
+    -v capy-dock-home:/home/capy/.capy \
+    -v ${CAPY_DOCK_SRC}:/home/capy/repos \
+    ${CAPY_DOCK_IMAGE} dock --dir /home/capy/repos
+ExecStop=/usr/bin/podman stop -t 10 capy-dock
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target
