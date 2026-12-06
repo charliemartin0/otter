@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Agent Distro live ISO. Needs mkarchiso, squashfs-tools, xorriso,
+# Build the Otter live ISO. Needs mkarchiso, squashfs-tools, xorriso,
 # mtools, dosfstools and libisoburn on the build host, plus /dev/kvm to test.
 set -euo pipefail
 

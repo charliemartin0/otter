@@ -3,8 +3,8 @@
 
 iso_name="otter"
 iso_label="OTTER_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y%m)"
-iso_publisher="Agent Distro <https://github.com/charliemartin0/otter>"
-iso_application="Agent Distro live shell"
+iso_publisher="Otter <https://github.com/charliemartin0/otter>"
+iso_application="Otter live shell"
 iso_version="$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y.%m.%d)"
 install_dir="otter"
 arch="x86_64"
