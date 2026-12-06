@@ -1,0 +1,355 @@
+# shellcheck shell=bash
+# otter-installer: the role steps - Tailscale, the server's holt seam, the
+# client's stub - and /etc/otter/host.conf.
+#
+# Tailscale is joined once, from the live environment, writing its state into
+# the target's /var/lib/tailscale. The installed machine boots with that state,
+# so `tailscale status` on it is the same node: no second login, and the auth
+# key itself is never in a config file, a log or the repo.
+
+TS_SOCK=$RUN_DIR/tailscaled-installer.sock
+TS_LOG=$RUN_DIR/tailscaled.log
+TS_UP_LOG=$RUN_DIR/tailscale-up.log
+TS_STATE=$TARGET/var/lib/tailscale/tailscaled.state
+TS_PID=
+
+role_tag() {
+    case $1 in
+        server) printf 'tag:raft-server' ;;
+        client) printf 'tag:raft-client' ;;
+        *) die "internal: no tailnet tag for role '$1'" ;;
+    esac
+}
+
+# network_ready -> 0 when there is a default route and DNS resolves
+network_ready() {
+    ip -4 route show default 2>/dev/null | grep -q . || return 1
+    getent ahostsv4 archlinux.org >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# control_plane_ready -> 0 when the Tailscale control plane resolves
+control_plane_ready() {
+    getent ahostsv4 controlplane.tailscale.com >/dev/null 2>&1
+}
+
+ts_start() {
+    install -d -m 0755 "$RUN_DIR"
+    install -d -m 0700 "$TARGET/var/lib/tailscale"
+    : >"$TS_LOG"
+    tailscaled --state="$TS_STATE" --socket="$TS_SOCK" --port=41641 >>"$TS_LOG" 2>&1 &
+    TS_PID=$!
+    local i
+    for i in $(seq 1 150); do
+        [[ -S $TS_SOCK ]] && return 0
+        kill -0 "$TS_PID" 2>/dev/null || break
+        sleep 0.1
+    done
+    die "tailscaled did not come up: $(tail -n 2 "$TS_LOG" | tr '\n' ' ')"
+}
+
+ts_stop() {
+    [[ -n $TS_PID ]] || return 0
+    kill "$TS_PID" 2>/dev/null || true
+    wait "$TS_PID" 2>/dev/null || true
+    TS_PID=
+}
+
+ts() { tailscale --socket="$TS_SOCK" "$@"; }
+
+# Interactive login: stream what Tailscale says (the URL is the point), keep a
+# copy for the classifier. No key is involved, so nothing here can echo one.
+tailscale_up_url() {
+    local rc=0
+    set +e
+    ts up "$@" 2>&1 | tee "$TS_UP_LOG"
+    rc=${PIPESTATUS[0]}
+    set -e
+    return $rc
+}
+
+# Auth-key login: capture first, print afterwards with anything key-shaped
+# redacted, so a rejected key can never be copied out of the console or a
+# serial transcript.
+tailscale_up_key() {
+    local rc=0
+    set +e
+    ts up "$@" >"$TS_UP_LOG" 2>&1
+    rc=$?
+    set -e
+    sed -E 's/tskey-[A-Za-z0-9_.-]+/tskey-REDACTED/g' "$TS_UP_LOG" | sed 's/^/  /'
+    return $rc
+}
+
+# Why the join failed, in words a person standing at the console can act on.
+tailscale_failure() {
+    local log=$1
+    if ! control_plane_ready; then
+        printf '%s' "Cannot reach the Tailscale control plane (controlplane.tailscale.com does not resolve).
+    Nothing joined the tailnet. Check the network first: 'ip -br address',
+    'ip route', 'resolvectl status'. A VM needs its NAT/slirp interface up."
+        return
+    fi
+    if grep -qiE 'expired|too many|auth ?key|invalid key|not permitted|unauthori[sz]ed|401|blocked' "$log"; then
+        printf '%s' "The Tailscale auth key was rejected: it is invalid, expired or already used.
+    Nothing joined the tailnet. Create a new key in the Tailscale admin console
+    (Settings -> Keys; give the key the raft tag if this machine should carry
+    one) and run the installer again. You can also join later on the installed
+    system with 'sudo tailscale up'."
+        return
+    fi
+    if grep -qiE 'timeout|timed out|deadline exceeded' "$log"; then
+        printf '%s' "Tailscale ran out of time waiting for the sign-in to be approved.
+    The machine is not on the tailnet. Run 'sudo tailscale up' on the installed
+    system when you have a browser at hand: it prints the same login URL."
+        return
+    fi
+    if grep -qiE 'dial tcp|no such host|connection refused|network is unreachable|i/o timeout|tls' "$log"; then
+        printf '%s' "Cannot reach the Tailscale control plane from this machine.
+    Nothing joined the tailnet. Check the network ('ip route', 'resolvectl
+    status') and try again."
+        return
+    fi
+    printf '%s' "Tailscale did not join the tailnet. The installer's copy of its output is
+    $TS_UP_LOG; nothing was configured that would pretend otherwise."
+}
+
+# join_tailnet <role> <hostname> -> sets TS_NAME, TS_TAGGED (yes/no)
+join_tailnet() {
+    local role=$1 hostname=$2 tag key mode
+    tag=$(role_tag "$role")
+    key=${TS_AUTH_KEY:-}
+    mode=url
+    [[ -n $key ]] && mode=key
+
+    if ! control_plane_ready; then
+        ts_stop
+        say ""
+        say "$(tailscale_failure "$TS_LOG")"
+        return 1
+    fi
+
+    if [[ $mode == key ]]; then
+        info "joining the tailnet as $hostname with the auth key"
+    else
+        info "joining the tailnet as $hostname through a browser login URL"
+    fi
+    ts_start
+
+    local up=tailscale_up_url
+    local -a args=(--hostname="$hostname" --advertise-tags="$tag" --timeout=600s)
+    if [[ $mode == key ]]; then
+        up=tailscale_up_key
+        args+=(--authkey="$key")
+    fi
+
+    if "$up" "${args[@]}"; then
+        TS_TAGGED=yes
+    elif [[ $mode == key ]] && grep -qiE 'requested tags|not permitted|invalid or not permitted|tags? .*(denied|invalid)' "$TS_UP_LOG"; then
+        # D8 says "auth key permitting": a key created without tags cannot give
+        # the node one. Join untagged rather than fail the install, and say so
+        # in words the admin can act on (re-tag the node, or recreate the key).
+        warn "this auth key is not allowed to apply $tag (tags are fixed when the key is created)"
+        warn "joining without the tag: re-tag the node in the Tailscale admin console, or recreate the key with the tag"
+        if "$up" --hostname="$hostname" --authkey="$key" --timeout=600s; then
+            TS_TAGGED=no
+        else
+            ts_stop
+            say ""
+            say "$(tailscale_failure "$TS_UP_LOG")"
+            return 1
+        fi
+    else
+        ts_stop
+        say ""
+        say "$(tailscale_failure "$TS_UP_LOG")"
+        return 1
+    fi
+    TS_AUTH_KEY=
+
+    local json state name tags online
+    json=$(ts status --json 2>/dev/null || true)
+    state=$(printf '%s' "$json" | jq -r '.BackendState // "unknown"' 2>/dev/null || echo unknown)
+    name=$(printf '%s' "$json" | jq -r '.Self.DNSName // ""' 2>/dev/null | sed 's/\.$//')
+    tags=$(printf '%s' "$json" | jq -r '(.Self.Tags // []) | join(", ")' 2>/dev/null)
+    online=$(printf '%s' "$json" | jq -r '.Self.Online // false' 2>/dev/null)
+
+    if [[ $state != Running ]]; then
+        ts_stop
+        say ""
+        say "Tailscale reports backend state '$state', not Running: the machine did not join the tailnet.
+    Run 'sudo tailscale status' on the installed system to see why."
+        return 1
+    fi
+
+    TS_NAME=${name%%.*}
+    info "tailnet: $state"
+    info "node:    $name"
+    info "tags:    ${tags:-none}"
+    info "online:  $online"
+    ts_stop
+}
+
+# ---------------------------------------------------------------------------
+# The server role: steps 1-7 of pkg/otter-holt/README.md, in its order.
+
+server_install_holt() {
+    in_target <<'EOF'
+set -euo pipefail
+pacman -S --noconfirm --needed otter-holt
+pacman -Q otter-holt
+EOF
+    info "step 3/7: otter-holt installed into the target from [otter]"
+}
+
+# Step 4: build the kit image as the agent user, with the target's agent home
+# and kit state bind-mounted at the paths the package uses, so the image and
+# its storage land in the target owned 1000:1000 - the uid the installed
+# machine's otter-agent has.
+server_build_image() {
+    [[ -f $TARGET/usr/share/otter/holt/Containerfile ]] ||
+        die "the target has no /usr/share/otter/holt/Containerfile: otter-holt did not install"
+
+    if ! getent passwd otter-agent >/dev/null; then
+        getent passwd 1000 >/dev/null &&
+            die "uid 1000 is taken in the live environment: cannot build the image as the agent user"
+        useradd -u 1000 -U -M -d /var/lib/otter-agent -s /usr/bin/nologin otter-agent
+    fi
+    usermod -v 100000-165535 -w 100000-165535 otter-agent
+    # Linger plus the user manager linger would start at boot, so podman finds
+    # a session bus and a delegated cgroup in the live environment too: without
+    # them it falls back to cgroupfs and crun fails with "sd-bus call:
+    # Permission denied" (measured in the VM, 2026-12-06).
+    loginctl enable-linger otter-agent >/dev/null 2>&1 || true
+    systemctl start "user@$(id -u otter-agent).service" >/dev/null 2>&1 || true
+    local i
+    for i in $(seq 1 50); do
+        [[ -S /run/user/1000/bus ]] && break
+        sleep 0.2
+    done
+    if [[ ! -S /run/user/1000/bus ]]; then
+        warn "no systemd user manager for otter-agent in the live environment; the image build may fall back to cgroupfs"
+    else
+        export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+    fi
+
+    install -d -m 0755 /var/lib/otter /etc/otter
+    install -d -o 1000 -g 1000 -m 0700 /var/lib/otter-agent
+    mountpoint -q /var/lib/otter || mount --bind "$TARGET/var/lib/otter" /var/lib/otter
+    mountpoint -q /var/lib/otter-agent ||
+        mount --bind "$TARGET/var/lib/otter-agent" /var/lib/otter-agent
+    LIVE_OTTER_MOUNTS=1
+    install -m 0644 "$TARGET/etc/otter/holt.conf" /etc/otter/holt.conf
+
+    # Buildah stages its build-context overlay under $TMPDIR, which is a tmpfs
+    # in the live environment and cannot host it ("not supported as upperdir").
+    # Point it at the target's ext4, inside the agent home, owned by the agent.
+    TMPDIR_TARGET=$TARGET/var/lib/otter-agent/tmp
+    install -d -o 1000 -g 1000 -m 0700 "$TMPDIR_TARGET"
+    export TMPDIR=$TMPDIR_TARGET
+
+    # The live environment's copy of the package, so `rebuild` runs the same
+    # code the installed machine has.
+    pacman -S --noconfirm --needed otter-holt >/dev/null
+    info "step 4/7: building the kit image as otter-agent (pulls a Debian base; a few minutes)"
+    # From / : the installer's cwd is root's home, which otter-agent cannot
+    # enter, and runuser keeps the caller's cwd ("cannot chdir to /root").
+    (cd / && otter-holt rebuild) ||
+        die "the kit image build failed: holt has nothing to run, so it was not enabled"
+
+    local image
+    # From / for the same reason as the build: runuser keeps the caller's cwd
+    # and otter-agent cannot enter root's home. podman >= 4 names a short-tag
+    # build "localhost/otter-holt:local" in `images`, so match its tail.
+    image=$(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DIR=/run/user/1000 \
+        podman images --format '{{.Repository}}:{{.Tag}}' 2>&1 |
+        grep -E '^(.*/)?otter-holt:local$' || true)
+    [[ -n $image ]] ||
+        die "the build finished but otter-holt:local is not in the agent's image store:
+$(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DIR=/run/user/1000 podman images 2>&1 | sed 's/^/    /')"
+    info "image: $image present in the target's agent home"
+}
+
+server_enable_holt() {
+    in_target_sh 'systemctl enable holt.service'
+    [[ -L $TARGET/etc/systemd/system/multi-user.target.wants/holt.service ]] ||
+        die "holt.service is not enabled in the target (multi-user.target.wants is missing)"
+    info "step 5/7: holt.service enabled (it starts at boot and parks itself until the kit is paired)"
+}
+
+server_offer_pair() {
+    SERVER_PAIRED=no
+    if ask_yn "Pair this server's kit with Capy now? It needs a browser and a person to approve the code" n; then
+        if (cd / && otter-holt pair); then
+            info "step 6/7: kit paired; holt takes over at first boot"
+            SERVER_PAIRED=yes
+        else
+            warn "pairing did not finish; the kit stays unpaired"
+        fi
+    fi
+    if [[ $SERVER_PAIRED != yes ]]; then
+        say ""
+        info "step 6/7: not paired. On this machine, once you are logged in:"
+        info "    sudo otter-holt pair"
+        info "holt parks itself (systemctl status holt: inactive) until then and consumes no restart budget."
+    fi
+}
+
+server_motd() {
+    install -d -m 0755 "$TARGET/etc"
+    cat >"$TARGET/etc/motd" <<EOF
+Otter server - role: server, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
+
+  pairing   $( [[ $SERVER_PAIRED == yes ]] && echo "done; the kit starts with holt.service" || echo "sudo otter-holt pair" )
+  health    sudo otter-holt doctor
+  config    /etc/otter/host.conf
+EOF
+}
+
+cleanup_live_mounts() {
+    [[ ${LIVE_OTTER_MOUNTS:-0} == 1 ]] || return 0
+    umount /var/lib/otter 2>/dev/null || true
+    umount /var/lib/otter-agent 2>/dev/null || true
+    LIVE_OTTER_MOUNTS=0
+}
+
+client_stub() {
+    install -Dm0644 "$SHARE/client-role.md" "$TARGET/usr/share/doc/otter-host/client-role.md"
+    say ""
+    info "this machine is a client: it is on the tailnet and nothing else yet."
+    info "discovery, SSH to the server and Capy's client are #9's; what it consumes"
+    info "is /etc/otter/host.conf (role, tailnet name, tag) and D8's convention"
+    info "that servers carry tag:raft-server. The stub is"
+    info "/usr/share/doc/otter-host/client-role.md on the installed machine."
+}
+
+# ---------------------------------------------------------------------------
+# Step 7: this host's record. Nothing else on the machine hard-codes a name or
+# an address; a second server or client in v0.5 is another one of these files.
+
+write_host_conf() {
+    local role=$1 hostname=$2 tname=$3 tagged=$4 admin=$5
+    local conf=$TARGET/etc/otter/host.conf
+    install -d -m 0755 "$TARGET/etc/otter"
+    cat >"$conf" <<EOF
+# /etc/otter/host.conf - this machine's Otter identity.
+#
+# Written by otter-installer; safe to edit. Shell-sourceable, and a valid
+# systemd EnvironmentFile. Design: docs/design/server-role.md, D8 - the tailnet
+# carries identity, never addresses, so nothing here names another host by IP
+# or URL.
+OTTER_ROLE="$role"
+OTTER_HOSTNAME="$hostname"
+OTTER_TAILSCALE_NAME="$tname"
+OTTER_TAILSCALE_TAG="$(role_tag "$role")"
+OTTER_TAILSCALE_JOINED="${TS_JOINED:-no}"
+OTTER_TAILSCALE_TAG_APPLIED="$tagged"
+OTTER_ADMIN_USER="$admin"
+OTTER_TAILSCALE_STATE="/var/lib/tailscale/tailscaled.state"
+OTTER_INSTALLED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+EOF
+    chmod 0644 "$conf"
+    say ""
+    say "  /etc/otter/host.conf on the installed machine:"
+    grep -v '^#' "$conf" | sed 's/^/    /'
+}
