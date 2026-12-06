@@ -85,9 +85,17 @@ than letting the machine look joined.
 
 ## Roles
 
-**client** — the tailnet join and `/etc/otter/host.conf`, and nothing else.
-Discovery, SSH to the server and Capy's client are #9; the seam and the stub it
-reads are `/usr/share/doc/otter-host/client-role.md`.
+**client** — the tailnet join (`tag:raft-client`), the `otter-client` package
+from `[otter]`, `/etc/otter/host.conf`, and the motd a person at the console
+reads. It checks that what it just installed is the thing that will boot: the
+CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf` exists,
+and the target's `/etc/ssh/ssh_config` actually includes `ssh_config.d` — the
+last one is what makes a plain `ssh <server>` bounded instead of hanging.
+Design and the decisions behind it: `docs/design/client-role.md`.
+
+The server role's `tailscale up` carries `--ssh` so a client can use Tailscale's
+own identity-based SSH; the server's sshd stays (admin account only) for the
+tailnet whose policy does not grant it.
 
 **server** — `pkg/otter-holt/README.md` steps 1-7 in order:
 
@@ -124,6 +132,10 @@ valid systemd `EnvironmentFile`:
     OTTER_ADMIN_USER=<admin account>
     OTTER_TAILSCALE_STATE=/var/lib/tailscale/tailscaled.state
     OTTER_INSTALLED_AT=<UTC timestamp>
+    OTTER_RAFT_SERVERS_TAG=tag:raft-server     # clients only
+
+The last line is a client's one discovery input, and it is a tag rather than an
+address: every tailnet member carrying it is a candidate server.
 
 No host name, address or tailnet name is compiled into the installer beyond the
 default host name `otter` it offers at the prompt.
