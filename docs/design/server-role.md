@@ -362,11 +362,27 @@ metadata, all set by the installer (#6):
 - **MagicDNS name**: the host's own hostname (`Otter`) — the same string the
   container's `--hostname` uses, so the Capy device list and the tailnet show
   one name.
-- **Tag `tag:raft-server`** (`tailscale up --advertise-tags=tag:raft-server`,
-  auth key permitting): the tag family the raft discovery story uses — a
+- **Tag `tag:raft-server`**: the tag family the raft discovery story uses — a
   future `tag:raft-client` marks the other side. A client finds servers by
   querying the tailnet for `tag:raft-server` — no address is ever configured,
-  and a second server in v0.5 needs no client change.
+  and a second server in v0.5 needs no client change. But the tag is **minted
+  into the auth key, not chosen by the role**: the installer passes
+  `--advertise-tags=tag:raft-server`, and Tailscale ignores it if the key
+  was not created with that tag — worse, a key *minted with* a tag applies
+  that tag whatever the installer asked. A client-role install joining with
+  a `tag:raft-server` key came out `tags: tag:raft-server` and had its
+  requested `tag:raft-client` refused (`requested tags [tag:raft-client] are
+  invalid or not permitted`), so the tailnet believed it was a server
+  (measured: `renders/AGEN-11/tagged-server-install-serial.log`,
+  `tagged-client-retry-serial.log`). Operational consequence, plainly: **a
+  key must be minted with the tag matching the node's role, or the ACLs will
+  treat the node as the other role**. And one key enrolls one node even when
+  its "reusable" flag is set — three reusable keys, three enrolments, every
+  reuse attempt measured failing with the control plane's `invalid key: API
+  key … not valid` (the installer reports it as "invalid, expired or already
+  used") — so the doc promises no key reuse, and the installer should warn
+  when the joined node's actual tags do not match the role it installed
+  (that warning lands with #6's installer).
 - **SSH**: standard sshd on the admin account only (key auth, set by #6);
   `otter-agent` is `nologin`. `tailscale up --ssh` (Tailscale-managed SSH,
   zero sshd config) is the obvious simplification but is untested here and
@@ -417,8 +433,15 @@ In order, after the admin account exists:
 7. Record `role=server`, Tailscale name and `tag:raft-server` in
    `/etc/otter/host.conf`.
 
-Constraint handed back to #6: don't reorder the admin-account creation after
-the agent's (uid 1000, D1), and Tailscale must be up before step 4.
+Constraints handed back to #6: don't reorder the admin-account creation after
+the agent's (uid 1000, D1), and Tailscale must be up before step 4 — **joined
+with an auth key minted with the tag matching the role being installed**
+(`tag:raft-server` for this role), because the tag comes from the key, not
+from the installer's `--advertise-tags` (D8). After the join, verify the
+node's actual `tailscale status` tags against the role and warn on mismatch
+— a node tagged as the other role is invisible to the wrong half of the
+raft's ACLs. Do not promise key reuse even for keys with the reusable flag
+set: every enrolment measured spent its key.
 
 ### To #8 — the credential seam
 
@@ -441,7 +464,10 @@ the agent's (uid 1000, D1), and Tailscale must be up before step 4.
 ### To #9 — the client's finding surface
 
 Everything the client needs is in D8: MagicDNS name, `tag:raft-server`, sshd to
-the admin account, no other listening service. Nothing about the kit is
+the admin account, no other listening service. Discovery rests entirely on the
+server's join key having carried `tag:raft-server` (D8: the tag comes from the
+key), so the client's tag queries — and any ACLs built on them — only hold if
+the server was enrolled with the right key. Nothing about the kit is
 addressable over the tailnet, and Capy sessions do not traverse it.
 
 ### To #10 — the research tools
