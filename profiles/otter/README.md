@@ -2,8 +2,8 @@
 
 Builds the Agent Distro live ISO: a CachyOS-based image that boots to a root
 shell on the console (and on a serial console). It is built with mkarchiso from
-`pacman` repos: `[cachyos]` for the CachyOS kernel and packages, then Arch
-`[core]`/`[extra]`.
+`pacman` repos: `[otter]` for the distro's own packages, `[cachyos]` for the
+CachyOS kernel and packages, then Arch `[core]`/`[extra]`.
 
 - `airootfs/etc/pacman.conf` — repo list, used both by mkarchiso and as the
   image's pacman config. Its mirrorlists ship next to it in
@@ -12,11 +12,119 @@ shell on the console (and on a serial console). It is built with mkarchiso from
 - `packages.x86_64` — install list. Boot-critical packages are version-pinned.
 - `airootfs/root/customize_airootfs.sh` — builds the initramfs for the
   CachyOS kernel. Its package keeps `vmlinuz` in `/usr/lib/modules` and ships
-  no mkinitcpio preset, so the archiso boot files are created here. It also
-  writes the image's `/etc/os-release` identity.
+  no mkinitcpio preset, so the archiso boot files are created here.
 - `airootfs/etc/mkinitcpio.conf.d/archiso.conf` — the archiso initramfs hooks.
 - `syslinux/`, `efiboot/` — BIOS and UEFI boot menus, pointing at
   `vmlinuz-linux-cachyos` / `initramfs-linux-cachyos.img`.
+
+## The distro's own packages
+
+The distro's own packages are PKGBUILDs under `pkg/`, built with `makepkg` and
+published as a pacman repo by `scripts/build-repo.sh`. The image installs them
+from `[otter]` like any other repo, so nothing about them is special-cased into
+the ISO build.
+
+### `otter-release`
+
+`pkg/otter-release/PKGBUILD` is the first one. It carries the image's identity:
+
+```
+NAME="Otter"
+ID=otter
+ID_LIKE="cachyos arch"
+VERSION_ID="0.1.0"
+```
+
+It ships `/etc/os-release` and nothing else — no dependencies, so it costs the
+image 313 bytes and still exercises the whole path (build → repo → pacstrap →
+installed artifact on the booted ISO). systemd picks it up at boot: the console
+greets `Welcome to Otter 0.1.0 (live)!` instead of the base distro's name.
+
+`/etc/os-release` rather than `/usr/lib/os-release` on purpose: os-release
+consumers read `/etc` first, and `filesystem` owns `/usr/lib/os-release`, so
+this package owns the distro's identity without fighting a base package over a
+file. The upstream file stays where it is, which is also honest — the image
+really is built from CachyOS and Arch packages (`ID_LIKE` says so).
+
+`pkgver` is the distro version and the only place it is written: the PKGBUILD
+generates `/etc/os-release` from it and fails the build if `ID` or `VERSION_ID`
+does not come out right, so the file cannot drift from the package version.
+mkarchiso appends the image's own `IMAGE_ID`/`IMAGE_VERSION` to that file while
+building, which is image metadata rather than distro identity — it does not
+change what the package installs.
+
+### Building the repo
+
+```
+scripts/build-repo.sh          # makepkg -s every pkg/*/PKGBUILD, then repo-add
+```
+
+Output goes to `repo/` (gitignored, never committed):
+
+```
+repo/otter.db.tar.gz                          the pacman database
+repo/otter-release-0.1.0-1-any.pkg.tar.zst    the package
+```
+
+The script is idempotent: a package whose artifact is already in `repo/` is not
+rebuilt (`FORCE=1` rebuilds everything), and artifacts of superseded versions
+are removed so the image carries one build of each package.
+`scripts/build-iso.sh` runs it before every ISO build, so a clean checkout
+builds end to end with one command.
+
+### Bumping a package
+
+1. Edit `pkg/<package>/PKGBUILD` — for `otter-release`, `pkgver` is the new
+   distro version and `pkgrel` resets to `1` (bump only `pkgrel` for a change to
+   the package that does not change the version).
+2. `scripts/build-repo.sh` — the new artifact name means it rebuilds and
+   `repo-add` replaces the entry for that package name.
+3. `scripts/build-iso.sh` and boot the ISO with `scripts/run-qemu.sh`.
+
+A version bump is deliberate: it is one reviewed line in the PKGBUILD, and it
+is what `VERSION_ID` in the image reports.
+
+### How the repo reaches the image, and why offline
+
+`[otter]` serves `file:///usr/share/otter/repo` — a directory baked into the
+image's squashfs. `scripts/build-iso.sh` stages a copy of this profile in its
+work directory, copies `repo/` into `airootfs/usr/share/otter/repo` there, and
+runs mkarchiso on that copy, so the profile in git stays clean. The build host
+gets the same section pointed at `<repo>/repo` by rewriting that one `Server`
+line, which is why the shipped `pacman.conf` is still the only pacman config in
+the profile.
+
+A baked-in directory is the honest v0.1 answer. The live environment has no
+network stack yet (networking, roles and SSH are the next milestone) and no
+credentials to reach anything, so `[otter]` has to resolve from the medium.
+`pacman -Sy` on the booted ISO therefore refreshes `otter` from the image
+itself, and `pacman -Si otter-release` reports it from the `otter` repo.
+
+When the repo becomes a hosted HTTPS one (v0.2), this section keeps its shape
+and loses the rewrite: `Server = https://<host>/otter/x86_64`, published from
+`repo/` by whatever builds it. Everything else — package layout, database name,
+`packages.x86_64` entry — stays the same.
+
+### Signatures
+
+`[otter]` sets `SigLevel = Optional`. The repo is unsigned in v0.1: a signing
+key committed to this repository would be the wrong design, and there is no
+hosting yet to hold a private key, so packages from `[otter]` are verified by
+SHA-256 only (`pacman -Qi otter-release` reports `Validated By : SHA-256 Sum`).
+The relaxation is scoped to that one section — `[cachyos]`, `[core]` and
+`[extra]` have no `SigLevel` of their own and inherit the `[options]` default of
+`Required DatabaseOptional`, so their packages still have to be PGP-signed
+(`pacman -Qi htop` reports `Validated By : MD5 Sum SHA-256 Sum Signature`). The
+boot test proves the scoping both ways: the same unsigned package from the same
+local server installs from `[otter]` and is refused when the same repo is
+declared in a section without the relaxation.
+
+The tradeoff: an unsigned local repo means those packages are trusted because
+they are inside the ISO, so the ISO's own integrity is what protects them
+(sha256 is printed by `build-iso.sh`; signing the ISO itself is a later step).
+v0.2 should sign `repo/` with a dedicated key, ship the public half in an
+`otter-keyring` package the image installs, and drop this line back to the
+default — with the private key held by the publisher, never by this repo.
 
 ## Pinning
 
