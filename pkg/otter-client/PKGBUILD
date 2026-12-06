@@ -2,7 +2,7 @@
 
 pkgname=otter-client
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Otter client: find a server by tailnet identity and SSH to it'
 arch=('any')
 url='https://github.com/charliemartin0/otter'

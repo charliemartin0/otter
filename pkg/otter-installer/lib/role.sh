@@ -234,10 +234,12 @@ join_tailnet() {
 server_install_holt() {
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-holt
-pacman -Q otter-holt
+pacman -S --noconfirm --needed otter-holt otter-raft
+pacman -Q otter-holt otter-raft
 EOF
-    info "step 3/7: otter-holt installed into the target from [otter]"
+    [[ -x $TARGET/usr/bin/otter-raft ]] ||
+        die "otter-raft is not executable in the target: the server could not mint a client's join key"
+    info "step 3/7: otter-holt and otter-raft installed into the target from [otter]"
 }
 
 # Step 4: build the kit image as the agent user, with the target's agent home
@@ -339,6 +341,7 @@ server_motd() {
 Otter server - role: server, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
 
   pairing   $( [[ $SERVER_PAIRED == yes ]] && echo "done; the kit starts with holt.service" || echo "sudo otter-holt pair" )
+  clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf
 EOF

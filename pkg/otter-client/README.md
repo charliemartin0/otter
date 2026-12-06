@@ -8,7 +8,7 @@ is not there. Design: `docs/design/client-role.md`.
 
 | Path | What it is |
 | --- | --- |
-| `/usr/bin/otter-client` | `find`, `ssh`, `doctor`, `version` |
+| `/usr/bin/otter-client` | `find`, `join`, `ssh`, `doctor`, `version` |
 | `/etc/ssh/ssh_config.d/50-otter.conf` | The SSH bound for every connection this machine makes: `ConnectTimeout 10`, `ConnectionAttempts 1`, `ServerAliveInterval 15`, `ServerAliveCountMax 3` |
 | `/usr/share/doc/otter-client/README.md` | This file |
 
@@ -18,6 +18,7 @@ server is whatever carries `tag:raft-server` on the tailnet right now.
 ## Use
 
     tailscale status          # the tailnet, by name: the server is in the list
+    otter-client join KEY     # consume a key the server minted (root)
     otter-client find         # members carrying tag:raft-server
     otter-client find --name otter --json
     otter-client ssh          # a session on the first server that is up
@@ -31,6 +32,12 @@ server is whatever carries `tag:raft-server` on the tailnet right now.
 `ssh` takes `--tag`, `--user`, `--transport auto|openssh|tailscale`,
 `--timeout SECONDS`, `--batch` (never prompt; needs a key) and `--tty`.
 Everything after `--` runs on the server instead of opening a shell.
+
+`join` is the other half of the server's `otter-raft add-client`: it joins the
+tailnet with the single-use key, asserts the node actually carries
+`tag:raft-client` (tags come from the key, not from this command), resolves the
+server by MagicDNS, and proves the SSH path with a no-op. It never writes the
+key anywhere; docs/raft.md has the whole flow and its failure modes.
 
 ## Transport
 
