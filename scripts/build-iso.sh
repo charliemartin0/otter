@@ -29,17 +29,30 @@ clean_work_dir() {
 clean_work_dir
 mkdir -p -- "$work_dir" "$out_dir"
 
-# mkarchiso resolves the profile pacman.conf on the build host, where the
-# image's /etc/pacman.d mirrorlists do not exist. Point the Include lines at
-# the profile's own copies so the build works on any host.
+# The image carries the distro's own pacman repo ([otter] in the profile's
+# pacman.conf) so it can install those packages with no network. Build the repo,
+# then stage a copy of the profile with the repo inside its airootfs, so the
+# profile in the source tree stays clean.
+repo_dir=${REPO_DIR:-$repo_root/repo}
+"$repo_root/scripts/build-repo.sh"
+staged_profile=$work_dir/profile
+cp -a -- "$profile_dir" "$staged_profile"
+install -d -m 0755 -- "$staged_profile/airootfs/usr/share/otter/repo"
+cp -a -- "$repo_dir/." "$staged_profile/airootfs/usr/share/otter/repo/"
+
+# mkarchiso resolves the profile pacman.conf on the build host, where the image's
+# /etc/pacman.d mirrorlists do not exist and /usr/share/otter/repo is not where
+# the build host keeps the repo. Point both at their build-host counterparts, so
+# one shipped pacman.conf serves the build and the image.
 build_conf=$work_dir/pacman-build.conf
-sed "s|^Include = /etc/pacman.d/|Include = ${profile_dir}/airootfs/etc/pacman.d/|" \
+sed -e "s|^Include = /etc/pacman.d/|Include = ${profile_dir}/airootfs/etc/pacman.d/|" \
+    -e "s|^Server = file:///usr/share/otter/repo|Server = file://${repo_dir}|" \
     "$profile_dir/airootfs/etc/pacman.conf" >"$build_conf"
 pacman-conf --config "$build_conf" >/dev/null \
     || die "cannot parse the generated pacman.conf ($build_conf)"
 
 printf 'build-iso: profile %s -> %s\n' "$profile_name" "$out_dir"
-mkarchiso -v -w "$work_dir" -o "$out_dir" -C "$build_conf" "$profile_dir"
+mkarchiso -v -w "$work_dir" -o "$out_dir" -C "$build_conf" "$staged_profile"
 
 iso=$(find "$out_dir" -maxdepth 1 -name "${profile_name}-*.iso" -newer "$build_conf" -printf '%T@ %p\n' \
     | sort -n | tail -1 | cut -d' ' -f2-)
