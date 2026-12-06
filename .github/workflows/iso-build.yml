@@ -215,4 +215,4 @@ jobs:
             if [[ $JOB_STATUS == success ]]; then
               echo "| artifact | \`$ARTIFACT\` (retained 14 days) |"
             fi
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
