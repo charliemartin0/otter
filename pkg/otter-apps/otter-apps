@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# otter-apps - install the applications a person uses every day.
+#
+# The catalog is data - packages.d/*.toml, one file per item - and every item
+# names its own source: a pacman repository, the AUR, or a flatpak. This program
+# reads the catalog, offers it, and installs the selection in one pass with a
+# failure per item instead of a failure per run.
+#
+# The picker runs at first boot and not in the installer, because it needs the
+# network and a first boot is where a failed download costs nothing. It is
+# re-runnable: `otter-apps` again, or non-interactively for a caller (design:
+# docs/apps.md, plan S5).
+set -euo pipefail
+
+prog=otter-apps
+version=0.1.0
+
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+# A checkout runs the program in place, so tests/run.sh points this at its own
+# lib directory; the package puts the libraries in /usr/lib/otter-apps.
+libdir=${OTTER_APPS_LIB:-$(dirname -- "$self")/../lib/otter-apps}
+# shellcheck source=/dev/null
+. "$libdir/ui.sh"
+# shellcheck source=/dev/null
+. "$libdir/catalog.sh"
+# shellcheck source=/dev/null
+. "$libdir/sources.sh"
+
+LOCK=${OTTER_APPS_LOCK:-/run/otter/apps.lock}
+
+usage() {
+    cat <<EOF
+usage: $prog [command]
+
+Installs the applications a person uses every day, from a catalog that ships
+with otter. Each item names its own source - a pacman repository, the AUR, or a
+flatpak - so nobody has to remember which application needs which of them.
+
+  (no command)  the picker: bundles first, then one toggle per item
+  list          the catalog and what is installed, one line per item
+  install [ITEM...] [--bundle NAME]... [--yes]
+                install items and whole bundles in one pass. Already installed
+                items are skipped, so running it again changes nothing.
+  status        what is installed, what is pending, and the last failure
+  version | help
+
+Examples:
+  sudo $prog                                     # the picker
+  sudo $prog install --bundle essentials --yes   # what a first-boot caller runs
+  sudo $prog install slack helium                # named items
+  $prog list
+
+One item failing does not stop the run: an AUR build that breaks is reported at
+the end with its reason, and everything else still installs. Every command's
+output goes to /var/log/otter/apps.log, and a failed run prints that path.
+EOF
+}
+
+# OTTER_APPS_NO_ROOT_CHECK is set by tests/run.sh, which runs the whole program
+# as an ordinary user against stubbed commands. It is not a way around the
+# check that matters: every privileged command still refuses a non-root caller.
+require_root() {
+    ((EUID == 0)) && return 0
+    [[ -n ${OTTER_APPS_NO_ROOT_CHECK:-} ]] && return 0
+    die "run this as root: it installs system packages (sudo $prog $*)"
+}
+
+# One run at a time: two pickers installing into the same pacman database is a
+# lock conflict in pacman's own words, several minutes in, instead of one line
+# here. The installer takes the same shape of lock beside it.
+acquire_lock() {
+    install -d -m 0755 -- "${LOCK%/*}" 2>/dev/null || die "cannot create ${LOCK%/*} (run with sudo)"
+    exec 9>"$LOCK"
+    flock -n 9 || die "another $prog run is in progress (it holds $LOCK); wait for it to finish"
+}
+
+catalog_summary() {
+    local dirs=()
+    mapfile -t dirs < <(catalog_dirs)
+    local out= dir
+    for dir in "${dirs[@]}"; do
+        [[ -d $dir ]] || continue
+        out+=${out:+, }$dir
+    done
+    printf '%s' "$out"
+}
+
+item_bundles() {
+    local name=$1 out=
+    local -a bundles=()
+    mapfile -t bundles < <(printf '%s\n' "${ITEM_BUNDLES[$name]}" | sed '/^$/d')
+    out=$(printf '%s\n' "${bundles[@]}" | paste -sd, - | sed 's/,/, /g')
+    printf '%s' "$out"
+}
+
+cmd_list() {
+    local item state
+    say ""
+    printf '  %-14s %-22s %-10s %s\n' "NAME" "BUNDLES" "STATE" "SOURCE"
+    for item in "${ITEMS[@]}"; do
+        if item_installed "$item"; then state=installed; else state=pending; fi
+        printf '  %-14s %-22s %-10s %s\n' \
+            "$item" "$(item_bundles "$item")" "$state" "$(item_source_label "$item")"
+    done
+    say ""
+    printf '  %d items in %s\n' "${#ITEMS[@]}" "$(catalog_summary)"
+    say "  $prog install --bundle essentials --yes   # install a whole bundle"
+}
+
+cmd_status() {
+    local item bundle state installed=0 pending=0 total=0 count of file reason when
+    local -a pending_items=()
+
+    for item in "${ITEMS[@]}"; do
+        total=$((total + 1))
+        if item_installed "$item"; then
+            installed=$((installed + 1))
+        else
+            pending=$((pending + 1))
+            pending_items+=("$item")
+        fi
+    done
+
+    say ""
+    printf '  %-12s %s %s\n' "version" "$prog" "$version"
+    printf '  %-12s %s\n' "catalog" "$(catalog_summary) ($total items)"
+    printf '  %-12s %d of %d\n' "installed" "$installed" "$total"
+    say ""
+    for bundle in "${BUNDLES[@]}"; do
+        count=0
+        of=0
+        while IFS= read -r item; do
+            [[ -n $item ]] || continue
+            of=$((of + 1))
+            item_installed "$item" && count=$((count + 1))
+        done < <(bundle_items "$bundle")
+        printf '  %-12s %d of %d\n' "$bundle" "$count" "$of"
+    done
+
+    if ((pending)); then
+        step "Pending"
+        for item in "${pending_items[@]}"; do
+            printf '  %-14s %s\n' "$item" "$(item_source_label "$item")"
+        done
+        say ""
+        say "  sudo $prog install ${pending_items[*]}"
+    fi
+
+    file=$(last_failure 2>/dev/null) || file=
+    if [[ -n $file ]]; then
+        step "Last failure"
+        reason=$(sed -n 1p -- "$file")
+        when=$(sed -nE 's/^at //p' -- "$file")
+        printf '  %-14s %s\n' "${file##*/}" "$reason"
+        printf '  %-14s %s\n' "" "$when"
+        say ""
+        say "  The command output is in ${LOG}; run '$prog install ${file##*/}' to retry it."
+        return 1
+    fi
+    return 0
+}
+
+cmd_install() {
+    local arg item
+    local yes=0
+    local -a bundles=() items=() queue=()
+    local -A want=()
+
+    while (($#)); do
+        case $1 in
+            --bundle)
+                [[ $# -ge 2 ]] || die "--bundle needs a bundle name"
+                bundle_known "$2" ||
+                    die "no such bundle '$2' (the catalog has: ${BUNDLES[*]})"
+                bundles+=("$2")
+                shift 2
+                ;;
+            --bundle=*)
+                arg=${1#*=}
+                bundle_known "$arg" ||
+                    die "no such bundle '$arg' (the catalog has: ${BUNDLES[*]})"
+                bundles+=("$arg")
+                shift
+                ;;
+            --yes | -y) yes=1; shift ;;
+            -h | --help) usage; exit 0 ;;
+            -*) die "install: unknown option '$1' (try --help)" ;;
+            *)
+                items+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    validate_items "${items[@]}"
+    ((${#items[@]} + ${#bundles[@]})) ||
+        die "install: name an item or a bundle (try: $prog install --bundle essentials --yes)"
+
+    # One queue in catalog order, so the same arguments install in the same
+    # order twice, and `--bundle essentials slack` installs slack once.
+    for arg in "${bundles[@]}"; do
+        while IFS= read -r item; do
+            [[ -n $item ]] && want[$item]=1
+        done < <(bundle_items "$arg")
+    done
+    for arg in "${items[@]}"; do
+        want[$arg]=1
+    done
+    for item in "${ITEMS[@]}"; do
+        [[ -n ${want[$item]:-} ]] && queue+=("$item")
+    done
+    ((${#queue[@]})) || die "install: the selection is empty"
+
+    require_root install
+    acquire_lock
+
+    if ((!yes)); then
+        [[ -t 0 ]] || die "no terminal to confirm on: add --yes (non-interactive use)"
+        say ""
+        say "  These will be installed, and anything already here will be skipped:"
+        say ""
+        for item in "${queue[@]}"; do
+            printf '    %-14s %s\n' "$item" "$(item_source_label "$item")"
+        done
+        say ""
+        ask_yn "Install ${#queue[@]} application(s)?" y || {
+            say "Nothing was installed."
+            return 0
+        }
+    fi
+
+    log_open "$cmdline"
+    install_queue "${queue[@]}"
+}
+
+cmd_picker() {
+    local item
+    local -a queue=()
+
+    [[ -t 0 ]] ||
+        die "the picker needs a terminal; non-interactively use: $prog install --bundle essentials --yes"
+    require_root picker
+    acquire_lock
+
+    picker
+    mapfile -t queue < <(selection)
+    ((${#queue[@]})) || {
+        say "Nothing was installed."
+        return 0
+    }
+
+    step "Ready to install"
+    for item in "${queue[@]}"; do
+        printf '  %-14s %-26s %s\n' "$item" "$(item_title "$item")" "$(item_source_label "$item")"
+    done
+    say ""
+    ask_yn "Install ${#queue[@]} application(s)?" y || {
+        say "Nothing was installed."
+        return 0
+    }
+
+    log_open "$cmdline"
+    install_queue "${queue[@]}"
+}
+
+main() {
+    local cmd=picker cmdline=
+    if (($#)); then
+        cmd=$1
+        shift
+    fi
+    cmdline=$cmd${*:+ $*}
+
+    case $cmd in
+        pick | picker | '') catalog_load; cmd_picker "$@" ;;
+        list | ls) catalog_load; cmd_list "$@" ;;
+        status) catalog_load; cmd_status "$@" ;;
+        install) catalog_load; cmd_install "$@" ;;
+        version | --version) printf '%s %s\n' "$prog" "$version" ;;
+        help | -h | --help) usage ;;
+        *) die "unknown command '$cmd' (try: $prog help)" ;;
+    esac
+}
+
+main "$@"

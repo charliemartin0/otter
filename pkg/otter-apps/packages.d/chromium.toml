@@ -1,0 +1,8 @@
+# Chromium, for the second browser a person keeps for one site that insists on
+# it. Not selected by default: the picker offers a browser, it does not pick two.
+name = "chromium"
+title = "Chromium"
+summary = "The second browser, for the one site that insists on it."
+bundles = ["essentials"]
+sources = ["repo"]
+repo_packages = ["chromium"]

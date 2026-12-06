@@ -1,0 +1,8 @@
+# The editor. Zed is in extra now, so the fast path is the repository; the AUR
+# is not named because a package that is in extra does not need one.
+name = "zed"
+title = "Zed"
+summary = "A fast editor, from the distribution's own repository."
+bundles = ["dev"]
+sources = ["repo"]
+repo_packages = ["zed"]
