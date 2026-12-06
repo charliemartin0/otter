@@ -357,7 +357,7 @@ install_system() {
         # the admin account exists.
         step "Server role, step 1/7: the agent layer"
         create_agent_user
-        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" "$SSH_KEY_FILE"
+        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1001 "$SSH_KEY_FILE"
         create_kit_dirs
         configure_sshd "$([[ -n $SSH_KEY_FILE ]] && echo no || echo yes)"
 
@@ -366,7 +366,7 @@ install_system() {
         step "Tailscale"
         join_with_continuation server
     else
-        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" "$SSH_KEY_FILE"
+        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1000 "$SSH_KEY_FILE"
         set_phase joining-tailnet
         step "Tailscale"
         join_with_continuation client
