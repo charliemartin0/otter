@@ -1,0 +1,51 @@
+# Capy Dock in a glibc Podman container.
+#
+# Dock supports glibc Linux only, so the base is Debian (never Alpine/musl).
+# The CLI is installed outside $HOME: a named volume mounted over ~/.capy
+# holds pairing and worktrees, and must not hide the binary on first start.
+FROM docker.io/library/debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      gh \
+      jq \
+      less \
+      openssh-client \
+      procps \
+      ripgrep \
+      tar \
+      unzip \
+ && rm -rf /var/lib/apt/lists/*
+
+# uid/gid 1000 is the desktop user's, so `podman run --userns=keep-id` maps the
+# host user straight onto this account: files Dock writes into the volume stay
+# owned by the host user, and nothing inside runs as root.
+RUN groupadd -g 1000 capy \
+ && useradd -u 1000 -g 1000 -m -s /bin/bash capy \
+ && mkdir -p /home/capy/.capy \
+ && chown -R capy:capy /home/capy
+
+ENV CAPY_DOCK_HOME=/opt/capy/dock-install \
+    CAPY_BIN_DIR=/opt/capy/bin
+
+# The installer refuses root; build-time root is not runtime root, and the
+# install lands in /opt (read-only in practice), so allow it only here.
+RUN curl -fsSL https://downloads.capy.ai/stable/dock/install.sh -o /tmp/install.sh \
+ && CAPY_DOCK_ALLOW_ROOT=1 CAPY_NO_MODIFY_PATH=1 sh /tmp/install.sh \
+ && rm -f /tmp/install.sh \
+ && chmod -R a+rX /opt/capy
+
+ENV PATH=/opt/capy/bin:$PATH \
+    HOME=/home/capy
+
+USER capy
+WORKDIR /home/capy
+
+ENTRYPOINT ["capy"]
+CMD ["dock"]
