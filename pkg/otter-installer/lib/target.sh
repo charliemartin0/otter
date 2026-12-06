@@ -298,19 +298,24 @@ EOF
     info "kit state: /var/lib/otter/kits/kit-1/{home,src,credentials} owned 1000:1000"
 }
 
-# create_admin_user <name> <password> [ssh-public-key-file]
+# create_admin_user <name> <password> <min-uid> [ssh-public-key-file]
+#
+# min-uid is 1001 on a server, where otter-agent holds uid 1000 (design D1), and
+# 1000 on a client, which has no agent user and keeps the ordinary first-user
+# uid.
 create_admin_user() {
-    local user=$1 password=$2 keyfile=${3-} uid gid
+    local user=$1 password=$2 min_uid=$3 keyfile=${4-} uid gid
     validate_username "$user" || die "'$user' is not a usable account name for this machine"
 
-    in_target "$user" <<'EOF'
+    in_target "$user" "$min_uid" <<'EOF'
 set -euo pipefail
 user=$1
+min_uid=$2
 if ! getent passwd "$user" >/dev/null; then
     useradd -m -U -G wheel -s /bin/bash "$user"
 fi
-if (( $(id -u "$user") < 1001 )); then
-    echo "ERROR: admin $user got uid $(id -u "$user"); the agent user takes 1000 and the admin must be >= 1001" >&2
+if (( $(id -u "$user") < min_uid )); then
+    echo "ERROR: admin $user got uid $(id -u "$user"), below the minimum $min_uid for this role" >&2
     exit 3
 fi
 # No password on root: the admin account is the way in, locally and over SSH.
