@@ -67,7 +67,11 @@ image built before the unit is started; network up before step 4.
   longer than the interval.
 - `pair` must run as root and needs a real TTY; it drops to `otter-agent` with
   `runuser`, so the account stays `nologin`. Nothing about the pairing code is
-  logged.
+  logged. Dock's approval is an **inline Yes/No select**: Left/Right moves the
+  choice and **Up+Enter** answers it. Plain Enter takes the preselected `No`,
+  and dock prints `Pairing declined; nothing was saved` — two approvals in the
+  #11 acceptance run were lost that way — so `pair` prints this before it hands
+  the terminal over.
 - `rebuild` is pairing-neutral: the state lives in the bind directory, so an
   image rebuild and `systemctl restart holt` never re-pair.
 - `doctor` is the local workup: config, agent user, unit state, status marker,
