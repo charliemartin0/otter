@@ -67,6 +67,12 @@ non-default flag is mentioned again — says so, and records
 `OTTER_TAILSCALE_TAG_APPLIED=no` in `host.conf`, design D8's "auth key
 permitting".
 
+The tag a node ends up with comes from its auth key, not from the role: a
+server key used to install a client produces a node tagged `tag:raft-server`
+whatever the console says. When the node's actual tags do not contain the tag
+the role expects, the installer says so and names the fix — mint a key carrying
+the role's tag, or re-tag the node in the Tailscale admin console.
+
 Failures are classified into sentences a person can act on: the key was
 rejected (invalid, expired or used), a previous attempt left settings that
 `--reset` has to clear, Tailscale ran out of time waiting for approval, and the
