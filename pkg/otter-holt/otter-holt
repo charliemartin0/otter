@@ -243,7 +243,11 @@ holt: pairing kit $OTTER_HOLT_KIT
      https://capy.ai/settings/devices and choose "Pair a device".
   2. When the container below prints a code, type it there and check the
      hostname and device name before you approve.
-  3. When Capy shows the device as connected, press Ctrl-C here. holt keeps no
+  3. Dock's confirmation is an inline Yes/No select in this terminal:
+     Left/Right moves the choice and Up+Enter answers it. Plain Enter takes the
+     preselected "No", and dock says "Pairing declined; nothing was saved" -
+     check "Yes" is selected before you answer.
+  4. When Capy shows the device as connected, press Ctrl-C here. holt keeps no
      pairing code in its logs.
 
 EOF

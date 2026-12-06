@@ -19,6 +19,11 @@ mkdir -p "$stub"
 
 cat >"$stub/tailscale" <<'EOF'
 #!/usr/bin/env bash
+# What it was asked to dial, for the one check that compares the probe with the
+# command. The policy test needs it whether the call succeeds or is refused.
+if [[ -n ${STUB_TAILSCALE_LOG:-} ]]; then
+    printf '%s\n' "$*" >>"$STUB_TAILSCALE_LOG"
+fi
 if [[ -n ${STUB_TAILSCALE_MESSAGE:-} ]]; then
     printf '%s\n' "$STUB_TAILSCALE_MESSAGE" >&2
     exit "${STUB_TAILSCALE_RC:-1}"
@@ -166,6 +171,20 @@ expect_in "doctor: a password-only server reads as reachable" "reachable, wants 
 
 out=$(STUB_TAILSCALE_RC=255 STUB_TAILSCALE_MESSAGE="tailscale ssh: tailnet policy does not permit you to SSH to this node" "$cli" doctor 2>&1)
 expect_in "doctor: a policy refusal falls back to the OpenSSH probe" "reachable, key authentication" "$out"
+
+# --- doctor probes the account `ssh` emits (#35) ---------------------------
+# One stub answers whatever account it is handed, so every check above passes
+# even when the probe dials a different user from the session. The probe must
+# dial what `ssh` emits - root@<node> unless --user says otherwise - or doctor
+# reports a server the command reaches as unreachable.
+log=$stub/tailscale.log
+: >"$log"
+STUB_TAILSCALE_LOG=$log "$cli" doctor >/dev/null 2>&1
+probed=$(awk '$1 == "ssh" { print $2; exit }' "$log")
+emitted=$(printf '%s\n' "$("$cli" ssh --name otter -- uptime 2>&1)" |
+    sed -nE 's/^tailscale ssh ([^ ]+) .*/\1/p')
+expect_eq "doctor: the probe dials the account ssh emits, and both are root@<node>" \
+    "root@otter.tailnet-abc.ts.net $emitted" "$probed $emitted"
 
 # --- host.conf is optional, and the convention still applies ---------------
 json=$(OTTER_HOST_CONF=/nonexistent "$cli" find --json 2>&1)
