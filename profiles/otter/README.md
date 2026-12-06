@@ -1,9 +1,9 @@
 # otter archiso profile
 
-Builds the Otter live ISO: a CachyOS-based image that boots to a root
-shell on the console (and on a serial console). It is built with mkarchiso from
-`pacman` repos: `[otter]` for the distro's own packages, `[cachyos]` for the
-CachyOS kernel and packages, then Arch `[core]`/`[extra]`.
+Builds the Otter live ISO: a CachyOS-based image whose console runs
+`otter-installer` on tty1 and on the serial console. It is built with mkarchiso
+from `pacman` repos: `[otter]` for the distro's own packages, `[cachyos]` for
+the CachyOS kernel and packages, then Arch `[core]`/`[extra]`.
 
 - `airootfs/etc/pacman.conf` — repo list, used both by mkarchiso and as the
   image's pacman config. Its mirrorlists ship next to it in
@@ -16,6 +16,42 @@ CachyOS kernel and packages, then Arch `[core]`/`[extra]`.
 - `airootfs/etc/mkinitcpio.conf.d/archiso.conf` — the archiso initramfs hooks.
 - `syslinux/`, `efiboot/` — BIOS and UEFI boot menus, pointing at
   `vmlinuz-linux-cachyos` / `initramfs-linux-cachyos.img`.
+- `airootfs/etc/systemd/network/20-wired.network` and the `multi-user.target.wants`
+  links next to it — the live environment's network: systemd-networkd and
+  systemd-resolved on DHCP.
+- `airootfs/root/.bash_profile` — runs `otter-installer` on the console. Exit
+  the installer and the console is a root shell: the documented escape hatch.
+
+## The live console: installer, network and the escape hatch
+
+Booting the ISO lands in `otter-installer` (package `otter-installer`), on tty1
+and on the serial console, so a machine with no display reaches it too. Both
+consoles autologin root and both try to run it; the second one says another
+installer is already running, and `otter-installer --takeover` takes over from
+there. Exiting the installer (Ctrl-D at any question) leaves a root shell on the
+live ISO, which is also how you inspect a failed run: `ip -br address`,
+`lsblk`, `/run/otter/tailscaled.log`, `otter-installer --help`.
+
+The installer partitions one disk (UEFI + systemd-boot only), installs the base
+system with `pacstrap` from the network mirrors this ISO carries, joins the
+tailnet, applies the server or client role and writes `/etc/otter/host.conf` on
+the installed machine. Its README is `pkg/otter-installer/README.md`; the
+server steps it follows are `pkg/otter-holt/README.md`'s ordered list.
+
+**This is the first ISO with a network stack.** Before this, the live
+environment had none: `[otter]` resolved from the baked `file://` repo and
+nothing else could be reached. Now systemd-networkd + systemd-resolved come up
+on DHCP from `airootfs/etc/systemd/network/20-wired.network`, and the same file
+is installed into the target, so the installed machine brings its network up the
+same way. DHCP means no address is configured anywhere, on the ISO or on the
+installed system; a host that needs a static address adds another `.network`
+file.
+
+The live environment also carries `podman` and `tailscale`, because the join and
+(for a server) the kit image build happen *in the live environment* while the
+target is still a mount, writing into the target's own state directories. The
+installed machine owns the results and does not depend on the live environment
+having done it that way.
 
 ## The distro's own packages
 
@@ -95,8 +131,10 @@ line, which is why the shipped `pacman.conf` is still the only pacman config in
 the profile.
 
 A baked-in directory is the honest v0.1 answer. The live environment has no
-network stack yet (networking, roles and SSH are the next milestone) and no
-credentials to reach anything, so `[otter]` has to resolve from the medium.
+credentials to reach anything and the repo must resolve while the network is
+still coming up, so `[otter]` resolves from the medium; the installer also
+copies it onto the installed machine, so the target's `[otter]` keeps resolving
+with no network at all.
 `pacman -Sy` on the booted ISO therefore refreshes `otter` from the image
 itself, and `pacman -Si otter-release` reports it from the `otter` repo.
 

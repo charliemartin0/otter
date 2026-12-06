@@ -17,6 +17,24 @@ cachyos-keyring
 # The distro's own packages come from [otter], the file:// repo baked into the
 # image. Built by scripts/build-repo.sh before every ISO build.
 otter-release
+otter-installer
+
+# The installer installs a target system from this environment: pacstrap and
+# friends, partitioning and filesystem tools, and jq for reading tailscale's
+# JSON. All of these are otter-installer's dependencies too; they are listed
+# here because they define what the live console can do.
+arch-install-scripts
+gptfdisk
+dosfstools
+e2fsprogs
+jq
+
+# The tailnet join and, for a server, the kit image build happen in this
+# environment while the target is still a mount, writing into the target's
+# state directories. That is why the live ISO carries podman and tailscale:
+# the installer runs them, the installed system owns the results.
+tailscale
+podman
 
 less
 nano
