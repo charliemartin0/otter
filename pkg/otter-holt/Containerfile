@@ -1,0 +1,68 @@
+# Capy Dock in a glibc Podman container: the image holt runs as kit-1.
+#
+# Carried over from the merged spike (spike/dock-podman/, PR #12) with its traps
+# intact:
+#
+#  - glibc only. Dock's Linux builds are glibc and its installer refuses musl,
+#    so the base is Debian, never Alpine.
+#  - uid/gid 1000 `capy`. holt runs the container with --userns=keep-id and the
+#    agent user is uid 1000, so the host user and the image user are the same
+#    uid: files Dock writes into the kit state stay owned by otter-agent, and
+#    nothing inside the container runs as root.
+#  - the CLI installs under /opt/capy, outside $HOME. $HOME/.capy is the mounted
+#    kit state, so a binary installed there would be hidden on first start.
+#
+# The base is pinned by digest - the multi-arch index, so this is still one
+# image definition for amd64 and arm64 - and the Dock installer and Debian
+# packages float (D5, open question 4). The resolved Dock version is written
+# into the image at build time and printed by `otter-holt rebuild` and
+# `otter-holt doctor`, so drift is visible instead of silent.
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      gh \
+      jq \
+      less \
+      openssh-client \
+      procps \
+      ripgrep \
+      tar \
+      unzip \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -g 1000 capy \
+ && useradd -u 1000 -g 1000 -m -s /bin/bash capy \
+ && mkdir -p /home/capy/.capy \
+ && chown -R capy:capy /home/capy
+
+ENV CAPY_DOCK_HOME=/opt/capy/dock-install \
+    CAPY_BIN_DIR=/opt/capy/bin
+
+# The installer refuses root. Build-time root is not runtime root, the install
+# lands in /opt, and the finished image runs as capy, so root is allowed here
+# and nowhere else.
+#
+# The version file is the provenance this package promises: `otter-holt
+# rebuild` prints it and `otter-holt doctor` reports it, so a floating Dock
+# stable channel shows up as a number instead of a surprise.
+RUN curl -fsSL https://downloads.capy.ai/stable/dock/install.sh -o /tmp/install.sh \
+ && CAPY_DOCK_ALLOW_ROOT=1 CAPY_NO_MODIFY_PATH=1 sh /tmp/install.sh \
+ && rm -f /tmp/install.sh \
+ && /opt/capy/bin/capy --version >/opt/capy/dock-version \
+ && chmod -R a+rX /opt/capy
+
+ENV PATH=/opt/capy/bin:$PATH \
+    HOME=/home/capy
+
+USER capy
+WORKDIR /home/capy
+
+ENTRYPOINT ["capy"]
+CMD ["dock"]
