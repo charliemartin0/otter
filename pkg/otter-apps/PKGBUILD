@@ -7,12 +7,13 @@ pkgdesc="Otter applications: the picker and catalog that install a client's dail
 arch=('any')
 url='https://github.com/charliemartin0/otter'
 license=('custom')
-# bash runs it and pacman installs what it picks. git and base-devel are what an
+# bash runs it, pacman installs what it picks, and curl resolves and fetches an
+# AppImage channel. git and base-devel are what an
 # AUR item needs, and the AUR source installs them itself; they are optional here
 # because a machine with only repository items never needs them. flatpak is the
 # same shape: a flatpak item installs it, and a machine that cannot is told which
 # items needed it.
-depends=('bash' 'pacman')
+depends=('bash' 'pacman' 'curl')
 optdepends=(
     'git: builds AUR items (installed on demand)'
     'base-devel: builds AUR items (installed on demand)'

@@ -190,6 +190,44 @@ done
 exec "$@"
 STUB
 
+cat >"$work/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >>"$STUB_CALLS"
+out= url= want_format=0
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    case ${args[i]} in
+        -w) want_format=1 ;;
+        -o) out=${args[i + 1]} ;;
+        http*) url=${args[i]} ;;
+    esac
+done
+case $url in
+    *nope*) exit 22 ;;
+esac
+if ((want_format)); then
+    case $url in
+        */releases/latest)
+            printf '%s\n' "${url%/releases/latest}/releases/tag/2.0.0"
+            ;;
+        *)
+            printf '%s\n' "${STUB_FINAL_URL:-https://downloads.example/stable/capy-1.2.3-x86_64.AppImage}"
+            ;;
+    esac
+    exit 0
+fi
+cat >"$out" <<'APP'
+#!/usr/bin/env bash
+if [[ ${1:-} == --appimage-extract ]]; then
+    mkdir -p squashfs-root/usr/share/icons/hicolor/256x256/apps
+    printf 'PNG' >squashfs-root/usr/share/icons/hicolor/256x256/apps/app.png
+fi
+exit 0
+APP
+chmod 0755 "$out"
+exit 0
+STUB
+
 cat >"$work/bin/useradd" <<'STUB'
 #!/usr/bin/env bash
 printf 'useradd %s\n' "$*" >>"$STUB_CALLS"
@@ -210,6 +248,9 @@ run_app() {
         OTTER_APPS_LOG=$work/log/apps.log \
         OTTER_APPS_LOCK=$work/apps.lock \
         OTTER_APPS_PACMAN_LOCK=$work/pacman.lck \
+        OTTER_APPS_OPT=$work/prefix/opt \
+        OTTER_APPS_BIN=$work/prefix/local/bin \
+        OTTER_APPS_DESKTOP=$work/prefix/applications \
         OTTER_APPS_NO_ROOT_CHECK=1 \
         "$app" "$@" >"$work/last.out" 2>&1
 }
@@ -223,7 +264,7 @@ scratch() {
 }
 
 wipe_state() {
-    rm -rf -- "$work/state" "$work/log"
+    rm -rf -- "$work/state" "$work/log" "$work/prefix"
     reset_machine
 }
 
@@ -233,7 +274,7 @@ printf '\notter-apps tests\n'
 printf '\n catalog\n'
 CATALOG=$here/packages.d
 check "the shipped catalog parses" run_app list
-check "it reports its item count" contains "$work/last.out" "12 items in "
+check "it reports its item count" contains "$work/last.out" "13 items in "
 check "every bundle is offered" contains "$work/last.out" "essentials"
 check "an installed item is recognised" contains "$work/last.out" "pending"
 
@@ -423,6 +464,84 @@ export STUB_LOCKED=1
 ncheck "a lock that is really held fails the item" run_app install zed --yes
 unset STUB_LOCKED
 check "and the reason names the lock" contains "$work/last.out" "database is locked"
+printf '\n appimage\n'
+wipe_state
+ai=$(scratch appimage)
+cat >"$ai/capy.toml" <<'EOF'
+name = "capy"
+title = "Capy"
+summary = "The agent app, from its own release channel."
+bundles = ["essentials"]
+sources = ["appimage"]
+appimage_channel = "https://capy.ai/download/linux/x64/appimage"
+arch = ["x86_64"]
+default = true
+EOF
+CATALOG=$ai
+check "an AppImage installs" run_app install --bundle essentials --yes
+check "the file is under /opt by its item name" test -x "$work/prefix/opt/capy/capy.AppImage"
+check "the version came from the channel's redirect" bash -c "[[ \$(cat '$work/prefix/opt/capy/version') == 1.2.3 ]]"
+check "a stable name leads to it" test -L "$work/prefix/local/bin/capy"
+check "the desktop entry names that name" contains "$work/prefix/applications/capy.desktop" "Exec=$work/prefix/local/bin/capy %U"
+check "the desktop entry leaks no other app" not_contains "$work/prefix/applications/capy.desktop" "firefox"
+check "the desktop entry has the image's icon" contains "$work/prefix/applications/capy.desktop" "Icon=$work/prefix/opt/capy/capy.png"
+check "and the icon was extracted from the image" test -r "$work/prefix/opt/capy/capy.png"
+check "the run reports the version" contains "$work/last.out" "installed (appimage 1.2.3"
+
+calls_before=$(wc -l <"$STUB_CALLS")
+check "the same release again is a no-op" run_app install --bundle essentials --yes
+check "and says so" contains "$work/last.out" "already installed; skipped"
+tail -n "+$((calls_before + 1))" "$STUB_CALLS" >"$work/new.calls"
+check "and downloads nothing" not_contains "$work/new.calls" "curl -fL"
+
+export STUB_FINAL_URL=https://downloads.example/stable/capy-1.3.0-x86_64.AppImage
+check "a newer release replaces the file" run_app install --bundle essentials --yes
+unset STUB_FINAL_URL
+check "the new version is installed" bash -c "[[ \$(cat '$work/prefix/opt/capy/version') == 1.3.0 ]]"
+check "and the run says so" contains "$work/last.out" "installed (appimage 1.3.0"
+
+wipe_state
+dead=$(scratch deadchannel)
+cat >"$dead/capy.toml" <<'EOF'
+name = "capy"
+title = "Capy"
+summary = "A channel that is not there."
+bundles = ["essentials"]
+sources = ["appimage", "repo"]
+repo_packages = ["capy-pkg"]
+appimage_channel = "https://capy.ai/download/linux/x64/nope"
+arch = ["x86_64"]
+EOF
+CATALOG=$dead
+check "a dead channel falls through to the next source" run_app install --bundle essentials --yes
+check "the fallback installed" contains "$STUB_DIR/installed.pacman" "capy-pkg"
+check "and the failure is in the log" contains "$work/log/apps.log" "could not reach the download channel"
+
+wipe_state
+two=$(scratch two-sources)
+cat >"$two/helium.toml" <<'EOF'
+name = "helium"
+title = "Helium"
+summary = "AUR, with the official AppImage as the fallback."
+bundles = ["essentials"]
+sources = ["aur", "appimage"]
+aur_package = "helium-browser-bin"
+appimage_channel = "https://github.com/example/helium/releases/latest"
+appimage_asset = "helium-{tag}-x86_64.AppImage"
+arch = ["x86_64"]
+EOF
+CATALOG=$two
+printf 'helium-browser-bin\n' >"$STUB_DIR/missing.aur"
+check "a failing AUR build falls back to the AppImage" run_app install --bundle essentials --yes
+check "the AppImage is there" test -x "$work/prefix/opt/helium/helium.AppImage"
+check "the GitHub tag became the version" bash -c "[[ \$(cat '$work/prefix/opt/helium/version') == 2.0.0 ]]"
+check "and the run reports it" contains "$work/last.out" "installed (appimage"
+
+wipe_state
+printf 'helium-browser-bin\n' >>"$STUB_DIR/installed.pacman"
+calls_before=$(wc -l <"$STUB_CALLS")
+check "an installed package is not replaced by a fallback" run_app install --bundle essentials --yes
+check "and nothing is downloaded for it" not_contains "$STUB_CALLS" "curl -fL"
 
 # The picker needs a terminal; where there is a pty to borrow, drive it the way
 # a person would: open a bundle, select all of it, install, confirm.
@@ -438,6 +557,9 @@ export OTTER_APPS_CATALOG=$here/packages.d
 export OTTER_APPS_STATE=$work/state
 export OTTER_APPS_LOG=$work/log/apps.log
 export OTTER_APPS_LOCK=$work/apps.lock
+export OTTER_APPS_OPT=$work/prefix/opt
+export OTTER_APPS_BIN=$work/prefix/local/bin
+export OTTER_APPS_DESKTOP=$work/prefix/applications
 export OTTER_APPS_NO_ROOT_CHECK=1
 exec $app picker
 EOF

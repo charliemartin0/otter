@@ -50,8 +50,10 @@ sources = ["aur"]
 aur_package = "slack-desktop"
 ```
 
-The source is data: `repo` with `repo_packages`, `aur` with `aur_package`, or
-`flatpak` with `flatpak_app`. `otter-apps list` shows what the catalog parsed,
+The source is data: `repo` with `repo_packages`, `aur` with `aur_package`,
+`flatpak` with `flatpak_app`, or `appimage` with `appimage_channel` (and
+`appimage_asset` when the channel is a GitHub release page). More than one source
+is a fallback chain, tried in order. `otter-apps list` shows what the catalog parsed,
 so a mistake is visible without installing anything.
 
 ## The log

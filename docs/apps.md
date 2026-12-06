@@ -22,7 +22,7 @@ same distribution must not look like two products:
 
 ```
 ==> Bundles
-  1) essentials   3 of 4 selected   Chromium, Firefox, Helium, Slack
+  1) essentials   4 of 5 selected   Capy, Chromium, Firefox, Helium, Slack
   2) dev          0 of 2 selected   git tooling, Zed
   3) comms        0 of 3 selected   Discord, Element, Signal
   4) media        0 of 2 selected   OBS Studio, VLC
@@ -37,10 +37,11 @@ use:
 
 ```
 ==> essentials
-  1) [ ] chromium         Chromium                   repo: chromium
-  2) [x] firefox          Firefox                    repo: firefox
-  3) [x] helium           Helium                     aur: helium-browser-bin
-  4) [x] slack            Slack                      aur: slack-desktop
+  1) [x] capy             Capy                       appimage: capy.ai/download/linux/x64/appimage
+  2) [ ] chromium         Chromium                   repo: chromium
+  3) [x] firefox          Firefox                    repo: firefox
+  4) [x] helium           Helium                     aur: helium-browser-bin, appimage: github.com/...
+  5) [x] slack            Slack                      aur: slack-desktop
 
   b back   a all   n none   i install the selection
 ```
@@ -98,10 +99,12 @@ a catalog fail the ISO build instead of somebody's first boot.
 | `title` | required | What the picker shows |
 | `summary` | required | One line: why someone wants it |
 | `bundles` | required | Which groups offer it; a list, so one item can be in two |
-| `sources` | required | Ordered: `repo`, `aur`, `flatpak`. The first that works installs the item |
+| `sources` | required | Ordered: `repo`, `aur`, `flatpak`, `appimage`. The first that works installs the item |
 | `repo_packages` | with `repo` | The pacman packages, one install pass for all of them |
 | `aur_package` | with `aur` | The AUR package name (`slack-desktop`, not `slack`) |
 | `flatpak_app` | with `flatpak` | The Flathub application id (`com.discordapp.Discord`) |
+| `appimage_channel` | with `appimage` | Where the release comes from: a manifest, a GitHub release page, or a download endpoint |
+| `appimage_asset` | with a GitHub `appimage` | The asset name with the tag in it (`helium-{tag}-x86_64.AppImage`) |
 | `requires` | optional | Repositories that must be enabled first, e.g. `["multilib"]` for Steam |
 | `arch` | optional | Architectures the item exists for; another machine is told so instead of watching a build fail |
 | `default` | optional | `true` pre-selects it in the picker. Defaults to off |
@@ -133,7 +136,9 @@ flatpak_app = "org.signal.Signal"
 
 `sources` is ordered and every entry is tried in turn: a fallback is a second
 element, not a second mechanism. A failing source is written to the log with its
-reason, and the next one runs.
+reason, and the next one runs. Once an item is installed, though, the source that
+provides it is the one that owns it: a fallback never installs a second copy of
+something pacman already has.
 
 ### Bundles
 
@@ -208,6 +213,62 @@ added if it is missing, and the application is installed with `-y
 --noninteractive` — an unanswered prompt on a first boot is a hang, not a
 question.
 
+### `appimage`
+
+The release channel is the source of truth, in whichever of three shapes it
+comes:
+
+| Channel | Example | How the version is read |
+| --- | --- | --- |
+| An electron-builder manifest | `…/stable/latest-linux.yml` | `version:` and the first `url:` in the file |
+| A GitHub release page | `…/releases/latest` | the tag GitHub redirects to; the asset name is `appimage_asset` with `{tag}` filled in |
+| A download endpoint | `capy.ai/download/linux/x64/appimage` | the file the redirect lands on: `capy-0.11.0-x86_64.AppImage` names `0.11.0` |
+
+Whatever the file is called, it is installed as `/opt/<item>/<item>.AppImage`,
+with four neighbours that are the whole point of doing this properly:
+
+| Path | What it is |
+| --- | --- |
+| `/opt/<item>/version` | The release installed, so a re-run compares instead of downloading 166 MB again |
+| `/opt/<item>/<item>.png` | The image's own icon, extracted from the image |
+| `/usr/local/bin/<item>` | A symlink to the image, so the desktop entry survives an upgrade |
+| `/usr/share/applications/<item>.desktop` | `Exec=/usr/local/bin/<item> %U`, the icon by absolute path, `Terminal=false` |
+
+`fuse2` is installed if it is missing: a type-2 AppImage mounts itself through
+FUSE, and a machine that has never had one fails on the first launch with a
+`dlopen` error instead of an explanation.
+
+**A re-run is a no-op only if the release is the same.** The channel is resolved
+(one HEAD request, or one small manifest) and compared with
+`/opt/<item>/version`; an equal version means no download, a different one means
+the file is replaced in place. That is the one place where "already installed" is
+not simply "the file is there", and it is what makes `otter-apps install capy`
+mean "bring it to the release Capy publishes" without meaning "download it every
+time". A channel that cannot be reached leaves the installed file alone.
+
+`otter-apps status` prints the same comparison as a line — `0.11.0 installed,
+0.12.0 on the channel` — so "a newer release exists" is answerable without
+installing anything.
+
+### The two items that are not simply a package
+
+**Capy** has no AUR package and no distribution package, and its own docs say so:
+the Linux choices are a `.deb`, an AppImage and a tarball. The catalog names the
+canonical endpoint, `https://capy.ai/download/linux/x64/appimage`, which redirects
+to `https://downloads.capy.ai/stable/capy-<version>-x86_64.AppImage`. The version is
+read from that redirect, never guessed, and the release channel also publishes
+`latest-linux.yml` with a sha512 if someone wants to verify a download by hand.
+The app updates itself; the catalog's check exists so `status` can say when the
+file here is older than the release, and so `install` can replace it deliberately.
+
+**Helium** is the AUR's `helium-browser-bin` — a real package, so it updates with
+`pacman -Syu` — with an AppImage as the fallback for the day that build breaks.
+The fallback is upstream's own AppImage (`imputnet/helium-linux` publishes
+`helium-<tag>-x86_64.AppImage` and recommends it), not the pkgforge build plan S5
+named: helium-linux warns that unlisted packaging is not officially maintained,
+and an unofficial build as the fallback for an official app is the wrong trade.
+The item is `x86_64` only because the asset name is.
+
 ## What "installed" means
 
 The system is the authority, never a state file. An item is installed when pacman
@@ -241,7 +302,8 @@ aborted on the third would be a broken first boot.
 - **It does not sequence first boot.** Another unit's wizard calls it as its last
   step; this package ships the command, the catalog and the one-liner above.
 - **It does not update anything.** Item updates belong to `pacman -Syu` and
-  `flatpak update`, which this program does not wrap.
+  `flatpak update`, which this program does not wrap. An AppImage item is the
+  one exception, and only because the file it installed is its own to replace.
 - **It does not configure applications.** No dotfiles, no accounts, no themes:
   an application that starts is the whole promise.
 

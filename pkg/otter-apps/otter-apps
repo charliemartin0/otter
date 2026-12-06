@@ -146,6 +146,24 @@ cmd_status() {
         say "  sudo $prog install ${pending_items[*]}"
     fi
 
+    # An AppImage knows its own channel, so it is the one source that can say a
+    # newer release exists without installing anything. One HEAD request each,
+    # and silence when the channel cannot be reached: a laptop offline is not a
+    # problem to report.
+    local -a updates=()
+    for item in "${ITEMS[@]}"; do
+        item_update_pending "$item" && updates+=("$item")
+    done
+    if ((${#updates[@]})); then
+        step "Newer releases"
+        for item in "${updates[@]}"; do
+            printf '  %-14s %s installed, %s on the channel\n' \
+                "$item" "$(cat -- "$(appimage_version_file "$item")" 2>/dev/null)" "$RESOLVED_VERSION"
+        done
+        say ""
+        say "  The app updates itself; '$prog install ${updates[*]}' replaces the file here."
+    fi
+
     file=$(last_failure 2>/dev/null) || file=
     if [[ -n $file ]]; then
         step "Last failure"
