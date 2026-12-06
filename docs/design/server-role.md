@@ -411,8 +411,9 @@ nothing: a kit can eat the whole server. The unit's podman run passes
 `--cpus=$OTTER_HOLT_CPUS` and `--memory=$OTTER_HOLT_MEMORY` **only when the
 variables are non-empty**. Default in v0.1: off — a home server exists to be
 used, the spike ran unfenced, and a wrong default is worse than a documented
-switch. This is one of the questions for Charlie below; if the server is
-shared with anything else, he should set them at install.
+switch. This was one of the open questions; it is now decided — default off,
+set at install if the server is shared (see "Decisions taken during
+implementation" below).
 
 ### D10 — One kit, but the names don't paint us in
 
@@ -527,25 +528,40 @@ in the spike). Logs: `journalctl -u holt`, which stays quiet in steady state
 and never contains a pairing code. No push alerting in v0.1 — parked and
 failed states are visible on next login and doctor explains both.
 
-## Open questions (Charlie's to answer)
+## Decisions taken during implementation
 
-1. **Admin account uid.** The agent user must take uid/gid 1000 (D1), so the
-   human admin gets uid ≥ 1001 — mildly unusual on a single-user machine where
-   the human is used to being 1000 (and is 1000 on omarchy). Accept, or force
-   the fallback (`--userns=keep-id:uid=1000`, unproven-in-spike variant) and
-   keep the admin at 1000? Recommendation: accept 1000-for-the-agent.
-2. **Agent username.** `otter-agent` is the proposal (generic across ADEs,
-   says what it is). `capy` or a naming-pass name would also work. Cosmetic
-   but permanent — paths, `ps`, Capy device screens. Recommendation:
-   `otter-agent`.
-3. **Resource fencing default.** Off (D9) means a thread can monopolise the
-   server; on with wrong caps means mysterious slow builds. He knows what else
-   this hardware runs. Recommendation: ship off, set at install if shared.
-4. **Image drift.** Building at install floats the Capy download (the
-   "stable" channel) and Debian bookworm packages, pinning only the base digest.
-   Acceptable for v0.1, or pin the Dock install version too and make upgrades
-   deliberate rebuilds? Recommendation: float now (Dock self-updates at any
-   rate), pin in v0.2 if a boot ever breaks on drift.
+These four started as open questions for Charlie. #7's implementation shipped
+on all four provisional answers, and every VM run since (AGEN-10, AGEN-11,
+AGEN-15) exercised a system built on them — so they are decisions now,
+recorded with what shipped, why, and what changing each would cost.
+
+1. **Admin account uid — the agent keeps uid/gid 1000; the admin is ≥ 1001.**
+   Reason: `--userns=keep-id` onto the image's uid-1000 account is the
+   spike-proven mapping, and the unproven `keep-id:uid=` fallback was never
+   needed. Cost of changing now: not a renumber-in-place; it takes a
+   reinstall with swapped uids, or re-proving the `keep-id:uid=` variant and
+   rebuilding the unit around a different agent uid.
+2. **Agent username — `otter-agent`** (dedicated, `nologin`, subuids
+   100000–165535), created by the installer, exercised by every run since
+   AGEN-10. Reason: generic across ADEs — `otter-tern` installs on the same
+   account — and self-describing in `ps` and Capy's device screens. Cost of
+   changing now: a rename across the user, state paths, unit, CLI and docs —
+   one rename PR plus a reinstall on every server.
+3. **Resource fencing — off by default, knobs proven.** `OTTER_HOLT_CPUS` /
+   `OTTER_HOLT_MEMORY` ship empty; the caps were exercised (1 CPU / 512 MiB
+   on a probe container) in the AGEN-10 run. Reason: a home server exists to
+   be used whole, and a wrong default fences builds mysteriously. Cost of
+   changing now: a one-line edit to `pkg/otter-holt/holt.conf` defaults
+   (plus a `pkgrel` bump, so the repo supersedes the old artifact).
+4. **Image drift — float, with two pins.** The Dock install rides the
+   `stable` channel at build time and bookworm packages float; the base
+   digest is pinned and the resolved Dock version is recorded in the image.
+   Reason: Dock self-updates anyway, and no run has been hurt by drift. The
+   exception, added with the research tools (#10): **pandoc is version-pinned
+   from upstream** (`PANDOC_VERSION` in the Containerfile, digest-checked),
+   because bookworm's 2.17 predates what the tools need. Cost of changing
+   now: pin a version per stream and make upgrades deliberate rebuilds —
+   or, for pandoc, bump one `ARG` and its digests.
 
 ## Risks and security posture, stated honestly
 
@@ -613,8 +629,8 @@ extends the role:
    the VM proved the refusal path (no TTY → clear message, exit 2) and the
    `runuser`-to-agent mechanics, but no human has approved a real pairing on
    an otter install yet.
-2. `--userns=keep-id:uid=` availability/behaviour, only if Charlie rejects
-   uid-1000-for-the-agent in open question 1.
+2. `--userns=keep-id:uid=` availability/behaviour, only if the uid-1000
+   decision above is ever reversed.
 3. **Reboot of the system-unit shape** — the VM runs were live boots of a
    verification ISO, not a reboot cycle of the system unit; the spike's
    reboot proof covered the user-unit shape. Low risk, worth one boot loop
