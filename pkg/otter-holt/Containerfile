@@ -199,11 +199,43 @@ RUN curl -fsSL https://downloads.capy.ai/stable/dock/install.sh -o /tmp/install.
  && /opt/capy/bin/capy --version >/opt/capy/dock-version \
  && chmod -R a+rX /opt/capy
 
+# --- the per-kit GitHub credentials seam (#8) -----------------------------
+#
+# holt mounts one host directory per kit read-only at /run/secrets/otter/, and
+# the one file in it is github-token. Nothing below reads a token at build
+# time and no token is in this image: a token in a layer would be handed to
+# every kit on the host and would travel in every `podman save`.
+#
+# gh has no way to read its token from a file, so the container's start writes
+# the config file gh does read - hosts.yml, mode 0600, in gh's own config
+# directory under $HOME, gone with the container - from the mounted token. That
+# is otter-credentials' job, and the entrypoint runs it before Dock. gh's
+# default directory is used on purpose: the seam then adds *no* environment
+# variable, so there is nothing for `podman inspect` or `ps e` to show, and
+# `podman exec … gh …` works even with a stripped environment.
+COPY otter-credentials /usr/local/bin/otter-credentials
+COPY otter-entrypoint /usr/local/bin/otter-entrypoint
+
+# git keeps no token: it asks a credential helper, and gh's helper answers from
+# that same config file. This is what `gh auth setup-git` writes, baked in so a
+# shell in a worktree needs no setup step. The insteadOf lines make the ssh
+# URLs repositories print work over https - there is no key and no ssh agent in
+# this image, so https is the only transport a kit has.
+RUN chmod 0755 /usr/local/bin/otter-credentials /usr/local/bin/otter-entrypoint \
+ && git config --system credential.https://github.com.helper '' \
+ && git config --system --add credential.https://github.com.helper '!/usr/bin/gh auth git-credential' \
+ && git config --system --add url.https://github.com/.insteadOf 'git@github.com:' \
+ && git config --system --add url.https://github.com/.insteadOf 'ssh://git@github.com/'
+
 ENV PATH=/opt/capy/bin:$PATH \
     HOME=/home/capy
 
 USER capy
 WORKDIR /home/capy
 
-ENTRYPOINT ["capy"]
+# The image's ENTRYPOINT was `capy`; the wrapper preserves it exactly - it
+# execs `capy "$@"` after the credentials sync - so `podman run … dock --dir
+# /home/capy/repos` still starts Dock, and `podman exec … capy dock doctor`
+# is untouched.
+ENTRYPOINT ["/usr/local/bin/otter-entrypoint"]
 CMD ["dock"]
