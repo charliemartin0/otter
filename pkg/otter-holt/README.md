@@ -87,7 +87,7 @@ container already runs as.
 | Tool | Version in the image | What it is for |
 | --- | --- | --- |
 | `rg` | ripgrep 13.0.0 (Debian) | search file contents, fast, respects `.gitignore` |
-| `pandoc` | 2.17.1.1 (Debian) | convert between Markdown, HTML, DOCX, ODT, EPUB, reST, LaTeX source |
+| `pandoc` | 3.14 (upstream static, sha256-pinned) | convert between Markdown, HTML, DOCX, ODT, EPUB, reST, LaTeX source |
 | `pdftotext`, `pdftoppm`, `pdfinfo`, `pdffonts`, `pdftohtml` | poppler 22.12.0 (Debian) | read a PDF's text, render its pages, inspect its metadata and fonts |
 | `playwright` + `chrome-headless-shell` | Playwright 1.65.2 on Node.js 22.20.0 | load a page headlessly, run its JavaScript, screenshot or print it |
 
@@ -109,24 +109,33 @@ browser: `chromium.launch({ headless: false })` fails, by design, because a
 headed Chromium would add a further ~170 MB of mesa/llvm/xvfb for a capability
 an agent on a headless server cannot use. There is no TeX either, so
 `pandoc -o out.pdf` fails; `pandoc -o out.docx`, `-o out.html`, `-o out.epub`
-and `-t latex` do not. Playwright and Node are pinned in the Containerfile
-(`--build-arg PLAYWRIGHT_VERSION=…`, `NODE_VERSION=…`), and the browser lives
+and `-t latex` do not. Playwright, Node and pandoc are pinned in the
+Containerfile (`--build-arg PLAYWRIGHT_VERSION=…`, `NODE_VERSION=…`,
+`PANDOC_VERSION=…`, with pandoc's tarball digest checked at build time), and the browser lives
 under `/opt/ms-playwright`, which the kit user cannot write to: an agent that
 needs another browser engine downloads it into the writable state directory
 instead (`PLAYWRIGHT_BROWSERS_PATH=$HOME/.cache/ms-playwright playwright install firefox`).
 
-**What it costs.** The image went from 413 MB to 1.1 GB, on a server that builds
-and stores it once per rebuild. The four costs, measured as layer deltas on the
+**What it costs.** The image goes from 413 MB to 1.13 GB, on a server that builds
+and stores it once per rebuild. The costs, measured as layer deltas on the
 shipped Containerfile:
 
 | Part | Size |
 | --- | --- |
-| pandoc (its own readers and writers are embedded) | 174 MB |
+| pandoc 3.14, the static upstream build (its readers and writers are embedded) | 170 MB |
 | poppler-utils and its libraries | 27 MB |
 | Node.js 22.20.0, bundled C++ headers removed | 138 MB |
 | Playwright 1.65.2 + chrome-headless-shell + ffmpeg | 319 MB |
 | shared libraries (18 MB) and the page's font packs (52 MB) | 70 MB |
-| **total, 413 MB → 1.14 GB** | **+724 MB** |
+| **total, 413 MB → 1.13 GB** | **+721 MB** |
+
+Pandoc comes from upstream rather than from Debian because bookworm ships
+2.17 from 2022 and the upstream static 3.14 costs no more on disk — its layer is
+170 MB where the Debian package's was 173 MB, and the whole image is 3.4 MB
+smaller than the 1.14 GB #25 shipped — so the current release buys
+four years of format fixes for nothing. Both architecture tarballs are pinned by
+sha256 in the Containerfile and verified after download, so a re-uploaded or
+truncated tarball fails the build instead of landing in an image.
 
 The font packs are `fonts-unifont`, `fonts-wqy-zenhei`, `fonts-ipafont-gothic`,
 `fonts-noto-color-emoji` and `fonts-liberation`; without them a page renders

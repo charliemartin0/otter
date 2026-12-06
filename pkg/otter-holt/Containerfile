@@ -22,14 +22,12 @@ FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff6
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8
 
-# ripgrep, pandoc and poppler-utils are the research tools (#10): search file
-# contents, convert between document formats, and read PDFs (pdftotext,
-# pdftoppm, pdfinfo, pdffonts, pdftohtml). Pandoc is ~175 MB on its own - it
-# embeds its writers and readers - and that is the price of the format support;
-# the upstream static 3.x tarball costs the same, so this is a version choice
-# (bookworm's 2.17, apt-maintained) rather than a size one. There is no TeX in
-# the image, so pandoc's *PDF* output is unavailable; HTML, DOCX, ODT, EPUB,
-# LaTeX source and plain text are not affected.
+# ripgrep and poppler-utils are two of the research tools (#10): search file
+# contents, and read PDFs (pdftotext, pdftoppm, pdfinfo, pdffonts, pdftohtml).
+# pandoc, the third, comes from upstream further down - bookworm's package is
+# 2.17 from 2022. There is no TeX in the image, so pandoc's *PDF* output is
+# unavailable; HTML, DOCX, ODT, EPUB, LaTeX source and plain text are not
+# affected.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates \
@@ -39,13 +37,35 @@ RUN apt-get update \
       jq \
       less \
       openssh-client \
-      pandoc \
       poppler-utils \
       procps \
       ripgrep \
       tar \
       unzip \
  && rm -rf /var/lib/apt/lists/*
+
+# pandoc, from upstream rather than bookworm: the Debian package is 2.17 from
+# 2022, and the upstream static build costs the same on disk (~177 MB against
+# 174 MB), so 3.14 buys four years of format fixes for no extra size. It embeds
+# its readers and writers, which is the whole of that cost.
+#
+# Both architecture tarballs are pinned by sha256 and checked after download: a
+# swapped, truncated or re-uploaded tarball fails the build here instead of
+# landing in an image. Bumping PANDOC_VERSION means replacing these digests in
+# the same commit - a stale digest fails the build, it does not go unnoticed.
+ARG PANDOC_VERSION=3.14
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      amd64|"") pandoc_arch=amd64; pandoc_sha=c5f4720cdefb3f7bdc5d07202ef579feef0d1370773c873804dd8fdaa8c4f1b8 ;; \
+      arm64)    pandoc_arch=arm64; pandoc_sha=c692f3d78a415741bbbac4cdbbbe26fa7edca1f43d2301b982fbf4009cc8cf7f ;; \
+      *) echo "unsupported build arch for pandoc: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-linux-${pandoc_arch}.tar.gz" -o /tmp/pandoc.tar.gz \
+ && echo "${pandoc_sha}  /tmp/pandoc.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/pandoc.tar.gz -C /tmp \
+ && install -m 0755 "/tmp/pandoc-${PANDOC_VERSION}/bin/pandoc" /usr/local/bin/pandoc \
+ && rm -rf /tmp/pandoc.tar.gz "/tmp/pandoc-${PANDOC_VERSION}" \
+ && pandoc --version | head -1
 
 # Chromium, headless only, driven by Playwright.
 #
