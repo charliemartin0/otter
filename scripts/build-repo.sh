@@ -63,6 +63,16 @@ for stale in "$repo_dir"/*.pkg.tar.zst; do
     }
 done
 
+# Keep the directory to one database set and the current artifacts: repo-add
+# leaves .old backups of every database it rewrites, and a renamed or retired
+# repo leaves the database set it used to have. Either would be baked into the
+# image by scripts/build-iso.sh.
+for leftover in "$repo_dir"/*.db "$repo_dir"/*.db.tar.gz \
+    "$repo_dir"/*.files "$repo_dir"/*.files.tar.gz; do
+    [[ ${leftover##*/} == "$repo_name".* ]] || rm -f -- "$leftover"
+done
+rm -f -- "$repo_dir"/*.old
+
 db_pkgs=("${artifacts[@]/#/$repo_dir/}")
 printf 'build-repo: repo-add %s %s\n' "$db" "${db_pkgs[*]}"
 repo-add --quiet -- "$db" "${db_pkgs[@]}"
