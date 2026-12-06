@@ -1,0 +1,19 @@
+# Packages installed into the live environment.
+#
+# Boot-critical packages are pinned to exact versions so a CachyOS or Arch repo
+# bump fails the build loudly instead of producing an ISO that does not boot.
+# Bump a pin only after a successful boot test; see README.md.
+
+base
+linux-cachyos=7.3.7-2
+mkinitcpio-archiso=73-1
+
+# syslinux provides the BIOS bootloader; systemd-boot comes from systemd (base).
+syslinux
+
+# CachyOS signing key; archlinux-keyring arrives with base.
+cachyos-keyring
+
+less
+nano
+sudo
