@@ -1,0 +1,47 @@
+[Unit]
+Description=Otter holt: keeps a Capy dock kit alive
+Documentation=file:///usr/share/doc/otter-holt/README.md
+Wants=network-online.target
+After=network-online.target tailscaled.service
+# A crash loop must end up `failed`, not spin forever: systemd's defaults
+# (5 starts in 10 s) never trip at RestartSec=5, which a VM run showed - the
+# counter reached 9 and kept going. 12 starts in 5 minutes parks a genuinely
+# broken kit after about a minute of continuous failure, and the counter resets
+# itself once the unit has been up longer than the interval.
+StartLimitIntervalSec=300
+StartLimitBurst=12
+
+[Service]
+Type=simple
+User=otter-agent
+Group=otter-agent
+EnvironmentFile=/etc/otter/holt.conf
+# Rootless Podman needs a session runtime dir; linger creates /run/user/1000 at
+# boot with no login. The path is literal because in a system unit %U expands
+# to 0 here, which sends podman looking for /run/user/0 (verified in a VM,
+# 2026-12-06).
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+
+# The status marker lives under /run for the life of the boot and must outlive
+# the service, so the service (not RuntimeDirectory=) creates its directory,
+# as root, then hands it to the agent user.
+ExecStartPre=+/usr/bin/install -d -o otter-agent -g otter-agent -m 0755 /run/otter/holt
+ExecStartPre=-/usr/bin/podman rm -f kit
+ExecStart=/usr/bin/otter-holt run
+# `-`: a unit that parks before it ever started a container has nothing to
+# stop, and a failing ExecStop would turn the park into a `failed` state.
+ExecStop=-/usr/bin/podman stop -t 10 kit
+# Restarts after a crash, not after the gate parks the unit: `otter-holt run`
+# exits 0 when the kit still needs pairing, and 0 is excluded from restarts so
+# an unpaired server sits inactive instead of burning StartLimitBurst.
+Restart=always
+RestartSec=5
+RestartPreventExitStatus=0
+# Rootless podman needs its own cgroup subtree to create the container's; a
+# system unit's cgroup is root-owned unless the service delegates it.
+Delegate=yes
+TimeoutStartSec=300
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
