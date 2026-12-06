@@ -13,9 +13,9 @@ name: ISO build
 # Why a container: mkarchiso is an Arch tool and does not exist on
 # ubuntu-latest, so the job runs Arch's own image and calls the unchanged
 # scripts/build-iso.sh. The container is privileged for the mounts pacstrap
-# makes inside the new rootfs (/proc, /sys, /dev, /run); the build runs as an
-# ordinary user because makepkg refuses to run as root and the ISO build now
-# builds the distro's own packages first.
+# makes inside the new rootfs (/proc, /sys, /dev, /run). The distro's own
+# packages are built first, by makepkg, which refuses to run as root, so those
+# calls are handed to an ordinary user while the ISO build stays root.
 
 on:
   push:
@@ -98,19 +98,35 @@ jobs:
       - name: Check package pins against the repos
         run: .github/scripts/check-pins.sh
 
-      - name: Prepare the unprivileged build user
+      - name: Prepare the package build user
         run: |
           set -euo pipefail
-          # makepkg refuses to run as root, so the build runs as an ordinary
-          # user, as it does on a CachyOS host. mkarchiso and pacstrap then make
-          # their own user namespace for the pacstrap mounts, which needs a
-          # subuid range and newuidmap (from shadow, already installed).
+          # Two tools in the build want opposite privileges. mkarchiso and
+          # pacstrap mount /proc, /sys, /dev and /run inside the new rootfs, so
+          # the ISO build runs as root in this privileged container; makepkg
+          # refuses to run as root at all. scripts/build-iso.sh builds the
+          # distro's packages before mkarchiso starts, through
+          # scripts/build-repo.sh, so this wrapper hands each makepkg call to an
+          # ordinary user and nothing else about the build changes.
           useradd -m -u 1000 builder
-          echo 'builder:100000:65536' >>/etc/subuid
-          echo 'builder:100000:65536' >>/etc/subgid
           # Only if a future PKGBUILD declares makedepends: makepkg -s installs
           # them through sudo, inside this throwaway container.
           echo 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder
+          cat >/usr/local/bin/makepkg <<'WRAPPER'
+          #!/usr/bin/env bash
+          # makepkg must not run as root. build-repo.sh runs as root under
+          # build-iso.sh, so drop to builder and hand it the directories makepkg
+          # writes: PKGDEST (the repo) and BUILDDIR (its build tree).
+          set -euo pipefail
+          for dir in "${PKGDEST:-}" "${BUILDDIR:-}"; do
+              [[ -z $dir ]] && continue
+              install -d -o builder -g builder -- "$dir"
+              chown builder:builder -- "$dir"
+          done
+          exec setpriv --reuid=builder --regid=builder --init-groups \
+              env HOME=/home/builder /usr/bin/makepkg "$@"
+          WRAPPER
+          chmod 0755 /usr/local/bin/makepkg
           chown -R builder:builder "$GITHUB_WORKSPACE"
 
       - name: Build the ISO
@@ -118,7 +134,7 @@ jobs:
         run: |
           set -euo pipefail
           start=$(date +%s)
-          runuser -u builder -- env HOME=/home/builder bash scripts/build-iso.sh 2>&1 | tee build.log
+          scripts/build-iso.sh 2>&1 | tee build.log
           echo "$(( $(date +%s) - start ))" > .build-seconds
 
       - name: Report a failed build
