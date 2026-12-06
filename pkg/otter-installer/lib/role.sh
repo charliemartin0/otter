@@ -203,6 +203,14 @@ join_tailnet() {
     info "node:    $name"
     info "tags:    ${tags:-none}"
     info "online:  $online"
+
+    # Tailscale takes a node's tags from the auth key, not from the role, so a
+    # key minted for the other role silently lands this machine in the wrong
+    # place on the tailnet. Say it here, where the fix can still be acted on.
+    if [[ -n $tags ]] && ! printf '%s\n' "$tags" | grep -qF "$tag"; then
+        warn "this node joined the tailnet with $tags, but the $role role expects $tag"
+        warn "mint an auth key carrying $tag for a $role, or re-tag this node in the Tailscale admin console"
+    fi
     ts_stop
 }
 
