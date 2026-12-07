@@ -32,7 +32,7 @@ def _root_shell(serial, run):
     """Bring this console to a root shell, whatever is running on it."""
     m = _await(serial, r"(?:" + DISK_PROMPT + r"|" + console.SH + r")", 1800, "live console")
     if m.group(0).startswith(b"Disk"):
-        serial.note("this console is running the installer; leaving it for a shell to set the key")
+        serial.note("this console is running the installer; leaving it for a shell that can hand over both secrets")
         serial.eof()
         _await(serial, r"otter-installer exited|input ended", 180, "installer exit")
     _await(serial, console.SH, 180, "live root shell")
