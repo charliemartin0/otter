@@ -1,0 +1,499 @@
+#!/usr/bin/env bash
+# otter-pair - pair this machine's kit with Capy, from a console.
+#
+# Dock's first run is the only step in Otter a human has to approve in the Capy
+# app. This program owns that interaction so the first-boot wizard and a person
+# at a console get the same, good version of it:
+#
+#   - the pairing link is drawn as a QR code *and* printed as text, once, and
+#     stays on screen; dock's own animated panel (whose QR and code scroll away
+#     under the spinner) never reaches this terminal;
+#   - when a code expires it asks Capy for a fresh one instead of dying;
+#   - dock's inline Yes/No select, where a bare Enter means "No", is replaced by
+#     a real question with a default - or --yes, for automation.
+#
+# The dock container is started by `otter-holt pair-run`, which owns the podman
+# flags (uid mapping, kit state paths, image name). This program drives it
+# through a pipe: dock only pairs when stdin and stdout are a terminal, so
+# pair-run gives it a sized pty inside the container and this side writes the
+# one keystroke that answers dock's question.
+#
+# Exit codes: 0 paired (or already paired), 1 not paired, 2 a usage or
+# permission problem.
+set -euo pipefail
+
+prog=${0##*/}
+conf=${OTTER_PAIR_CONF:-/etc/otter/holt.conf}
+attempts=${OTTER_PAIR_ATTEMPTS:-3}
+run_dir=${OTTER_PAIR_RUN_DIR:-/run/otter}
+pair_dir=$run_dir/pair
+cols=${OTTER_PAIR_COLS:-100}
+
+# The kit's paths and account, from the same file holt reads.
+if [[ -r $conf ]]; then
+    # shellcheck source=/dev/null
+    . "$conf"
+fi
+: "${OTTER_AGENT_USER:=otter-agent}"
+: "${OTTER_HOLT_KIT:=kit-1}"
+: "${OTTER_HOLT_STATE:=/var/lib/otter/kits/kit-1/home}"
+
+credential=$OTTER_HOLT_STATE/dock/credential.json
+yes=0
+
+if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && [[ ${TERM:-dumb} != dumb ]]; then
+    B=$(tput bold 2>/dev/null || true)
+    N=$(tput sgr0 2>/dev/null || true)
+else
+    B=
+    N=
+fi
+
+say() { printf '%s\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+warn() { printf '  warning: %s\n' "$*" >&2; }
+
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 2
+}
+
+usage() {
+    cat <<EOF
+usage: $prog [--yes] [--attempts N] [--status]
+
+Pairs this machine's kit with Capy. Draws the pairing link as a QR code and
+prints the URL and the code; when a code expires it asks for a fresh one
+($attempts by default). On success it starts holt.service and prints one line:
+device id, kit state, and the tailnet name.
+
+  --yes          answer the local confirmation yourself (for automation)
+  --attempts N   how many fresh codes to ask for before giving up (default $attempts)
+  --status       print the pairing state and the one line, change nothing
+  -h, --help     this text
+
+The person approving needs the Capy app on a phone or another machine: this
+machine's own console cannot approve its own code.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# State
+
+device_id() {
+    [[ -r $credential ]] || return 1
+    jq -r '.deviceId // empty' "$credential" 2>/dev/null
+}
+
+is_paired() {
+    [[ -s $credential ]] && [[ -n $(device_id || true) ]]
+}
+
+host_name() {
+    local name=
+    if [[ -r /etc/hostname ]]; then
+        name=$(</etc/hostname)
+        name=${name%%.*}
+    fi
+    printf '%s\n' "${name:-otter}"
+}
+
+kit_state() {
+    local state
+    state=$(systemctl is-active holt.service 2>/dev/null || true)
+    case $state in
+        active) printf 'kit running' ;;
+        activating) printf 'kit starting' ;;
+        inactive)
+            if [[ -s /run/otter/holt/status ]] && [[ $(</run/otter/holt/status) == pairing-needed ]]; then
+                printf 'kit parked, pairing needed'
+            else
+                printf 'kit stopped'
+            fi
+            ;;
+        failed) printf 'kit failed to start' ;;
+        *) printf 'kit %s' "${state:-unknown}" ;;
+    esac
+}
+
+tailnet_name() {
+    local fqdn
+    fqdn=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' 2>/dev/null || true)
+    printf '%s\n' "${fqdn%.}"
+}
+
+# The one line the plan asks for: who this is, whether the kit is up, and the
+# name another machine would use to reach it.
+success_line() {
+    local name device state fqdn
+    name=$(host_name)
+    device=$(device_id || true)
+    state=$(kit_state)
+    fqdn=$(tailnet_name)
+    if [[ -n $fqdn ]]; then
+        printf 'paired as %s (%s) · %s · reachable at %s\n' "$name" "${device:-no device id}" "$state" "$fqdn"
+    else
+        printf 'paired as %s (%s) · %s · no tailnet name (is tailscaled running?)\n' \
+            "$name" "${device:-no device id}" "$state"
+    fi
+}
+
+show_status() {
+    if ! is_paired; then
+        say "not paired: $credential is missing or unreadable"
+        return 1
+    fi
+    say "$(success_line)"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Reading dock's output
+
+# strip_ansi -> the text of a pty transcript, one line per terminal line
+#
+# Dock redraws its spinner in place with carriage returns and paints everything
+# with ANSI. Removing both is what turns the transcript back into lines that
+# can be searched: the panel's link and code are the only places either appears.
+strip_ansi() {
+    sed -E \
+        -e 's/\x1b\][^\x07\x1b]*(\x07|\x1b\\)//g' \
+        -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g' \
+        -e 's/\x1b[=>]//g' \
+        -e 's/\r/\n/g' \
+        -- "$1"
+}
+
+# pair_url <transcript> -> the pairing URL dock asked Capy for
+pair_url() {
+    # Space-delimited on purpose: a bracket expression holding the panel's box
+    # glyph depends on the locale, and in a C locale grep rejects it.
+    strip_ansi "$1" 2>/dev/null |
+        grep -oE 'https://[^ ]*/settings/devices/link#code=[A-Z0-9]{4}-[A-Z0-9]{4}' |
+        tail -n 1 || true
+}
+
+# pair_code <transcript> -> the code, from the URL it is part of
+pair_code() {
+    local url
+    url=$(pair_url "$1")
+    [[ -n $url ]] || return 1
+    printf '%s\n' "${url##*#code=}"
+}
+
+# ---------------------------------------------------------------------------
+# The pairing run
+
+wait_for_network() {
+    local _
+    for _ in $(seq 1 60); do
+        getent ahostsv4 api.capy.ai >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+show_code() {
+    local url=$1 code=$2 qr=
+    say ""
+    say "  ${B}Pair this machine with Capy${N}"
+    say ""
+    if command -v qrencode >/dev/null 2>&1; then
+        qr=$(qrencode -t UTF8 -m 2 -- "$url" 2>/dev/null || true)
+    fi
+    if [[ -n $qr ]]; then
+        say "  Scan this code with a phone, or open the link below on any device"
+        say "  that is already signed in to Capy:"
+        say ""
+        printf '%s\n' "$qr" | sed 's/^/    /'
+        say ""
+    else
+        say "  Open this link on any device that is already signed in to Capy:"
+        say ""
+    fi
+    say "    $url"
+    say ""
+    say "    Code  ${B}${code}${N}"
+    say ""
+    say "  Approve it there: check the host name and the device name before you"
+    say "  answer, and never approve a code someone sent you."
+    say ""
+    say "  Waiting for the approval… a code is good for 5 minutes; if this one"
+    say "  expires another is asked for automatically."
+}
+
+# ask_confirm <transcript file> -> 0 when this machine accepts the pairing
+#
+# Dock asks "Pair this machine with <org>?" as an inline select whose default is
+# No, so a bare Enter refuses. Our question comes first, with Yes as the
+# default; only then is the keystroke written into the pty.
+ask_confirm() {
+    if ((yes)); then
+        return 0
+    fi
+    local answer=
+    say ""
+    say "  A person approved a code for this machine in Capy."
+    while :; do
+        printf '  Accept it here and save the pairing? [Y/n]: ' >&2
+        # stdin, not /dev/tty: a systemd service given StandardInput=tty has
+        # that tty as its stdin but no *controlling* terminal, so /dev/tty does
+        # not open there.
+        IFS= read -r answer || return 1
+        case ${answer:-y} in
+            [Yy]*) return 0 ;;
+            [Nn]*) return 1 ;;
+            *) warn "answer y or n" ;;
+        esac
+    done
+}
+
+# pair_once <attempt> -> 0 paired, 1 declined, 2 expired or dock died
+pair_once() {
+    local attempt=$1 log=$pair_dir/attempt-$1.log text=$pair_dir/attempt-$1.txt
+    local fifo=$pair_dir/keys url code pid rc=0 asked=0
+
+    rm -f -- "$log" "$text" "$fifo"
+    if ! mkfifo -m 600 -- "$fifo" 2>/dev/null; then
+        die "cannot create $fifo: is $pair_dir writable?"
+    fi
+    # Read-write: the container's stdin and this side's writer open the same
+    # FIFO, and opening it read-write is what keeps either end from blocking.
+    exec 8<>"$fifo"
+
+    OTTER_PAIR_COLS=$cols otter-holt pair-run <"$fifo" >"$log" 2>&1 &
+    pid=$!
+
+    url=
+    local _
+    for _ in $(seq 1 180); do
+        url=$(pair_url "$log")
+        [[ -n $url ]] && break
+        if ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.5
+    done
+
+    # A transcript that ended in the same instant the code was printed is still
+    # a transcript with a code in it: read the log once more before giving up.
+    [[ -n $url ]] || url=$(pair_url "$log")
+
+    if [[ -z $url ]]; then
+        exec 8>&-
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || rc=$?
+        say ""
+        warn "the pairing code did not arrive (dock exited ${rc})."
+        if grep -qiE 'not paired|interactive terminal|owns' "$log" 2>/dev/null; then
+            strip_ansi "$log" | sed -n '1,6p' | sed 's/^/    /' >&2
+        fi
+        return 2
+    fi
+    code=$(pair_code "$log" || true)
+
+    show_code "$url" "$code"
+
+    local outcome=expired
+    while :; do
+        strip_ansi "$log" >"$text" 2>/dev/null || true
+        if grep -q 'token saved in' "$text"; then
+            outcome=paired
+            break
+        fi
+        if grep -q 'Pairing declined' "$text"; then
+            outcome=declined
+            break
+        fi
+        if grep -q 'fresh code' "$text"; then
+            outcome=expired
+            break
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            outcome=expired
+            break
+        fi
+        if ((!asked)) && grep -q 'Continue only if you approved' "$text"; then
+            asked=1
+            if ask_confirm; then
+                # Dock's confirmation is a boolean prompt: the keys y and n
+                # answer it directly (packages/dock's prompt emits "confirm" on
+                # either). The arrow-and-Enter fallback is for a Dock that only
+                # moves a cursor: it is written only if the first keystroke
+                # changed nothing.
+                printf 'y' >&8
+                local _
+                for _ in $(seq 1 8); do
+                    sleep 0.5
+                    strip_ansi "$log" >"$text" 2>/dev/null || true
+                    grep -qE 'token saved in|Pairing declined' "$text" && break
+                done
+                if ! grep -qE 'token saved in|Pairing declined' "$text"; then
+                    printf '\033[A\r' >&8
+                fi
+            else
+                # Dock prints "Pairing declined; nothing was saved" and exits;
+                # the loop below reads that outcome rather than assuming it, so
+                # the keystroke reaches the container before anything is torn
+                # down.
+                printf 'n' >&8
+            fi
+        fi
+        sleep 0.5
+    done
+
+    # The credential is saved; dock would now spend the rest of this container's
+    # life running the daemon. Stop it: holt.service owns the kit's container.
+    if [[ $outcome == paired ]]; then
+        otter-holt pair-run --stop >/dev/null 2>&1 || true
+    fi
+    exec 8>&-
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+
+    case $outcome in
+        paired) return 0 ;;
+        declined)
+            say ""
+            warn "nothing was saved: the pairing was refused here, so the code that"
+            warn "was approved in Capy leaves this machine unpaired."
+            return 1
+            ;;
+        *)
+            say ""
+            warn "the code expired (or dock stopped) before it was approved."
+            return 2
+            ;;
+    esac
+}
+
+start_kit() {
+    local _
+    systemctl start holt.service >/dev/null 2>&1 || true
+    for _ in $(seq 1 40); do
+        [[ $(systemctl is-active holt.service 2>/dev/null || true) == active ]] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+print_success() {
+    local device state fqdn
+    device=$(device_id || true)
+    state=$(kit_state)
+    fqdn=$(tailnet_name)
+    say ""
+    say "  ${B}$(success_line)${N}"
+    say ""
+    printf '  %-10s %s\n' "device id" "${device:-unknown}"
+    printf '  %-10s %s\n' "kit" "$state (holt.service)"
+    printf '  %-10s %s\n' "address" "${fqdn:-no tailnet name}"
+    say ""
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+    while (($#)); do
+        case $1 in
+            --yes | -y) yes=1 ;;
+            --attempts)
+                [[ $# -ge 2 ]] || die "--attempts needs a number"
+                attempts=$2
+                shift
+                ;;
+            --attempts=*) attempts=${1#*=} ;;
+            --status) show_status; exit $? ;;
+            -h | --help | help) usage; exit 0 ;;
+            *) die "unknown argument '$1' (try --help)" ;;
+        esac
+        shift
+    done
+    [[ $attempts =~ ^[1-9][0-9]*$ ]] || die "--attempts must be a positive number"
+
+    # The real guards are here and in `otter-holt pair-run`, which checks root
+    # again; tests/run.sh drives this against stubs, as a plain user, with
+    # OTTER_PAIR_ASSUME_ROOT=1.
+    if [[ -z ${OTTER_PAIR_ASSUME_ROOT:-} ]]; then
+        (( EUID == 0 )) || die "pairing writes into the agent user's kit state: run 'sudo $prog'"
+        id -u "$OTTER_AGENT_USER" >/dev/null 2>&1 ||
+            die "user $OTTER_AGENT_USER does not exist: the installer creates it before anything can pair"
+        if [[ ! -t 0 || ! -t 1 ]]; then
+            die "pairing needs an interactive terminal: run it at the console, or 'ssh -t'"
+        fi
+        command -v otter-holt >/dev/null 2>&1 ||
+            die "otter-holt is not installed: it owns the container this pairs"
+        otter-holt --help 2>&1 | grep -q 'pair-run' ||
+            die "otter-holt has no 'pair-run' verb (this otter-pair needs the otter-holt from the same repo): upgrade otter-holt"
+    fi
+
+    if is_paired; then
+        if ! start_kit >/dev/null 2>&1; then
+            warn "the kit is paired but holt.service did not start: 'sudo otter-holt doctor' has the details"
+        fi
+        say ""
+        say "  This machine is already paired; nothing to do."
+        print_success
+        return 0
+    fi
+
+    install -d -m 0700 -- "$pair_dir"
+    # One code at a time on this machine: a second console asking for its own
+    # code would produce a second approval nobody can tell apart.
+    exec 7>"$pair_dir/lock"
+    if ! flock -n 7; then
+        die "another pairing run is already open on this machine"
+    fi
+
+    say ""
+    say "  ${B}Pairing this machine with Capy${N}"
+    say ""
+    say "  This machine is not paired yet, so its kit cannot start. The pairing"
+    say "  has to be approved in the Capy app on a phone or another computer."
+    say ""
+    if ! wait_for_network; then
+        warn "api.capy.ai does not resolve: pairing needs the network"
+        return 1
+    fi
+
+    local attempt rc
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+        if ((attempt > 1)); then
+            say ""
+            say "  Asking Capy for a fresh code (attempt $attempt of $attempts)…"
+        fi
+        set +e
+        pair_once "$attempt"
+        rc=$?
+        set -e
+        case $rc in
+            0) break ;;
+            1)
+                say ""
+                say "  Not paired. When you are ready:"
+                say "    sudo $prog"
+                return 1
+                ;;
+            *)
+                if ((attempt == attempts)); then
+                    say ""
+                    say "  Not paired: $attempts codes expired without an approval."
+                    say ""
+                    say "  The machine is fine and nothing was changed. When someone can"
+                    say "  approve a code, run:"
+                    say ""
+                    say "    sudo $prog"
+                    return 1
+                fi
+                ;;
+        esac
+    done
+
+    if ! start_kit; then
+        warn "paired, but holt.service is not active: 'sudo otter-holt doctor' and 'journalctl -u holt' have the details"
+    fi
+    print_success
+    return 0
+}
+
+main "$@"

@@ -37,6 +37,13 @@ for the installed system: one `/etc/systemd/network/20-wired.network` file, the
 same one in both. The live ISO's bring-up is this file and two enabled units;
 before it, the live environment had no network stack at all.
 
+The **server** keeps that stack. The **client** switches its target to
+`NetworkManager` when the desktop is installed (lib/desktop.sh): a laptop's
+wifi, VPNs and the Plasma applet are all NetworkManager's, and a client left on
+systemd-networkd would boot with a network applet that can see nothing. DNS
+still goes through `systemd-resolved`, which both roles enable, via
+`/etc/NetworkManager/conf.d/10-otter.conf` (`dns=systemd-resolved`).
+
 Both roles therefore reach the network at first boot with no address configured
 anywhere, which is also what `tailscale up` and, on the server, the first kit
 image build need.
@@ -91,6 +98,29 @@ reads. It checks that what it just installed is the thing that will boot: the
 CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf` exists,
 and the target's `/etc/ssh/ssh_config` actually includes `ssh_config.d` — the
 last one is what makes a plain `ssh <server>` bounded instead of hanging.
+
+The client's desktop is the first client step, before the tailnet join:
+`lib/desktop.sh` installs `files/desktop.packages` into the target (KDE Plasma
+on Wayland, SDDM, PipeWire, Mesa, NetworkManager, and `otter-branding` for the
+Otter identity), enables `sddm.service`, sets
+`graphical.target`, and switches the target's network to NetworkManager. It
+then asserts the pieces a boot to the desktop needs —
+`startplasma-wayland`, `/usr/share/wayland-sessions/plasma.desktop`,
+`display-manager.service` → `sddm.service`, `graphical.target`,
+NetworkManager enabled — and stops with the missing piece named while the
+console is still root on the live ISO.
+
+The package list is data, not an array in the script, so
+`.github/scripts/check-pins.sh` resolves it against the same repos an install
+will use: a package that left the repos fails the ISO build, rather than the
+install on a machine whose disk is already wiped. `docs/client-desktop.md` is
+the person-facing page.
+
+The **server** has the mirror-image assertion: `server_multi_user` in
+`lib/desktop.sh` sets `multi-user.target` explicitly and fails the install if
+`display-manager.service` exists or `sddm`, `plasma-desktop`, `plasma-workspace`
+or `kwin` is installed in its target.
+
 Design and the decisions behind it: `docs/design/client-role.md`.
 
 The server role's `tailscale up` carries `--ssh` so a client can use Tailscale's
@@ -104,15 +134,22 @@ tailnet whose policy does not grant it.
    admin account at uid ≥ 1001 — the constraint that the agent user exists
    *first*;
 2. `/var/lib/otter/kits/kit-1/{home,src,credentials}`, `1000:1000`;
-3. `otter-holt` from `[otter]` (the target's own copy of the baked repo);
+3. `otter-holt`, `otter-raft` and `otter-first-boot` from `[otter]` (the
+   target's own copy of the baked repo);
 4. the kit image, built after the tailnet is up. The live environment builds it
    as the same uid 1000 with the target's agent home and `/var/lib/otter`
    bind-mounted at the paths the package uses, so the image storage and the
    image land in the target owned `1000:1000`;
-5. `holt.service` enabled (not started: it starts at first boot);
-6. pairing offered in the console TTY — `otter-holt pair`, with a human and a
-   browser. Declining prints the one command to run later and holt parks itself
-   (`pairing-needed`) instead of crash-looping;
+5. `holt.service` enabled (not started: it starts at first boot), and
+   `otter-first-boot.service` / `otter-first-boot-serial.service` enabled, so
+   the first boot of the installed machine is the wizard;
+6. **nothing.** Pairing used to be offered here; it is not any more. The
+   installed machine pairs at its first boot (`otter-pair`: a QR, the link and
+   the code, a fresh code on expiry, one line at the end), where the network is
+   up and a failed approval costs nothing. The install ends on a screen that
+   says that and stops. Whatever happens next - a skip, an approval that never
+   lands - leaves a machine that boots, answers ssh and parks `holt.service` at
+   `pairing-needed` with `sudo otter-pair` in the motd;
 7. `/etc/otter/host.conf`.
 
 The installer never edits `pkg/otter-holt/`. If the seam is wrong, that is a

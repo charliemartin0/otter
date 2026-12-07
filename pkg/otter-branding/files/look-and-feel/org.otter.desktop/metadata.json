@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Otter"
+            }
+        ],
+        "Category": "",
+        "Description": "Graphite, copper and rotating fine art",
+        "Id": "org.otter.desktop",
+        "License": "CC0-1.0",
+        "Name": "Otter",
+        "Version": "0.1.0",
+        "Website": "https://github.com/charliemartin0/otter",
+        "X-Plasma-APIVersion": "2"
+    }
+}

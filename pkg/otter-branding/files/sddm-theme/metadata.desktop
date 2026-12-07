@@ -1,0 +1,15 @@
+[SddmGreeterTheme]
+Name=Otter
+Description=Full-bleed fine art, one card, copper focus
+Author=Otter
+Copyright=(c) 2026 Otter
+License=CC0-1.0
+Type=sddm-theme
+Version=0.1
+Website=https://github.com/charliemartin0/otter
+Screenshot=preview.png
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=otter
+Theme-API=2.0
+QtVersion=6
