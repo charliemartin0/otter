@@ -114,9 +114,11 @@ cat >"$DEVICES" <<'EOF'
 {"devices":[
   {"id":"12345","nodeId":"nLAPTOP","hostname":"laptop","name":"laptop.tailnet-abc.ts.net",
    "addresses":["100.64.0.5"],"connectedToControl":true,
+   "created":"2026-12-06T19:55:00.123456789Z",
    "lastSeen":"2026-12-06T20:00:00Z","tags":["tag:raft-client"]},
   {"id":"67890","nodeId":"nDESK","hostname":"desk","name":"desk.tailnet-abc.ts.net",
    "addresses":["100.64.0.6"],"connectedToControl":false,
+   "created":"2026-12-05T09:00:00Z",
    "lastSeen":"2026-12-05T10:00:00Z","tags":["tag:raft-client"]},
   {"id":"11111","nodeId":"nOTTER","hostname":"otter-1","name":"otter-1.tailnet-abc.ts.net",
    "addresses":["100.76.229.51"],"connectedToControl":true,
@@ -244,6 +246,8 @@ expect_in "clients: desk is listed (offline)" "desk" "$out"
 expect_in "clients: laptop is listed (online)" "laptop" "$out"
 expect_in "clients: shows the tailnet IP" "100.64.0.5" "$out"
 expect_in "clients: shows offline" "offline" "$out"
+expect_in "clients: header names the joined time" "JOINED" "$out"
+expect_in "clients: shows when the client joined, without nanoseconds" "2026-12-06T19:55:00Z" "$out"
 expect_missing "clients: the server is not a client" "otter-1" "$out"
 
 printf '%s' '{"devices":[]}' >"$root/none.json"
