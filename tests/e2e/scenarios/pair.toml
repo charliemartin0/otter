@@ -1,0 +1,47 @@
+name = "pair"
+summary = "a server pairs its kit from the first boot console with one approval, then reports healthy"
+proves = [
+    "sudo otter-holt pair prints a code and a link at the console and waits for a person to approve it",
+    "after the approval dock's confirmation is answered, a credential lands and holt keeps the kit running",
+    "otter-status exits 0: the kit is active, the device is paired, and every other server check is ok",
+]
+interactive = true
+requires = ["OTTER_TS_SERVER_AUTH_KEY"]
+
+[[vms]]
+id = "server"
+role = "server"
+hostname = "otter-server"
+
+[[steps]]
+do = "install"
+vm = "server"
+
+[[steps]]
+do = "boot"
+vm = "server"
+
+[[steps]]
+do = "run"
+vm = "server"
+cmd = "pacman -Sy --noconfirm >/dev/null && echo sync-db-ok"
+sudo = true
+expect_exit = 0
+timeout = 600
+
+[[steps]]
+do = "pair"
+vm = "server"
+timeout = 900
+
+[[steps]]
+do = "run"
+vm = "server"
+cmd = "systemctl is-active holt; sudo -n otter-holt doctor | tail -n 12"
+expect_exit = 0
+
+[[steps]]
+do = "status"
+vm = "server"
+expect_exit = 0
+checks_ok = ["role", "tailnet", "tag", "kit", "image", "device", "journal", "disk", "update"]
