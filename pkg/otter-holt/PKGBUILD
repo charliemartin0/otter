@@ -7,9 +7,11 @@ pkgdesc='Otter holt: the Capy dock server role (systemd unit, image build contex
 arch=('any')
 url='https://github.com/charliemartin0/otter'
 license=('custom')
+# jq reads the image labels back for 'otter-holt image --json', which is the
+# answer otter-update and otter-status consume instead of parsing labels.
 # otter-status is the server's own health command; the installer pulls it in
 # through this dependency, so no installer step has to change.
-depends=('podman' 'otter-status')
+depends=('podman' 'jq' 'otter-status')
 
 # holt.conf is machine configuration, not package data: an upgrade that changes
 # a default leaves holt.conf.pacnew next to the host's values.
@@ -24,7 +26,18 @@ backup=('etc/otter/holt.conf')
 # image exists, so a first boot never races a missing image.
 #
 # The image itself is built on the server (D5) by `otter-holt rebuild`; this
-# package ships the build context, not the image.
+# package ships the build context, not the image. A rebuild builds to a tag of
+# its own, checks the new image starts, and only then moves OTTER_HOLT_IMAGE to
+# it, keeping the one it replaced - see docs/updates.md.
+
+# makepkg runs check() on every build, and scripts/build-repo.sh (which CI's ISO
+# build calls) is a makepkg per package. The image decision - is this image the
+# one these packaged inputs build - is checked here without root, podman or a
+# network; the safety of the switch itself is proved in a VM.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
 
 package() {
     install -Dm0644 "$startdir/holt.service" "$pkgdir/usr/lib/systemd/system/holt.service"

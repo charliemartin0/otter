@@ -37,7 +37,7 @@ command must not report a pass it did not observe.
 | `device` | `device_01M…` | `…/kit-1/home/dock/credential.json` |
 | `journal` | `no errors from holt since it started`, or a count | `journalctl -u holt -p err -n 5` — the last five are always printed. **Informational**: it never changes the exit code, because the design accepts warnings the journal records (a kit with no GitHub token logs one at every start) |
 | `disk` | `<x>% of <n> used on /` | `df`; warns at 90 % or under 2 GiB, broken at 97 % or under 1 GiB |
-| `update` | `none (sync databases as of …)` | `otter-update check --json` when it exists, else installed otter packages against the pacman sync databases |
+| `update` | `none (otter-update)` when `otter-update` answers, else `none (sync databases as of …)` | `otter-update check --json` (schema 1: trusted only when `finished` is true, exit 0 current or 10 to apply), else installed otter packages against the pacman sync databases; `finished: false` or exit 2 falls back rather than reporting a pass |
 
 The server picture is complete only as root: the kit's container, image and
 pairing credential live in the `otter-agent` user's store. Unprivileged runs say

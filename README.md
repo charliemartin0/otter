@@ -30,6 +30,18 @@ laptop$ sudo otter-client join tskey-auth-…
 See `docs/raft.md` for creating the credential, listing and revoking clients,
 and what to do when it is rotated.
 
+## Keep a machine current
+
+```sh
+sudo otter-update check     # 0 current, 10 something to apply, 2 could not tell
+sudo otter-update apply     # packages first, then the kit image, in one command
+```
+
+On a server the kit image is rebuilt after the packages when something it is
+built from changed, and the kit moves to it only if the new image builds and
+starts; the image it replaced stays behind as `otter-holt:local-previous` for
+`otter-holt rollback`. See `docs/updates.md`.
+
 ## Is this machine healthy?
 
 ```sh

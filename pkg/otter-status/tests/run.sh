@@ -132,6 +132,13 @@ case ${1:-} in
     *) exit 0 ;;
 esac
 EOF
+cat >"$stub/otter-update" <<'EOF'
+#!/usr/bin/env bash
+# A real one exits 2 when it cannot tell; no test gets the seam by accident.
+[[ -n ${STUB_UPDATE_JSON:-} && ${1:-} == check ]] || exit 2
+printf '%s\n' "$STUB_UPDATE_JSON"
+exit "${STUB_UPDATE_RC:-0}"
+EOF
 cat >"$stub/df" <<'EOF'
 #!/usr/bin/env bash
 # -P -B1 <path>: a fixed 40%-used 20 GiB root, or STUB_DF_PCT.
@@ -170,6 +177,7 @@ server_ok() {
     export STUB_REPO_HOLT=''
     export STUB_REPO_CLIENT=''
     export STUB_REPO_STATUS=''
+    export STUB_UPDATE_JSON='' STUB_UPDATE_RC=''
     rm -f "$state/park"
     printf '{"deviceId":"device_01M96HZX2WGMC4Q7FC4XFTD160"}\n' >"$state/dock/credential.json"
     chmod 0644 "$state/dock/credential.json"
@@ -272,6 +280,40 @@ expect_eq "server: the whole report degrades to 1" 1 $?
 json=$("$status" --json 2>&1)
 expect_eq "server --json: exit 1 and healthy false" "1 false" \
     "$(printf '%s' "$json" | jq -r '"\(.exit) \(.healthy)"')"
+
+# --- otter-update's own document is the answer when it can give one ------
+server_ok
+export STUB_UPDATE_JSON='{"schema":1,"finished":true,"up_to_date":false,
+  "image_rebuild_required":true,
+  "available":{"packages":[{"name":"otter-status","current":"0.1.0-1","available":"0.1.0-2","repo":"otter"}]}}'
+export STUB_UPDATE_RC=10
+out=$("$status" --check update 2>&1)
+expect_eq "server --check update: otter-update reports, exit 1" 1 $?
+expect_in "server: names the package and both versions" "otter-status 0.1.0-1 -> 0.1.0-2" "$out"
+expect_in "server: points at otter-update apply" "sudo otter-update apply" "$out"
+expect_in "server: says the image is rebuilt too" "rebuilds the kit image" "$out"
+
+server_ok
+export STUB_UPDATE_JSON='{"schema":1,"finished":true,"up_to_date":true,"available":{"packages":[]}}'
+export STUB_UPDATE_RC=0
+out=$("$status" --check update 2>&1)
+expect_eq "server --check update: current per otter-update, exit 0" 0 $?
+expect_in "server: names the seam it trusted" "none (otter-update)" "$out"
+
+server_ok
+export STUB_UPDATE_JSON='{"schema":1,"finished":true,"up_to_date":false,"image_rebuild_required":true,"available":{"packages":[]}}'
+export STUB_UPDATE_RC=10
+out=$("$status" --check update 2>&1)
+expect_eq "server --check update: an image-only difference degrades" 1 $?
+expect_in "server: says the image is stale" "kit image is out of date" "$out"
+
+server_ok
+export STUB_UPDATE_JSON='{"schema":1,"finished":false,"up_to_date":false,"available":{"packages":[]}}'
+export STUB_UPDATE_RC=10
+export STUB_REPO_STATUS=0.1.0-2
+out=$("$status" --check update 2>&1)
+expect_eq "server --check update: finished false is not trusted" 1 $?
+expect_in "server: falls back to the sync databases" "newer version in the sync databases" "$out"
 
 # --- no sync database cannot answer, and unknown is never healthy -------
 server_ok

@@ -412,16 +412,19 @@ otter_installed() {
     pacman -Q 2>/dev/null | awk '$1 ~ /^otter-/ { print $1 " " $2 }'
 }
 
-# The update path's own answer when it exists. Contract, so the otter-update
-# unit can land without a change here: `otter-update check --json` prints an
-# object with an `updates` array of {package, installed, available} and exits 0
-# (no updates) or 1 (updates). Anything else falls back to the sync databases.
+# The update path's own answer when it exists. `otter-update check --json`
+# (schema 1, docs/updates.md) prints one object and exits 0 current, 10
+# something to apply, 2 cannot tell; `finished: false` means it could not
+# read a repo or the image, which is "cannot tell" too. Anything that does not
+# match, or that cannot tell, falls back to the sync databases.
 otter_update_json() {
     command -v otter-update >/dev/null 2>&1 || return 1
     local out rc=0
     out=$(otter-update check --json 2>/dev/null) || rc=$?
-    ((rc == 0 || rc == 1)) || return 1
-    printf '%s' "$out" | jq -e 'type == "object" and (.updates | type == "array")' >/dev/null 2>&1 || return 1
+    ((rc == 0 || rc == 10)) || return 1
+    printf '%s' "$out" |
+        jq -e '(.schema == 1) and (.finished == true) and (.up_to_date | type == "boolean")' >/dev/null 2>&1 ||
+        return 1
     printf '%s' "$out"
 }
 
@@ -451,12 +454,21 @@ check_update() {
     local seam rows db
     db=$(sync_db_age)
     if seam=$(otter_update_json); then
-        rows=$(printf '%s' "$seam" | jq -r '.updates[] | "\(.package) \(.installed) -> \(.available)"')
-        if [[ -z $rows ]]; then
+        if [[ $(printf '%s' "$seam" | jq -r '.up_to_date') == true ]]; then
             ck update ok "none (otter-update)" ''
-        else
-            ck update warn "otter-update reports $(printf '%s\n' "$rows" | grep -c .) update(s)" "sudo otter-update apply" "$rows"
+            return
         fi
+        rows=$(printf '%s' "$seam" | jq -r '.available.packages[]? | "\(.name) \(.current) -> \(.available)"')
+        if [[ -z $rows ]]; then
+            ck update warn "the kit image is out of date with the files it is built from" \
+                'sudo otter-update apply' ''
+            return
+        fi
+        hint='sudo otter-update apply'
+        if [[ $(printf '%s' "$seam" | jq -r '.image_rebuild_required // false') == true ]]; then
+            hint='sudo otter-update apply (then it rebuilds the kit image)'
+        fi
+        ck update warn "otter-update reports $(printf '%s\n' "$rows" | grep -c .) update(s)" "$hint" "$rows"
         return
     fi
     rows=$(repo_updates)
