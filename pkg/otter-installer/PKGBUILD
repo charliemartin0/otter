@@ -2,7 +2,7 @@
 
 pkgname=otter-installer
 pkgver=0.1.0
-pkgrel=8
+pkgrel=9
 pkgdesc='Otter installer: role, Tailscale and per-host config, run from the live ISO'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -36,6 +36,7 @@ optdepends=('arch-install-scripts: pacstrap, genfstab, arch-chroot'
 package() {
     install -Dm0755 "$startdir/otter-installer" "$pkgdir/usr/bin/otter-installer"
     install -Dm0644 "$startdir/lib/common.sh" "$pkgdir/usr/lib/otter-installer/common.sh"
+    install -Dm0644 "$startdir/lib/state.sh" "$pkgdir/usr/lib/otter-installer/state.sh"
     install -Dm0644 "$startdir/lib/target.sh" "$pkgdir/usr/lib/otter-installer/target.sh"
     install -Dm0644 "$startdir/lib/role.sh" "$pkgdir/usr/lib/otter-installer/role.sh"
     install -Dm0644 "$startdir/lib/desktop.sh" "$pkgdir/usr/lib/otter-installer/desktop.sh"
@@ -53,7 +54,16 @@ package() {
     # The installer is a program, and `sh -n` catches the one class of bug a
     # serial-console install cannot: a syntax error after the disk is wiped.
     bash -n "$pkgdir/usr/bin/otter-installer"
-    for helper in common target role desktop; do
+    for helper in common state target role desktop; do
         bash -n "$pkgdir/usr/lib/otter-installer/$helper.sh"
     done
+}
+
+# The decisions the installer makes before it touches a disk: the firmware to
+# layout mapping, the two loader entry formats, and the phase bookkeeping that
+# decides resume-or-wipe. No root and no disk, so makepkg runs this on every
+# build (scripts/build-repo.sh, and therefore the ISO build in CI).
+check() {
+    cd "$startdir"
+    bash tests/run.sh
 }

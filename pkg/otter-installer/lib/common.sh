@@ -86,6 +86,15 @@ ask_word() {
     [[ $answer == "$word" ]]
 }
 
+# The host name each role is offered at the prompt, and the one --auto takes.
+default_hostname_for() {
+    case $1 in
+        server) printf 'otter' ;;
+        client) printf 'otter-client' ;;
+        *) die "internal: no default host name for role '$1'" ;;
+    esac
+}
+
 validate_hostname() {
     local name=$1
     [[ ${#name} -le 63 ]] || return 1
