@@ -34,7 +34,7 @@ def _root_shell(serial, run):
     if m.group(0).startswith(b"Disk"):
         serial.note("this console is running the installer; leaving it for a shell to set the key")
         serial.eof()
-        _await(serial, r"otter-installer exited|input ended", 180)
+        _await(serial, r"otter-installer exited|input ended", 180, "installer exit")
     _await(serial, console.SH, 180, "live root shell")
     serial.run("cat /etc/os-release | head -n2; uname -r", timeout=60)
 
