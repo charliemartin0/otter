@@ -2,7 +2,7 @@
 
 pkgname=otter-first-boot
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Otter first boot: pair this machine with Capy, then install the essentials'
 arch=('any')
 url='https://github.com/charliemartin0/otter'

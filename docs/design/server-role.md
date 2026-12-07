@@ -92,6 +92,7 @@ plus its comments):
     Group=otter-agent
     EnvironmentFile=/etc/otter/holt.conf
     Environment=XDG_RUNTIME_DIR=/run/user/1000
+    ExecStartPre=+/usr/bin/install -d -m 0755 /run/otter
     ExecStartPre=+/usr/bin/install -d -o otter-agent -g otter-agent -m 0755 /run/otter/holt
     ExecStartPre=-/usr/bin/podman rm -f kit
     ExecStart=/usr/bin/otter-holt run

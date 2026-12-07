@@ -453,6 +453,14 @@ sync_db_age() {
 check_update() {
     local seam rows db
     db=$(sync_db_age)
+    # A machine with no otter-update cannot check at all: the sync-database
+    # fallback below only sees Otter packages, so it would report "none" for a
+    # machine that has no way to know (otter#69).
+    if ! command -v otter-update >/dev/null 2>&1; then
+        ck update unknown "otter-update is not installed" \
+            "the role installer installs it: sudo pacman -S otter-update"
+        return
+    fi
     if seam=$(otter_update_json); then
         if [[ $(printf '%s' "$seam" | jq -r '.up_to_date') == true ]]; then
             ck update ok "none (otter-update)" ''
