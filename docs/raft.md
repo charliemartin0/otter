@@ -45,12 +45,44 @@ Do this in the Tailscale admin console, as an Owner or Admin:
    | Auth keys | `auth_keys` | create the single-use join key |
    | Devices | `devices:core` | list clients and delete one on revoke (`devices:core` includes read) |
 
-3. Select the tag **`tag:raft-client`**. Both scopes require a tag; this one
-   limits the auth keys the credential can create to the client tag.
+3. Select the tag **`tag:raft-client` on the Auth keys scope**. The console
+   attaches tags per scope, and only the tag on **Auth keys** permits minting;
+   a tag on Devices does nothing for `add-client`. (Tokens can still be issued
+   with just the scopes, so `clients` works while `add-client` is refused —
+   that asymmetry is the trap below.)
 4. **Generate credential**, then copy the **client ID** and **client secret**.
    The secret (`tskey-client-…`) is shown once.
 
 That is the narrowest set that makes `add-client`, `clients` and `revoke` work.
+
+### The tag has to be granted twice (the hour-long trap)
+
+Two independent things must both allow `tag:raft-client`, and Tailscale's error
+is the same for either:
+
+1. **Trust credentials → the OAuth client:** the tag is attached to the
+   **Auth keys** scope (see step 3). Requesting a token with
+   `scope=auth_keys devices:core` and `tags=tag:raft-client` must succeed;
+   `otter-raft` always sends exactly that.
+2. **The tailnet's `tagOwners`:** the credential must be allowed to hand the
+   tag to the devices it creates. If the tag is owned only by Charlie's user,
+   a workload credential still cannot mint with it. Give the tag itself
+   ownership:
+
+   ```json
+   "tagOwners": {
+     "tag:raft-client": ["autogroup:admin", "tag:raft-client"],
+     "tag:raft-server": ["autogroup:admin", "tag:raft-server"]
+   }
+   ```
+
+Without either half, `POST /api/v2/tailnet/-/keys` answers
+`400 {"message":"requested tags [tag:raft-client] are invalid or not permitted"}`
+and so does an OAuth token request that names the tag. The credential still
+exchanges a token with `scope=devices:core auth_keys`, so `clients` lists the
+tailnet and everything looks healthy — **only minting fails, and it is not a
+scope problem**. Fix the Auth keys tag first, then `tagOwners`, then retry the
+same command; no client or server reinstall is involved.
 One honest limit: `devices:core` is read/write over the tailnet's device list,
 so the credential can in principle delete a device that is not a raft client.
 `otter-raft revoke` refuses any target that does not carry `tag:raft-client`
@@ -204,6 +236,7 @@ happen:
 | The OAuth client was deleted or lost its scopes/tag | every joined client | create a new OAuth client, `rotate-credentials`, delete the old one |
 | The credential file is missing or unreadable | every joined client | `rotate-credentials` |
 | Tailscale returns 401/403 from `add-client`, `clients` or `revoke` | every joined client | read the message: it names the client, scopes and tag; fix the credential and rotate |
+| `400 requested tags … are invalid or not permitted` | the tag is not on the credential's **Auth keys** scope, or `tagOwners` does not let the credential assign it (see "the tag has to be granted twice") | fix both halves; no reinstall |
 
 The failure is contained: `add-client`/`clients`/`revoke` are the only commands
 that use the credential. A server whose credential is broken can still be
