@@ -10,11 +10,13 @@ code of every command is read back through a marker the shell prints, so a test
 can assert on it rather than on a paragraph of output.
 """
 
+import hashlib
 import os
 import re
 import select
 import socket
 import time
+import uuid
 
 SH = r"\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+ [^\]]*\][$#] "
 LOGIN = r"[A-Za-z0-9_.-]+ login: "
@@ -123,6 +125,41 @@ class Serial:
         self.fh.write(b"\n[[driver sends hidden input]]\n" if secret
                       else ("\n[[driver sends]] " + line.replace("\n", "\\n") + "\n").encode())
         self._write((line + eol).encode())
+
+    def read_secret(self, var, value, timeout=120):
+        """Set a shell variable from a secret, typed only once the shell reads it.
+
+        Two things this gets right that a plain ``send`` does not. The tty echo
+        is turned off by the command line before it blocks, and the value is
+        typed only after the shell has printed a per-call token: so the secret
+        cannot be echoed into the transcript and cannot overtake the ``read``.
+        The token is expanded by the shell, so the literal copy in the echoed
+        command (``$TAG``) never matches the copy the shell prints.
+
+        The variable is read back as a sha256, so a secret that arrived empty or
+        truncated raises here instead of leaving the installer without its key.
+        """
+        if not value:
+            raise ValueError(f"{var}: refusing to set an empty secret")
+        token = uuid.uuid4().hex[:12]
+        digest = hashlib.sha256(value.encode()).hexdigest()
+        self.send(
+            f"stty -echo; TAG={token}; printf 'OTTER-READ-%s\\n' \"$TAG\"; "
+            f"IFS= read -r {var}; stty echo; export {var}; "
+            f"if [ -z \"${{{var}}}\" ]; then printf 'OTTER-SECRET-%s-EMPTY\\n' \"$TAG\"; "
+            f"else printf 'OTTER-SECRET-%s=%s\\n' \"$TAG\" "
+            f"\"$(printf %s \"${{{var}}}\" | sha256sum | cut -d' ' -f1)\"; fi"
+        )
+        self.expect(rf"OTTER-READ-{token}", timeout)
+        self.send(value, secret=True)
+        m = self.expect(rf"OTTER-SECRET-{token}-EMPTY|OTTER-SECRET-{token}=([0-9a-f]{{64}})", timeout)
+        if m.group(0).endswith(b"-EMPTY"):
+            raise RuntimeError(f"{var}: the guest read an empty value; the secret did not take")
+        got = m.group(1).decode()
+        if got != digest:
+            raise RuntimeError(f"{var}: the guest holds sha256 {got}, not {digest}; "
+                               "the secret did not arrive intact")
+        self.expect(SH, timeout)
 
     def _until_prompt(self, password, timeout):
         deadline = time.time() + timeout

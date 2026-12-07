@@ -34,10 +34,8 @@ class Session:
         return res
 
     def secret_var(self, var, value):
-        self.serial.send(f"IFS= read -rs {var}")
-        time.sleep(0.6)
-        self.serial.send(value, secret=True)
-        self.serial.expect(console.SH, 60)
+        """Set a secret in the guest's shell, verified, off the transcript."""
+        self.serial.read_secret(var, value)
 
     def sudo_prime(self):
         self.serial.send("sudo -v")
