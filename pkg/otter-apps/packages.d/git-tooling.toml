@@ -1,0 +1,8 @@
+# One toggle for the three commands every repository needs: git itself, and the
+# two searches (ripgrep for text, fd for files) that make a terminal usable.
+name = "git-tooling"
+title = "git tooling"
+summary = "git, ripgrep and fd: clone, search text, find files."
+bundles = ["dev"]
+sources = ["repo"]
+repo_packages = ["git", "ripgrep", "fd"]

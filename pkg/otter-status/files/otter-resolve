@@ -44,6 +44,7 @@ Exit: 0 the path answers, 1 the server is found but nothing answers,
 EOF
 }
 
+# shellcheck disable=SC2154  # rp_* are otter_resolve_path's results, set by the library
 main() {
     local json=0
     local -a pass=()
