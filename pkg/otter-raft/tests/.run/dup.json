@@ -1,6 +1,0 @@
-{"devices":[
- {"id":"1","nodeId":"n1","hostname":"dup","name":"dup.tailnet-abc.ts.net",
-  "addresses":["100.64.0.7"],"connectedToControl":true,"lastSeen":"2026-12-06T20:00:00Z","tags":["tag:raft-client"]},
- {"id":"2","nodeId":"n2","hostname":"dup","name":"dup-2.tailnet-abc.ts.net",
-  "addresses":["100.64.0.8"],"connectedToControl":true,"lastSeen":"2026-12-06T20:00:00Z","tags":["tag:raft-client"]}
-]}

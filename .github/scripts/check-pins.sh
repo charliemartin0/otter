@@ -112,6 +112,13 @@ fi
 # these same repos (pkg/otter-installer/files/desktop.packages). A package that
 # left the repos would therefore fail on the installed machine, after the disk
 # was wiped - resolve the whole set here instead, where the build can stop.
+#
+# Two sources, and the list mixes them: remote repos (everything from Arch and
+# CachyOS) and the local [otter] repo this build produces from pkg/. The config
+# above has [otter] stripped, so remote resolution cannot see those, and asking
+# pacman for one would fail on a false alarm. A name built from pkg/ is checked
+# differently: the build will produce it, and build-repo.sh fails loudly if its
+# PKGBUILD is broken.
 desktop_list=$repo_root/pkg/otter-installer/files/desktop.packages
 desktop_count=0
 if [[ -f $desktop_list ]]; then
@@ -119,13 +126,34 @@ if [[ -f $desktop_list ]]; then
     desktop_count=${#desktop_packages[@]}
     if (( desktop_count == 0 )); then
         problems+=("the client desktop package list ($desktop_list) is empty")
-    elif ! pacman -S --print --noconfirm --print-format '%n' --config "$conf" -- "${desktop_packages[@]}" \
-            >"$work_dir/desktop-resolve.txt" 2>"$work_dir/desktop-resolve.err"; then
-        while IFS= read -r error; do
-            problems+=("the client desktop set does not resolve: $error")
-        done < <(grep -E '^error:' "$work_dir/desktop-resolve.err" || true)
-        if (( ${#problems[@]} == 0 )); then
-            problems+=("the client desktop set does not resolve; see $work_dir/desktop-resolve.err")
+    else
+        local_packages=()
+        for pkgbuild in "$repo_root"/pkg/*/PKGBUILD; do
+            [[ -f $pkgbuild ]] || continue
+            name=$(sed -n 's/^pkgname=\([^[:space:]]*\).*/\1/p' "$pkgbuild" | head -n1)
+            [[ -n $name ]] && local_packages+=("$name")
+        done
+        remote_desktop=()
+        local_desktop=()
+        for entry in "${desktop_packages[@]}"; do
+            if printf '%s\n' "${local_packages[@]}" | grep -qxF -- "$entry"; then
+                local_desktop+=("$entry")
+            else
+                remote_desktop+=("$entry")
+            fi
+        done
+        if (( ${#local_desktop[@]} > 0 )); then
+            printf 'check-pins: client desktop, built from pkg/: %s\n' "${local_desktop[*]}"
+        fi
+        if (( ${#remote_desktop[@]} > 0 )) &&
+           ! pacman -S --print --noconfirm --print-format '%n' --config "$conf" -- "${remote_desktop[@]}" \
+               >"$work_dir/desktop-resolve.txt" 2>"$work_dir/desktop-resolve.err"; then
+            while IFS= read -r error; do
+                problems+=("the client desktop set does not resolve: $error")
+            done < <(grep -E '^error:' "$work_dir/desktop-resolve.err" || true)
+            if (( ${#problems[@]} == 0 )); then
+                problems+=("the client desktop set does not resolve; see $work_dir/desktop-resolve.err")
+            fi
         fi
     fi
 fi

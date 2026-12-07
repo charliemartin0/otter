@@ -2,7 +2,7 @@
 
 pkgname=otter-installer
 pkgver=0.1.0
-pkgrel=6
+pkgrel=7
 pkgdesc='Otter installer: role, Tailscale and per-host config, run from the live ISO'
 arch=('any')
 url='https://github.com/charliemartin0/otter'

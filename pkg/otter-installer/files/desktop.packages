@@ -78,7 +78,9 @@ ttf-dejavu
 networkmanager
 xdg-utils
 
-# The branding unit's package belongs here as one more line, after it exists on
-# main: `otter-branding`. It is absent today on purpose - the installer resolves
-# this list against the repos, so a package that does not exist would fail
-# every ISO build.
+# The desktop identity: the Otter global theme, the panel layout, the splash,
+# the SDDM screen and the rotating wallpaper set. It is built from pkg/ into
+# the [otter] repo the ISO carries, so it resolves on the installed machine
+# like every other Otter package; the CI preflight checks it is built here
+# rather than looked for in a remote repo.
+otter-branding
