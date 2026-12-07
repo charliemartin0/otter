@@ -2,8 +2,8 @@
 
 pkgname=otter-release
 pkgver=0.1.0
-pkgrel=1
-pkgdesc='Otter release identity: /etc/os-release for the Otter image'
+pkgrel=2
+pkgdesc='Otter release identity: /etc/os-release and /usr/lib/otter/version'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
 license=('custom')
@@ -19,6 +19,16 @@ license=('custom')
 # conflicting with a base package.
 
 package() {
+    # The build date is the release's, not the machine's: a rebuild of the same
+    # pkgver-pkgrel reuses the artifact (scripts/build-repo.sh is idempotent per
+    # artifact name), so this is the date the ISO carrying it was built.
+    local build_date
+    if [[ -n ${SOURCE_DATE_EPOCH:-} ]]; then
+        build_date=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+    else
+        build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
+
     install -dm0755 "$pkgdir/etc"
     cat >"$pkgdir/etc/os-release" <<EOF2
 NAME="Otter"
@@ -34,8 +44,25 @@ BUG_REPORT_URL="${url}/issues"
 EOF2
     chmod 0644 "$pkgdir/etc/os-release"
 
+    # The machine-readable identity otter-update and otter-status read without
+    # guessing at os-release's prose. Same pkgver as above, plus the package
+    # release (a pkgrel bump is a real system change) and the build date.
+    install -dm0755 "$pkgdir/usr/lib/otter"
+    cat >"$pkgdir/usr/lib/otter/version" <<EOF2
+# /usr/lib/otter/version - the running system's Otter release, in one place.
+# Written from pkgver/pkgrel above, so it cannot drift from the package.
+# Shell-sourceable; otter-update reads it for 'current', otter-status for the
+# same answer. The kit image carries its own version in labels - see
+# docs/updates.md.
+OTTER_VERSION="${pkgver}"
+OTTER_RELEASE="${pkgver}-${pkgrel}"
+OTTER_BUILD_DATE="${build_date}"
+EOF2
+    chmod 0644 "$pkgdir/usr/lib/otter/version"
+
     # A malformed os-release is worth failing the build over: the version is
     # the one thing that must not drift from pkgver.
     grep -qxF 'ID=otter' "$pkgdir/etc/os-release"
     grep -qxF "VERSION_ID=\"${pkgver}\"" "$pkgdir/etc/os-release"
+    grep -qxF "OTTER_RELEASE=\"${pkgver}-${pkgrel}\"" "$pkgdir/usr/lib/otter/version"
 }
