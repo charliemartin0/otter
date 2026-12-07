@@ -42,10 +42,12 @@ with anything mounted is refused.
 The role decides what the machine is:
 
 - **server** - the always-on machine that hosts a Capy worker (holt and a kit).
-  It installs `otter-holt`, `otter-raft`, `otter-first-boot` and `otter-apps`,
-  builds the kit image, and boots headless (`multi-user.target`).
+  It installs `otter-holt`, `otter-raft`, `otter-secret`, `otter-first-boot`,
+  `otter-apps` and `otter-update`, builds the kit image, and boots headless
+  (`multi-user.target`).
 - **client** - a machine a person sits at. It installs KDE Plasma on Wayland,
-  SDDM, PipeWire, Mesa and NetworkManager, and `otter-client`.
+  SDDM, PipeWire, Mesa and NetworkManager, plus `otter-client`, the
+  `otter-apps` picker and `otter-update`.
 
 The host name is `/etc/hostname` and the name the machine gets on the tailnet
 (MagicDNS). No address is ever configured anywhere.

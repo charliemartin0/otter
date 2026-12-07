@@ -318,7 +318,11 @@ console_mode() {
         say ""
         return 0
     fi
-    install -d -m 0700 /run/otter
+    # /run/otter is shared with holt, which runs as otter-agent and keeps its
+    # status marker in /run/otter/holt. The parent must stay traversable: a
+    # 0700 here paired the machine and then made the kit die on its own status
+    # file (otter#68), so this only ever ensures the shared mode.
+    install -d -m 0755 -- /run/otter
     exec 9>/run/otter/first-boot.lock
     if ! flock -n 9; then
         local other=

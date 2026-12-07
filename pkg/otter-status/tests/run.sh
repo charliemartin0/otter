@@ -321,6 +321,16 @@ out=$(OTTER_SYNC_DB=/nonexistent "$status" --check update 2>&1)
 expect_eq "server --check update: no sync database degrades" 1 $?
 expect_in "server: says what to do about it" "pacman -Sy" "$out"
 
+# --- a machine without otter-update cannot check, and says so -----------
+server_ok
+mv "$stub/otter-update" "$state/otter-update.hidden"
+out=$("$status" --check update 2>&1)
+rc=$?
+mv "$state/otter-update.hidden" "$stub/otter-update"
+expect_eq "server --check update: a missing otter-update is unknown, not healthy" 1 "$rc"
+expect_in "server --check update: names the missing package" "otter-update is not installed" "$out"
+expect_in "server --check update: names the fix" "pacman -S otter-update" "$out"
+
 # --- a node whose tags disagree with the record is degraded ---------------
 server_ok
 out=$(OTTER_CLIENT_STATUS=$here/status-client.json "$status" --check tag 2>&1)

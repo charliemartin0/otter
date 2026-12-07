@@ -2,7 +2,7 @@
 
 pkgname=otter-holt
 pkgver=0.1.0
-pkgrel=9
+pkgrel=10
 pkgdesc='Otter holt: the Capy dock server role (systemd unit, image build context, CLI)'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
