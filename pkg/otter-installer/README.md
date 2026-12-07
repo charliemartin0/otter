@@ -101,7 +101,8 @@ last one is what makes a plain `ssh <server>` bounded instead of hanging.
 
 The client's desktop is the first client step, before the tailnet join:
 `lib/desktop.sh` installs `files/desktop.packages` into the target (KDE Plasma
-on Wayland, SDDM, PipeWire, Mesa, NetworkManager), enables `sddm.service`, sets
+on Wayland, SDDM, PipeWire, Mesa, NetworkManager, and `otter-branding` for the
+Otter identity), enables `sddm.service`, sets
 `graphical.target`, and switches the target's network to NetworkManager. It
 then asserts the pieces a boot to the desktop needs —
 `startplasma-wayland`, `/usr/share/wayland-sessions/plasma.desktop`,

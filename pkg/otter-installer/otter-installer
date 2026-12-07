@@ -420,7 +420,12 @@ finish() {
         say "  Check it after the reboot, as $ADMIN_USER:"
     fi
     say "    cat /etc/otter/host.conf"
-    say "    systemctl status systemd-networkd tailscaled"
+    if [[ $ROLE == client ]]; then
+        # The client role runs NetworkManager; systemd-networkd is disabled there.
+        say "    systemctl status NetworkManager tailscaled"
+    else
+        say "    systemctl status systemd-networkd tailscaled"
+    fi
     say "    tailscale status"
     if [[ $ROLE == server ]]; then
         say "    systemctl status holt     (inactive: parked until the kit is paired)"
