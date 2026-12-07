@@ -4,7 +4,11 @@
 #   run      the unit's ExecStart: start the kit, or park the unit when the kit
 #            still needs pairing (exit 0, no restart, no crash-loop)
 #   pair     interactive first pairing / re-pairing, as the agent user
-#   rebuild  rebuild the kit image from the packaged Containerfile
+#   rebuild  rebuild the kit image from the packaged Containerfile, to a new
+#            tag, and switch to it only when it builds and runs
+#   rollback switch back to the image the last rebuild replaced
+#   image    report the image, its labels and whether it matches the packaged
+#            build inputs (--json for machines)
 #   doctor   report the health of the unit, the kit state and the image
 #
 # This package owns the Capy-shaped half of the server role. The generic half -
@@ -17,8 +21,11 @@ prog=${0##*/}
 conf=${OTTER_HOLT_CONF:-/etc/otter/holt.conf}
 container=kit
 unit=holt.service
-containerfile=/usr/share/otter/holt/Containerfile
-build_context=/usr/share/otter/holt
+# The packaged build context is what a rebuild hashes and builds, so it is
+# also what `image` reports on. Overridable only so the package's own tests can
+# point at a fixture; a machine never sets it.
+build_context=${OTTER_HOLT_BUILD_DIR:-/usr/share/otter/holt}
+containerfile=${OTTER_HOLT_CONTAINERFILE:-$build_context/Containerfile}
 status_dir=/run/otter/holt
 status_file=$status_dir/status
 last_log=$status_dir/last-run.log
@@ -47,7 +54,17 @@ usage: $prog <verb>
   pair      pair the kit interactively; needs root and a terminal, and a
             person with a browser to approve the code in Capy
   rebuild   rebuild the image from the packaged Containerfile; needs root and
-            network, and is pairing-neutral
+            network, and is pairing-neutral. It builds to a new tag, checks the
+            new image runs, and only then moves $OTTER_HOLT_IMAGE to it, so a
+            failed build never leaves the kit without a working image. The one
+            it replaced is kept as $OTTER_HOLT_IMAGE-previous. Nothing to
+            rebuild when the image already matches the packaged inputs; --force
+            builds anyway.
+  rollback  switch back to $OTTER_HOLT_IMAGE-previous and restart the unit, so
+            a bad image can be undone without a build
+  image     report the image, its labels, and whether the packaged build inputs
+            differ from it; --json for otter-update and otter-status. Reads
+            only: no build, no root
   token     store the kit's GitHub fine-grained token, read from stdin (never
             from an argument: argv is visible in ps), or remove it with
             --remove; the kit is mounted read-only at /run/secrets/otter/
@@ -170,9 +187,146 @@ device_id() {
 }
 
 dock_version() {
+    local ref=${1:-$OTTER_HOLT_IMAGE}
     as_agent podman run --rm --network=none --entrypoint /bin/cat \
-        "$OTTER_HOLT_IMAGE" /opt/capy/dock-version 2>/dev/null | head -n1
+        "$ref" /opt/capy/dock-version 2>/dev/null | head -n1
 }
+
+# --- the image and its provenance ------------------------------------------
+#
+# The image is switched only on success, so something has to answer "what is in
+# this image and does it match what the package ships now" without a build.
+# That answer is the image's own labels, written at build time:
+#
+#   io.otter.holt.version  the otter-holt release the image was built from
+#   io.otter.holt.inputs   <path>=<sha256:16> for every file in the build
+#                          context, comma-separated, sorted
+#   io.otter.holt.built    when it was built, UTC
+#
+# The same three values are in `otter-holt image --json`, which is what
+# otter-update and otter-status read instead of parsing labels themselves.
+
+holt_version() {
+    local v=
+    v=$(pacman -Q -- otter-holt 2>/dev/null | awk '{print $2}')
+    printf '%s\n' "${v:-unknown}"
+}
+
+# The build context's files, one "<path>=<sha256:16>" per line, sorted by path.
+# Every file is hashed, not only the ones the Containerfile COPYs: a file added
+# to the context later cannot be silently left out of the comparison.
+image_manifest() {
+    local f rel
+    while IFS= read -r f; do
+        rel=${f#"$build_context"/}
+        printf '%s=%s\n' "$rel" "$(sha256sum -- "$f" | cut -c1-16)"
+    done < <(find "$build_context" -type f 2>/dev/null | LC_ALL=C sort)
+}
+
+manifest_hash() { printf '%s\n' "$1" | sha256sum | cut -c1-8; }
+
+manifest_label() {
+    printf '%s\n' "$1" | awk -F= '{ printf "%s%s=%s", sep, $1, $2; sep = "," } END { print "" }'
+}
+
+# One inspect, so the id and the labels cannot come from two different images.
+image_inspect() {
+    as_agent podman image inspect --format '{{.Id}}|{{.Created.Unix}}|{{json .Labels}}' "$1" 2>/dev/null
+}
+
+label_from_json() {
+    local json=${1:-} key=$2
+    [[ -n $json ]] || return 0
+    printf '%s' "$json" | jq -r --arg k "$key" 'if type == "object" then (.[$k] // "") else "" end' 2>/dev/null || true
+}
+
+# Fills the st_* globals the callers print and decide on. Read-only.
+compute_image_state() {
+    st_tag=$OTTER_HOLT_IMAGE
+    st_prev_tag=$OTTER_HOLT_IMAGE-previous
+    st_holt_version=$(holt_version)
+    st_manifest=$(image_manifest)
+    st_manifest_hash=$(manifest_hash "$st_manifest")
+    st_build_tag="${OTTER_HOLT_IMAGE}-${st_holt_version}-${st_manifest_hash}"
+
+    st_present=false
+    st_id= st_created= st_image_version= st_image_built= st_image_inputs= st_dock=
+    st_prev_present=false st_prev_id= st_prev_version=
+
+    local spec= labels= created= epoch=
+    if spec=$(image_inspect "$OTTER_HOLT_IMAGE") && [[ -n $spec ]]; then
+        st_present=true
+        st_id=${spec%%|*}
+        created=${spec#*|}
+        epoch=${created%%|*}
+        labels=${created#*|}
+        labels=${labels#*|}
+        if [[ $epoch =~ ^[0-9]+$ ]]; then
+            st_created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)
+        fi
+        [[ $labels == null ]] && labels=
+        st_image_version=$(label_from_json "$labels" io.otter.holt.version)
+        st_image_built=$(label_from_json "$labels" io.otter.holt.built)
+        st_image_inputs=$(label_from_json "$labels" io.otter.holt.inputs)
+    fi
+    if spec=$(image_inspect "$st_prev_tag") && [[ -n $spec ]]; then
+        st_prev_present=true
+        st_prev_id=${spec%%|*}
+        labels=${spec#*|}
+        labels=${labels#*|}
+        [[ $labels == null ]] && labels=
+        st_prev_version=$(label_from_json "$labels" io.otter.holt.version)
+    fi
+
+    # Which packaged files the image was not built from. A path only one side
+    # has counts as changed, so a removed input is a rebuild too.
+    st_changed=()
+    if [[ -n $st_image_inputs ]]; then
+        local -A now=() image=()
+        local line path hash
+        while IFS='=' read -r path hash; do
+            [[ -n $path ]] && now[$path]=$hash
+        done <<<"$st_manifest"
+        while IFS= read -r line; do
+            [[ -n $line ]] || continue
+            path=${line%%=*}
+            hash=${line#*=}
+            image[$path]=$hash
+        done < <(printf '%s\n' "$st_image_inputs" | tr ',' '\n')
+        for path in "${!now[@]}"; do
+            [[ ${image[$path]:-} == "${now[$path]}" ]] || st_changed+=("$path")
+        done
+        for path in "${!image[@]}"; do
+            [[ -n ${now[$path]:-} ]] || st_changed+=("$path (removed)")
+        done
+        if (( ${#st_changed[@]} )); then
+            mapfile -t st_changed < <(printf '%s\n' "${st_changed[@]}" | LC_ALL=C sort -u)
+        fi
+    fi
+
+    st_rebuild=false
+    if [[ $st_present != true ]]; then
+        st_rebuild=true
+        st_reason='the image has not been built yet'
+    elif [[ -z $st_image_inputs ]]; then
+        st_rebuild=true
+        st_reason='the image carries no build labels (it was built before Otter recorded them)'
+    elif (( ${#st_changed[@]} )); then
+        st_rebuild=true
+        st_reason='the packaged build inputs differ from the image'
+    else
+        st_reason='the image matches the packaged build inputs'
+    fi
+
+    # A version-only difference is not a rebuild: rebuilding pulls the floating
+    # Dock and Debian packages, so it is worth doing only for a real change.
+    st_version_note=
+    if [[ $st_rebuild == false && -n $st_image_version && $st_image_version != "$st_holt_version" ]]; then
+        st_version_note="the image was built from otter-holt $st_image_version; the packaged build inputs have not changed since"
+    fi
+    return 0
+}
+
 
 podman_probe() {
     as_agent timeout 120 podman run --rm --name "${container}-probe" "${flags[@]}" \
@@ -279,19 +433,219 @@ EOF
     info "$unit started; the kit stays up from here"
 }
 
+# Restart the unit when it is running, so the kit moves to whatever the current
+# tag points at. A parked or stopped unit is left alone: it picks the image up
+# when it next starts, and starting an unpaired kit would only park it again.
+restart_if_active() {
+    local was=
+    was=$(systemctl is-active "$unit" 2>/dev/null) || true
+    if [[ $was == active ]]; then
+        if systemctl restart "$unit"; then
+            info "$unit restarted on $OTTER_HOLT_IMAGE"
+            return 0
+        fi
+        info "$unit did not come back after the switch: 'systemctl status $unit' and 'sudo $prog doctor'"
+        return 1
+    fi
+    info "$unit is ${was:-unknown}, not running: it starts $OTTER_HOLT_IMAGE the next time it starts"
+    return 0
+}
+
+# Keep the current image and the one it replaced, and nothing older. A failed
+# removal is not worth failing a good rebuild over: the tag simply stays.
+prune_older_images() {
+    local keep_new= keep_prev= tag= id= line=
+    keep_new=$(as_agent podman image inspect --format '{{.Id}}' "$OTTER_HOLT_IMAGE" 2>/dev/null) || return 0
+    keep_prev=$(as_agent podman image inspect --format '{{.Id}}' "${OTTER_HOLT_IMAGE}-previous" 2>/dev/null) || keep_prev=
+    while IFS= read -r line; do
+        tag=${line%% *}
+        [[ $tag == "${OTTER_HOLT_IMAGE}-"* ]] || continue
+        [[ $tag == "${OTTER_HOLT_IMAGE}-previous" ]] && continue
+        [[ $tag == "$OTTER_HOLT_IMAGE" ]] && continue
+        id=$(as_agent podman image inspect --format '{{.Id}}' "$tag" 2>/dev/null) || continue
+        [[ $id == "$keep_new" || $id == "$keep_prev" ]] && continue
+        as_agent podman rmi -- "$tag" >/dev/null 2>&1 && info "removed the older image $tag"
+    done < <(as_agent podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
+    return 0
+}
+
+# The property this verb exists for: the kit is never left pointing at a
+# half-built or missing image. The build goes to a tag of its own, the new image
+# has to start, and only then does $OTTER_HOLT_IMAGE move. The image it replaces
+# is kept, under a fixed name, so a bad switch can be undone with 'rollback'.
 cmd_rebuild() {
+    local force=no
+    case ${1:-} in
+        '') ;;
+        --force) force=yes ;;
+        *) die "unknown rebuild option: $1 (try '$prog rebuild --force')" ;;
+    esac
+
     (( EUID == 0 )) || die "rebuild builds the image as $OTTER_AGENT_USER: run 'sudo $prog rebuild'"
     agent_uid >/dev/null ||
         die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it first"
     [[ -r $containerfile ]] || die "missing $containerfile: is otter-holt installed?"
 
-    info "building $OTTER_HOLT_IMAGE as $OTTER_AGENT_USER (needs network; pairing state is untouched)"
-    as_agent podman build --tag "$OTTER_HOLT_IMAGE" --file "$containerfile" "$build_context"
+    compute_image_state
+    if [[ $force == no && $st_rebuild == false ]]; then
+        info "nothing to rebuild: $OTTER_HOLT_IMAGE is otter-holt ${st_image_version:-unknown} and $st_reason"
+        info "build it anyway with '$prog rebuild --force' (a rebuild also re-resolves the floating Dock and Debian packages)"
+        return 0
+    fi
 
-    local version=
-    version=$(dock_version) || true
-    info "image rebuilt: Dock ${version:-version unknown}; 'systemctl restart $unit' to run it"
+    local built=
+    built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    info "building $st_build_tag as $OTTER_AGENT_USER (needs network; pairing state is untouched)"
+    if ! as_agent podman build \
+        --tag "$st_build_tag" \
+        --label "io.otter.holt.version=$st_holt_version" \
+        --label "io.otter.holt.inputs=$(manifest_label "$st_manifest")" \
+        --label "io.otter.holt.built=$built" \
+        --file "$containerfile" "$build_context"; then
+        # The build never became $OTTER_HOLT_IMAGE, so that name and whatever
+        # container is running from it are untouched. Drop only the half tag.
+        as_agent podman rmi --force -- "$st_build_tag" >/dev/null 2>&1 || true
+        info "the build failed: $OTTER_HOLT_IMAGE was not switched and ${st_image_version:+otter-holt $st_image_version is still} current"
+        exit 3
+    fi
+
+    # A built image is not necessarily a runnable one (a bad COPY, a broken
+    # entrypoint). Ask it to answer before it is allowed to become the kit.
+    local dock=
+    if ! dock=$(as_agent podman run --rm --network=none --entrypoint /opt/capy/bin/capy "$st_build_tag" --version 2>&1); then
+        as_agent podman rmi --force -- "$st_build_tag" >/dev/null 2>&1 || true
+        info "the new image does not run ('${dock%%$'\n'*}'): $OTTER_HOLT_IMAGE was not switched"
+        exit 3
+    fi
+
+    # Keep the image this replaces before moving the name, so the rollback path
+    # does not depend on an image id anyone has to remember.
+    if [[ $st_present == true && -n $st_id ]]; then
+        as_agent podman tag "$st_id" "$st_prev_tag" ||
+            die "cannot keep the current image as $st_prev_tag: refusing to switch without a rollback (nothing changed)"
+    fi
+    as_agent podman tag "$st_build_tag" "$OTTER_HOLT_IMAGE" || {
+        info "could not move $OTTER_HOLT_IMAGE to $st_build_tag: the previous image is still current"
+        exit 3
+    }
+
+    info "image switched: $OTTER_HOLT_IMAGE is otter-holt $st_holt_version (Dock: ${dock:-unknown})"
+    [[ $st_present == true && -n $st_id ]] && info "previous image kept as $st_prev_tag (${st_image_version:-no version label}); undo with 'sudo $prog rollback'"
+    prune_older_images
+    restart_if_active || exit 5
+    return 0
 }
+
+# Undo the last switch: $OTTER_HOLT_IMAGE and $OTTER_HOLT_IMAGE-previous swap,
+# so a second rollback goes forward again. No build, so it is the fast way out
+# of an image that builds but misbehaves.
+cmd_rollback() {
+    (( EUID == 0 )) || die "rollback re-tags the image as $OTTER_AGENT_USER: run 'sudo $prog rollback'"
+    agent_uid >/dev/null || die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it first"
+
+    local cur_id= prev_id= prev_version=
+    prev_id=$(as_agent podman image inspect --format '{{.Id}}' "${OTTER_HOLT_IMAGE}-previous" 2>/dev/null) ||
+        die "no previous image to roll back to: ${OTTER_HOLT_IMAGE}-previous is not in the store (one successful rebuild starts keeping it)"
+    cur_id=$(as_agent podman image inspect --format '{{.Id}}' "$OTTER_HOLT_IMAGE" 2>/dev/null) || cur_id=
+    [[ -n $cur_id ]] || die "$OTTER_HOLT_IMAGE is missing: there is no current image to swap out ('sudo $prog rebuild')"
+    [[ $cur_id != "$prev_id" ]] || die "the current image and the previous one are the same: nothing to roll back"
+
+    prev_version=$(label_from_json "$(image_inspect "${OTTER_HOLT_IMAGE}-previous" | cut -d'|' -f3-)" io.otter.holt.version)
+    as_agent podman tag "$prev_id" "$OTTER_HOLT_IMAGE" || die "could not move $OTTER_HOLT_IMAGE to $prev_id: nothing changed"
+    as_agent podman tag "$cur_id" "${OTTER_HOLT_IMAGE}-previous" || true
+
+    info "rolled back: $OTTER_HOLT_IMAGE is now otter-holt ${prev_version:-with no version label} (${prev_id:0:19}); the one it replaced is kept as ${OTTER_HOLT_IMAGE}-previous"
+    restart_if_active || exit 5
+    return 0
+}
+
+# The image's own account of itself, for otter-update and otter-status. Reads
+# only: no build, no root (podman is asked as the calling user when not root).
+cmd_image() {
+    local format=human dock=
+    case ${1:-} in
+        '') ;;
+        --json) format=json ;;
+        -h | --help) usage; exit 0 ;;
+        *) die "unknown image option: $1 (try '$prog image --json')" ;;
+    esac
+
+    compute_image_state
+    [[ $st_present == true ]] && dock=$(dock_version "$OTTER_HOLT_IMAGE") || true
+
+    if [[ $format == json ]]; then
+        jq -n \
+            --arg tag "$st_tag" \
+            --argjson present "$st_present" \
+            --arg image_id "$st_id" \
+            --arg holt_version "$st_holt_version" \
+            --arg image_version "$st_image_version" \
+            --arg image_built "$st_image_built" \
+            --arg created "$st_created" \
+            --arg dock "$dock" \
+            --arg inputs_hash "$st_manifest_hash" \
+            --arg image_inputs_hash "$( [[ -n $st_image_inputs ]] && manifest_hash "$(printf '%s\n' "$st_image_inputs" | tr ',' '\n')" || true )" \
+            --argjson changed "$(printf '%s\n' "${st_changed[@]+"${st_changed[@]}"}" | jq -R -s 'split("\n") | map(select(length > 0))')" \
+            --argjson rebuild_required "$st_rebuild" \
+            --arg reason "$st_reason" \
+            --arg version_note "$st_version_note" \
+            --arg build_tag "$st_build_tag" \
+            --arg previous_tag "$st_prev_tag" \
+            --argjson previous_present "$st_prev_present" \
+            --arg previous_id "$st_prev_id" \
+            --arg previous_version "$st_prev_version" \
+            '{
+                tag: $tag,
+                present: $present,
+                image_id: (if $image_id == "" then null else $image_id end),
+                holt_version: (if $holt_version == "" then null else $holt_version end),
+                image_version: (if $image_version == "" then null else $image_version end),
+                built: (if $image_built == "" then null else $image_built end),
+                created: (if $created == "" then null else $created end),
+                dock_version: (if $dock == "" then null else $dock end),
+                inputs_hash: $inputs_hash,
+                image_inputs_hash: (if $image_inputs_hash == "" then null else $image_inputs_hash end),
+                inputs_changed: $changed,
+                rebuild_required: $rebuild_required,
+                reason: $reason,
+                version_note: (if $version_note == "" then null else $version_note end),
+                build_tag: $build_tag,
+                previous_tag: $previous_tag,
+                previous_present: $previous_present,
+                previous_id: (if $previous_id == "" then null else $previous_id end),
+                previous_version: (if $previous_version == "" then null else $previous_version end)
+            }'
+        return 0
+    fi
+
+    printf '%s image - kit %s on %s\n\n' "$prog" "$OTTER_HOLT_KIT" "$(host_name)"
+    if [[ $st_present == true ]]; then
+        printf '  image    %s (%s), otter-holt %s, Dock %s\n' \
+            "$st_tag" "${st_id:0:19}" "${st_image_version:-unknown (no label)}" "${dock:-unknown}"
+        printf '  built    %s\n' "${st_image_built:-${st_created:-unknown}}"
+    else
+        printf '  image    MISSING %s - run '\''sudo %s rebuild'\''\n' "$st_tag" "$prog"
+    fi
+    if [[ $st_rebuild == true ]]; then
+        printf '  inputs   %s\n' "$st_reason"
+        if (( ${#st_changed[@]} )); then
+            local IFS=', '
+            printf '  changed  %s\n' "${st_changed[*]}"
+        fi
+        printf '  rebuild  needed: otter-holt %s -> %s, tag %s\n' \
+            "${st_image_version:-none}" "$st_holt_version" "$st_build_tag"
+    else
+        printf '  inputs   %s (%s)\n' "$st_reason" "$st_manifest_hash"
+        printf '  rebuild  not needed\n'
+        [[ -n $st_version_note ]] && printf '  note     %s\n' "$st_version_note"
+    fi
+    if [[ $st_prev_present == true ]]; then
+        printf '  previous %s, otter-holt %s (roll back with '\''sudo %s rollback'\'')\n' \
+            "$st_prev_tag" "${st_prev_version:-unknown}" "$prog"
+    fi
+    return 0
+}
+
 
 # Store the kit's GitHub token, or remove it. The value is read from stdin and
 # only from stdin: as an argument it would sit in `ps` and /proc/<pid>/cmdline
@@ -654,7 +1008,9 @@ EOF
 case ${1:-} in
     run) cmd_run ;;
     pair) cmd_pair ;;
-    rebuild) cmd_rebuild ;;
+    rebuild) shift; cmd_rebuild "$@" ;;
+    rollback) cmd_rollback ;;
+    image) shift; cmd_image "$@" ;;
     token) shift; cmd_token "$@" ;;
     doctor) cmd_doctor ;;
     -h | --help | help) usage ;;
