@@ -15,7 +15,9 @@ version=0.1.0
 
 HOST_CONF=${OTTER_HOST_CONF:-/etc/otter/host.conf}
 FALLBACK_SERVERS_TAG=tag:raft-server
+FALLBACK_CLIENTS_TAG=tag:raft-client
 DEFAULT_CONNECT_TIMEOUT=10
+DEFAULT_JOIN_TIMEOUT=120
 
 # The account a Tailscale SSH session opens as. The raft's `ssh` rule maps the
 # whole raft to root, so that is the documented path, and `ssh --user` asks for
@@ -47,6 +49,12 @@ An otter client finds its server by tailnet identity, never by address.
         List the tailnet members that carry TAG (default: this host's
         OTTER_RAFT_SERVERS_TAG, or tag:raft-server), or the one HOST names.
         No options: the servers, by tag.
+
+  join <key> [--name HOST] [--tag TAG] [--timeout SECONDS]
+        Consume the single-use key 'otter-raft add-client' printed on the
+        server: join the tailnet, assert the node actually carries the client
+        tag the key asked for, resolve the server by MagicDNS, and prove the
+        path with a no-op SSH. Runs as root. The key is never persisted.
 
   ssh [HOST] [options] [-- COMMAND...]
         Open a session on HOST, or on the server that carries the tag when
@@ -95,6 +103,22 @@ servers_tag() {
 # probe can never check a different account from the one the command uses.
 ssh_account() {
     printf '%s' "${1:-$DEFAULT_SSH_USER}"
+}
+
+# The tag a join has to produce. It comes from this host's own record or the
+# environment, never from a fixed value in the command: a raft that names its
+# clients differently is a file edit, not a package rebuild.
+client_tag() {
+    local tag
+    tag=$(host_conf OTTER_RAFT_CLIENT_TAG)
+    printf '%s' "${tag:-${OTTER_RAFT_CLIENT_TAG:-$FALLBACK_CLIENTS_TAG}}"
+}
+
+# A key is a secret even after it is spent: Tailscale names its identifier in a
+# rejection. Mask both shapes before any of it reaches a terminal or a log.
+redact_key() {
+    sed -E -e 's/tskey-[A-Za-z0-9_.-]+/tskey-REDACTED/g' \
+        -e 's/(API key )[A-Za-z0-9_.-]+/\1REDACTED/g'
 }
 
 # The tailnet as tailscaled sees it. OTTER_CLIENT_STATUS points this at a saved
@@ -382,6 +406,217 @@ probe_ssh() {
     return 0
 }
 
+# The failure classifier for `tailscale up`: the point of the command is that a
+# client which did not join says why, in words a person can act on, instead of
+# printing whatever tailscaled wrote and leaving the operator to guess.
+join_up_failure() {
+    local out=$1 rc=$2 join_timeout=$3 tag=$4 lower
+    lower=${out,,}
+    local first
+    first=$(printf '%s\n' "$out" | sed -n '1p' | redact_key)
+    case $lower in
+        *expired*)
+            die "the key has expired. Mint a new one on the server: 'sudo otter-raft add-client' (a key is 24h by default)"
+            ;;
+        *"not valid"* | *"invalid key"* | *"key revoked"*)
+            die "Tailscale rejected the key as not valid. A single-use key is consumed by the first join, and a revoked key looks the same; mint a new one on the server: 'sudo otter-raft add-client'. ($first)"
+            ;;
+        *"tags"* | *"not permitted"* | *"requested tags"*)
+            die "the key cannot apply the client tag. Tags come from the auth key, not from this command; on the server run 'sudo otter-raft add-client', which mints a $tag key. ($first)"
+            ;;
+        *"non-default flags"*)
+            die "tailscaled kept settings from an earlier attempt and refused to change them. Re-run with --reset, or 'sudo tailscale down' first. ($first)"
+            ;;
+        *"access denied"* | *"permission denied"* | *"must be root"* | *"not root"*)
+            die "tailscale up needs root on this machine: run 'sudo otter-client join <key>' ($first)"
+            ;;
+        *timeout*)
+            die "tailscaled did not reach Running within ${join_timeout}s: the key may have been accepted but the control plane did not answer. Check 'sudo tailscale status' and the network. ($first)"
+            ;;
+        *)
+            die "tailscale up failed (exit $rc): ${first:-no output}"
+            ;;
+    esac
+}
+
+# After a join, doctor must not keep saying this machine never joined. The file
+# is the installer's; update the one line it owns, and never fail the join over
+# a read-only file.
+mark_joined() {
+    grep -q '^OTTER_TAILSCALE_JOINED=' "$HOST_CONF" 2>/dev/null || return 0
+    if [[ ! -w $HOST_CONF ]]; then
+        warn "joined, but cannot update OTTER_TAILSCALE_JOINED in $HOST_CONF (not writable): 'otter-client doctor' will keep reading 'no'"
+        return 0
+    fi
+    sed -i -E 's/^OTTER_TAILSCALE_JOINED=.*/OTTER_TAILSCALE_JOINED="yes"/' "$HOST_CONF"
+}
+
+# The last line of a join: the server was found by tag, resolved by MagicDNS,
+# and answered a no-op over the path a session would take. A failure here is
+# classified, because "joined the tailnet" and "can reach the server" are two
+# different facts and the second is the one the client role exists for.
+join_ssh_failure() {
+    local out=$1 rc=$2 out2=$3 rc2=$4 fqdn=$5 both first lower
+    both="$out
+$out2"
+    lower=${both,,}
+    first=$(printf '%s\n' "$both" | grep -v '^$' | sed -n '1p' | redact_key)
+    case $lower in
+        *"policy does not permit"* | *"not permitted"* | *"permit you to ssh"*)
+            die "the tailnet's policy does not permit $(ssh_account)@$fqdn. This machine is on the tailnet; the raft's ACL needs an ssh rule mapping the raft to root on $FALLBACK_SERVERS_TAG (docs/raft.md). ($first)"
+            ;;
+        *"permission denied"* | *publickey*)
+            die "reached $fqdn, but the server refused the account: run 'otter-client ssh' and check the raft's ssh rule and the server's admin account. OpenSSH said: $first"
+            ;;
+        *"connection refused"*)
+            die "reached $fqdn, but sshd and Tailscale SSH both refused port 22: is tailscaled running on the server? ($first)"
+            ;;
+        *"connection timed out"* | *"no route to host"* | *"operation timed out"* | *"handshake failed"*)
+            die "no answer from $fqdn within ${DEFAULT_CONNECT_TIMEOUT}s: the client is on the tailnet, but the path to the server does not carry tcp:22. Check 'otter-client find' and the tailnet's ACL. ($first)"
+            ;;
+        *"host key verification failed"*)
+            die "the server's host key did not verify: remove the entry for $fqdn from this machine's known_hosts and retry ($first)"
+            ;;
+        *)
+            die "joined the tailnet, but the no-op SSH to $(ssh_account)@$fqdn failed (openssh exit $rc, tailscale ssh exit $rc2): ${first:-no output}"
+            ;;
+    esac
+}
+
+# otter-client join <key>: consume one server-minted key. Tailscale fixes the
+# node's tags from the key, so this asks the joined node what it became instead
+# of trusting that the mint did what the server said it did.
+cmd_join() {
+    local key='' tag='' name='' join_timeout=$DEFAULT_JOIN_TIMEOUT
+    while (($#)); do
+        case $1 in
+            --tag) tag=${2:-}; shift 2 || shift ;;
+            --tag=*) tag=${1#*=}; shift ;;
+            --name) name=${2:-}; shift 2 || shift ;;
+            --name=*) name=${1#*=}; shift ;;
+            --timeout) join_timeout=${2:-}; shift 2 || shift ;;
+            --timeout=*) join_timeout=${1#*=}; shift ;;
+            -h | --help) usage; exit 0 ;;
+            -*) die "join: unknown option '$1'" ;;
+            *)
+                [[ -z $key ]] || die "join takes exactly one key"
+                key=$1
+                shift
+                ;;
+        esac
+    done
+    [[ -n $key ]] ||
+        die "join needs the key 'otter-raft add-client' printed on the server: 'otter-client join tskey-auth-...'"
+    [[ $key != *[[:space:]]* ]] ||
+        die "that key contains whitespace: paste only the key, not the whole command line"
+    [[ $key == tskey-auth-* ]] ||
+        die "that does not look like a Tailscale auth key (they start 'tskey-auth-'): nothing was changed"
+    [[ $join_timeout =~ ^[0-9]+$ ]] || die "join: --timeout wants a number of seconds"
+    [[ -z $name || $name =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] ||
+        die "join: --name wants a hostname (letters, digits, hyphens)"
+    tag=${tag:-$(client_tag)}
+
+    command -v tailscale >/dev/null 2>&1 ||
+        die "tailscale is not installed: this machine cannot join a tailnet"
+
+    local tmp
+    tmp=$(mktemp -d) || die "cannot create a temporary directory"
+    # shellcheck disable=SC2064 # $tmp must expand now, while it exists
+    trap "rm -rf -- '$tmp'" EXIT
+    umask 077
+    # --auth-key=file: keeps the key out of `ps`: tailscale reads it from this
+    # 0600 file, and the file is removed when the command exits either way.
+    printf '%s\n' "$key" >"$tmp/auth-key"
+    chmod 0600 "$tmp/auth-key"
+
+    local -a up=(--reset --auth-key="file:$tmp/auth-key" --timeout="${join_timeout}s")
+    [[ -n $name ]] && up+=(--hostname="$name")
+
+    local out rc
+    set +e
+    out=$(tailscale up "${up[@]}" 2>&1)
+    rc=$?
+    set -e
+    if ((rc != 0)); then
+        printf '%s\n' "$out" | redact_key | sed 's/^/  /' >&2
+        join_up_failure "$out" "$rc" "$join_timeout" "$tag"
+    fi
+
+    local json state node ip tags
+    json=$(status_json 2>/dev/null || true)
+    [[ -n $json ]] ||
+        die "tailscale up returned success, but 'tailscale status --json' gave nothing: check 'sudo tailscale status'"
+    state=$(printf '%s' "$json" | jq -r '.BackendState // "unknown"' 2>/dev/null || echo unknown)
+    if [[ $state != Running ]]; then
+        die "tailscale reports backend state '$state', not Running: the machine did not join. Run 'sudo tailscale status' for the control plane's reason"
+    fi
+    node=$(printf '%s' "$json" | jq -r '.Self.DNSName // ""' | sed 's/\.$//')
+    ip=$(printf '%s' "$json" | jq -r '(.Self.TailscaleIPs // [])[0] // ""')
+    tags=$(printf '%s' "$json" | jq -r '(.Self.Tags // []) | join(", ")')
+
+    # The assertion the v0.1 acceptance learned to make: tags come from the key.
+    if ! printf '%s' "$json" | jq -e --arg t "$tag" '(.Self.Tags // []) | index($t) != null' >/dev/null 2>&1; then
+        die "joined as $node, but this node carries [${tags:-no tags}], not $tag.
+    Tags come from the auth key, so that key was minted for the wrong role (or without one).
+    Nothing else was changed. Revoke this node in the console, then mint a client key on the server:
+      sudo otter-raft add-client"
+    fi
+    info "joined $node${ip:+ ($ip)}  tags: $tags"
+
+    local stag rows fqdn short online resolved
+    stag=$(servers_tag)
+    rows=$(printf '%s' "$json" | jq -r --arg t "$stag" '
+        [ (.Peer // {})[] | select((.Tags // []) | index($t)) ]
+        | sort_by([ (if (.Online // false) then 0 else 1 end), (.DNSName // "") ])
+        | .[] | [(.DNSName // "" | sub("\\.$"; "")), (.HostName // ""), ((.Online // false) | tostring)]
+        | @tsv' 2>/dev/null || true)
+    [[ -n $rows ]] ||
+        die "joined the tailnet, but no machine carries $stag: the server has not joined yet, or its own key lacked that tag (docs/raft.md)"
+    fqdn=$(printf '%s\n' "$rows" | sed -n '1p' | cut -f1)
+    short=$(printf '%s\n' "$rows" | sed -n '1p' | cut -f2)
+    online=$(printf '%s\n' "$rows" | sed -n '1p' | cut -f3)
+    [[ $online == true ]] ||
+        die "the only server carrying $stag is offline ($fqdn): the client is on the tailnet; start the server, then 'otter-client find'"
+
+    resolved=$(getent ahostsv4 "$fqdn" 2>/dev/null | awk 'NR==1 { print $1 }' || true)
+    [[ -n $resolved ]] ||
+        die "MagicDNS does not resolve $fqdn from this machine.
+    The client is on the tailnet. Check 'tailscale status' and that /etc/resolv.conf
+    points at 100.100.100.100 (accept-dns is on by default); nothing was dialled."
+    info "server: $fqdn -> $resolved"
+
+    local ssh_out ssh_rc ts_out ts_rc
+    set +e
+    ssh_out=$(ssh -o BatchMode=yes -o ConnectTimeout="$DEFAULT_CONNECT_TIMEOUT" \
+        -o ConnectionAttempts=1 -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR "$(ssh_account)@$fqdn" true 2>&1)
+    ssh_rc=$?
+    set -e
+    if ((ssh_rc == 0)); then
+        mark_joined
+        info "path: ssh $(ssh_account)@$fqdn (tailnet $resolved) answered a no-op"
+        info "ready: otter-client ssh    otter-client doctor"
+        return 0
+    fi
+
+    # The transport `otter-client ssh` prefers when the peer advertises it. A
+    # raft whose ACL grants the ssh rule but not raw tcp:22 works here and
+    # nowhere else, so the join must try it before calling the path broken.
+    set +e
+    ts_out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 15)) tailscale ssh "$(ssh_account)@${fqdn:-$short}" true 2>&1)
+    ts_rc=$?
+    set -e
+    if ((ts_rc == 0)); then
+        mark_joined
+        info "path: tailscale ssh $(ssh_account)@$fqdn (tailnet $resolved) answered a no-op"
+        info "OpenSSH was refused; 'otter-client ssh' prefers Tailscale SSH on this raft"
+        return 0
+    fi
+
+    join_ssh_failure "$ssh_out" "$ssh_rc" "$ts_out" "$ts_rc" "$fqdn"
+}
+
 cmd_doctor() {
     local json state self rows chosen fqdn probe tag
     tag=$(servers_tag)
@@ -464,6 +699,7 @@ main() {
     (($#)) && shift
     case $cmd in
         find) cmd_find "$@" ;;
+        join) cmd_join "$@" ;;
         ssh) cmd_ssh "$@" ;;
         doctor) cmd_doctor ;;
         version | --version) printf '%s %s\n' "$prog" "$version" ;;
