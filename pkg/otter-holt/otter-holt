@@ -3,7 +3,8 @@
 #
 #   run      the unit's ExecStart: start the kit, or park the unit when the kit
 #            still needs pairing (exit 0, no restart, no crash-loop)
-#   pair     interactive first pairing / re-pairing, as the agent user
+#   pair     pairing, by running otter-pair (the UI lives in otter-first-boot)
+#   pair-run the container half of pairing: dock on this terminal, for otter-pair
 #   rebuild  rebuild the kit image from the packaged Containerfile, to a new
 #            tag, and switch to it only when it builds and runs
 #   rollback switch back to the image the last rebuild replaced
@@ -51,8 +52,12 @@ usage: $prog <verb>
   run       unit ExecStart: start the kit, or park the unit when it still
             needs pairing (exits 0 and writes $status_file, so systemd
             does not restart-loop an unpaired server)
-  pair      pair the kit interactively; needs root and a terminal, and a
-            person with a browser to approve the code in Capy
+  pair      pair the kit: runs otter-pair, which owns the QR code, the retry
+            with a fresh code and the confirmation (needs root and a terminal,
+            and a person with the Capy app to approve the code)
+  pair-run  the container half of pairing, for otter-pair: run dock on this
+            terminal with a sized pty; --stop removes the container it leaves
+            behind. Needs root and the installer's kit state
   rebuild   rebuild the image from the packaged Containerfile; needs root and
             network, and is pairing-neutral. It builds to a new tag, checks the
             new image runs, and only then moves $OTTER_HOLT_IMAGE to it, so a
@@ -136,7 +141,7 @@ host_name() {
     printf '%s\n' "${name:-otter}"
 }
 
-# Flags shared by run, pair and the non-interactive probe.
+# Flags shared by run, pair-run and the non-interactive probe.
 run_flags() {
     flags=(
         --hostname "$(host_name)"
@@ -349,7 +354,7 @@ cmd_run() {
         park "waiting for pairing (state directory $OTTER_HOLT_STATE is missing - run 'sudo otter-holt doctor')"
     fi
     if [[ ! -f $OTTER_HOLT_STATE/dock/credential.json ]]; then
-        park "waiting for pairing - run 'sudo otter-holt pair'"
+        park "waiting for pairing - run 'sudo otter-pair'"
     fi
 
     # Paired: this start is normal, so no marker.
@@ -375,62 +380,57 @@ cmd_run() {
         exit 0
     fi
     if denied_at_exit "$last_log"; then
-        park "waiting for pairing (Dock exited $rc asking to pair again) - run 'sudo otter-holt pair'"
+        park "waiting for pairing (Dock exited $rc asking to pair again) - run 'sudo otter-pair'"
     fi
     exit "$rc"
 }
 
+# Pairing's UI lives in otter-pair (package otter-first-boot): the QR, the
+# retry with a fresh code, a confirmation whose default is Yes, and the one-line
+# success block. `pair` stays as the CLI this package has always documented, and
+# becomes that program.
 cmd_pair() {
-    (( EUID == 0 )) || die "pairing writes to $OTTER_HOLT_STATE and has to drop to $OTTER_AGENT_USER: run 'sudo $prog pair'"
+    command -v otter-pair >/dev/null 2>&1 ||
+        die "otter-pair is not installed: it ships in otter-first-boot ('pair-run' below is the container half if you need it)"
+    exec otter-pair "$@"
+}
+
+# The container half of pairing, for otter-pair.
+#
+# Dock only pairs with a terminal on both ends, so this runs it with -i -t. With
+# a pipe on stdin podman gives the container a pty that starts 0x0, and dock
+# lays its panel out for a terminal with no width: its own QR and the pairing
+# URL come out wrapped past recognition (measured, 2026-12-07). stty inside the
+# container before dock starts is what gives it a width, so the URL stays one
+# line and the transcript can be read.
+#
+# The pairing container is *not* the kit: it lives only as long as the pairing
+# attempt, which is why it is --rm and named "$container-pair", and why otter-pair
+# removes it with --stop once the credential is saved.
+cmd_pair_run() {
+    (( EUID == 0 )) ||
+        die "pairing writes to $OTTER_HOLT_STATE and has to drop to $OTTER_AGENT_USER: run 'sudo $prog pair-run'"
     agent_uid >/dev/null ||
         die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it first"
-    if [[ ! -t 0 || ! -t 1 ]]; then
-        die "pairing needs an interactive terminal (run it at the console, or 'ssh -t'): Dock refuses to print a pairing code without one"
-    fi
+
+    case ${1:-} in
+        --stop)
+            as_agent podman rm -f -- "${container}-pair" >/dev/null 2>&1 || true
+            return 0
+            ;;
+        '') ;;
+        *) die "pair-run takes no arguments (or --stop)" ;;
+    esac
+
     [[ -d $OTTER_HOLT_STATE ]] ||
         die "state directory $OTTER_HOLT_STATE is missing: run the installer (#6) step that creates /var/lib/otter/kits/$OTTER_HOLT_KIT"
 
-    cat <<EOF
-holt: pairing kit $OTTER_HOLT_KIT
-
-  1. On any device already paired with Capy, open
-     https://capy.ai/settings/devices and choose "Pair a device".
-  2. When the container below prints a code, type it there and check the
-     hostname and device name before you approve.
-  3. Dock's confirmation is an inline Yes/No select in this terminal:
-     Left/Right moves the choice and Up+Enter answers it. Plain Enter takes the
-     preselected "No", and dock says "Pairing declined; nothing was saved" -
-     check "Yes" is selected before you answer.
-  4. When Capy shows the device as connected, press Ctrl-C here. holt keeps no
-     pairing code in its logs.
-
-EOF
-
+    local cols=${OTTER_PAIR_COLS:-100}
+    [[ $cols =~ ^[0-9]+$ ]] || cols=100
     run_flags
-    local rc=0
-    set +e
-    as_agent podman run --rm --interactive --tty --name "${container}-pair" "${flags[@]}" \
-        "$OTTER_HOLT_IMAGE" dock --dir /home/capy/repos
-    rc=$?
-    set -e
-
-    if [[ ! -f $OTTER_HOLT_STATE/dock/credential.json ]]; then
-        die "no pairing credential appeared under $OTTER_HOLT_STATE/dock (the pairing run exited $rc): nothing is paired, and $unit was not started"
-    fi
-
-    # Non-interactive probe (D6): proves a fresh container starts paired from
-    # the bind directory, not merely that a file exists.
-    if ! podman_probe >/dev/null 2>&1; then
-        info "the pairing probe did not report success; 'sudo $prog doctor' has the details"
-    fi
-
-    local dev
-    dev=$(device_id)
-    info "kit $OTTER_HOLT_KIT paired${dev:+ as $dev}"
-    rm -f -- "$status_file"
-    systemctl start "$unit" ||
-        die "paired, but $unit failed to start: 'sudo $prog doctor' and 'journalctl -u $unit'"
-    info "$unit started; the kit stays up from here"
+    as_agent podman run --rm --interactive --tty --name "${container}-pair" \
+        --entrypoint /bin/sh "${flags[@]}" "$OTTER_HOLT_IMAGE" \
+        -c "stty cols $cols rows 40 2>/dev/null || true; exec capy dock --dir /home/capy/repos"
 }
 
 # Restart the unit when it is running, so the kit moves to whatever the current
@@ -903,7 +903,7 @@ cmd_doctor() {
             hint "if the device was revoked in Capy, revoke the old row under Settings -> Devices before re-pairing: re-pairing creates a new device id"
         fi
     else
-        report pairing "MISSING $cred - run 'sudo $prog pair'"
+        report pairing "MISSING $cred - run 'sudo otter-pair'"
         problems=$((problems + 1))
     fi
 
@@ -1007,7 +1007,8 @@ EOF
 
 case ${1:-} in
     run) cmd_run ;;
-    pair) cmd_pair ;;
+    pair) shift; cmd_pair "$@" ;;
+    pair-run) shift; cmd_pair_run "$@" ;;
     rebuild) shift; cmd_rebuild "$@" ;;
     rollback) cmd_rollback ;;
     image) shift; cmd_image "$@" ;;
