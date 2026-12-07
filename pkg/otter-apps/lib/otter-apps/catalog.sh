@@ -372,6 +372,17 @@ record_installed() {
     rm -f -- "$(state_failed_file "$name")" 2>/dev/null || true
 }
 
+# record_skipped <name> <source>: a skip is no work, so the record an item
+# already has stands - rewriting it every run would turn "nothing happened" into
+# a state change, and lose the version the AppImage one carries. A stale failure
+# for an item the system now has is dropped, because it is no longer true.
+record_skipped() {
+    local name=$1 source=$2
+    rm -f -- "$(state_failed_file "$name")" 2>/dev/null || true
+    [[ -r $(state_installed_file "$name") ]] && return 0
+    record_installed "$name" "$source" "already present"
+}
+
 record_failed() {
     local name=$1 reason=$2
     install -d -m 0755 -- "$STATE/failed" 2>/dev/null || return 0

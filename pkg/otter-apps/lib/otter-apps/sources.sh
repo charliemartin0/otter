@@ -380,24 +380,38 @@ appimage_update_pending() {
 
 # appimage_install_icon <name>: the image's own icon, extracted from the image
 # and kept beside it, so Icon= can name a file and no icon theme is involved.
-# Best effort: an AppImage without a PNG still installs, with a neutral icon.
+#
+# Three patterns because images are not consistent about where it is, and `-L`
+# because the one that matters is often a *symlink*: Capy's top-level capy.png
+# points at usr/share/icons/hicolor/512x512/apps/capy.png, and a plain
+# `find -type f` finds nothing - which is how the first real install ended with a
+# generic icon and no error anywhere. Best effort overall: an AppImage without a
+# findable icon still installs, and the log says why it has none.
 appimage_install_icon() {
-    local name=$1 file icon
+    local name=$1 file dir icon pattern
     file=$(appimage_file "$name")
+    dir=${file%/*}
     [[ -x $file ]] || return 1
 
-    log "appimage: extracting the icon from $file"
-    (cd "${file%/*}" && "$file" --appimage-extract '*.png' >>"$LOG" 2>&1) || true
-    icon=$(find "${file%/*}/squashfs-root" -type f -name '*.png' -printf '%s %p\n' 2>/dev/null |
-        LC_ALL=C sort -n | tail -n1 | cut -d' ' -f2-)
-    if [[ -z $icon ]]; then
-        (cd "${file%/*}" && "$file" --appimage-extract .DirIcon >>"$LOG" 2>&1) || true
-        icon=${file%/*}/squashfs-root/.DirIcon
-    fi
+    for pattern in '.DirIcon' 'usr/share/icons/*' '*.png'; do
+        log "appimage: extracting the icon from $file ($pattern)"
+        (cd "$dir" && "$file" --appimage-extract "$pattern" >>"$LOG" 2>&1) || true
+        icon=$(find -L "$dir/squashfs-root" -type f -name '*.png' -printf '%s %p\n' 2>/dev/null |
+            LC_ALL=C sort -n | tail -n1 | cut -d' ' -f2-)
+        if [[ -z $icon && -e $dir/squashfs-root/.DirIcon ]]; then
+            icon=$dir/squashfs-root/.DirIcon
+        fi
+        [[ -n $icon ]] && break
+        rm -rf -- "$dir/squashfs-root"
+    done
+
     if [[ -n $icon && -e $icon ]]; then
         cp -Lf -- "$icon" "$(appimage_icon_file "$name")" 2>/dev/null || true
+    else
+        log "appimage: no icon inside $file; the desktop entry gets a generic one"
+        note "no icon inside $(basename -- "$file"); the menu entry gets a generic one"
     fi
-    rm -rf -- "${file%/*}/squashfs-root"
+    rm -rf -- "$dir/squashfs-root"
 }
 
 # appimage_write_desktop <name>: a system-wide entry whose Exec is the stable
