@@ -398,6 +398,8 @@ client_motd() {
     cat >"$TARGET/etc/motd" <<EOF
 Otter client - role: client, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
 
+  desktop   KDE Plasma on Wayland, started by SDDM (a console is Ctrl+Alt+F2)
+  join      sudo tailscale up --authkey=<key> --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE")
   tailnet   sudo tailscale status
   servers   otter-client find          (members carrying $(role_tag server))
   connect   otter-client ssh [name]    bounded; /etc/ssh/ssh_config.d/50-otter.conf
@@ -411,15 +413,22 @@ EOF
 
 client_next_steps() {
     say ""
-    info "this machine is a client: it finds servers by tailnet identity and SSHes to them."
-    info "As $ADMIN_USER, on the installed machine:"
+    info "this machine is a client: KDE Plasma starts at boot, and from it the"
+    info "machine finds servers by tailnet identity and SSHes to them."
+    info "At the login screen, log in as $ADMIN_USER; Konsole is in the menu."
+    info "Then, in that terminal:"
     info "  tailscale status      the tailnet, by name, never an address"
+    if [[ ${TS_JOINED:-no} == no ]]; then
+        info "  sudo tailscale up --authkey=<key> --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE")"
+        info "                        join now; this install skipped the tailnet"
+    fi
     info "  otter-client find     servers carrying $(role_tag server)"
     info "  otter-client ssh      a session on the first of them that is up"
     info "  otter-client doctor   the workup, with a bounded SSH probe"
     info "  ssh <server-name>     plain ssh works too, bounded by 50-otter.conf"
     info "Sessions are Capy's, in its cloud, against the server's kit: open Capy in a"
-    info "browser on a machine that has one. This console cannot pair or start one."
+    info "browser on the machine. This installer cannot pair or start one."
+    info "What the session is, and the Hyprland option: docs/client-desktop.md."
 }
 
 

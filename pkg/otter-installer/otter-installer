@@ -22,6 +22,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 . "$libdir/target.sh"
 # shellcheck source=/dev/null
 . "$libdir/role.sh"
+# shellcheck source=/dev/null
+. "$libdir/desktop.sh"
 
 LOCK=$RUN_DIR/installer.lock
 PIDFILE=$RUN_DIR/installer.pid
@@ -359,15 +361,22 @@ install_system() {
         create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1001 "$SSH_KEY_FILE"
         create_kit_dirs
         configure_sshd "$([[ -n $SSH_KEY_FILE ]] && echo no || echo yes)"
+        server_multi_user
 
         server_install_holt
         set_phase joining-tailnet
         step "Tailscale"
         join_with_continuation server
     else
+        # The desktop goes in before the tailnet join: the largest step happens
+        # while nothing else depends on a working join, and the join's own
+        # failure path stays the last thing that can stop the install.
+        set_phase installing-desktop
+        step "Client role, step 1/3: the KDE Plasma desktop"
+        install_client_desktop
         create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1000 "$SSH_KEY_FILE"
         set_phase joining-tailnet
-        step "Tailscale"
+        step "Client role, step 2/3: the tailnet"
         join_with_continuation client
     fi
 
@@ -380,7 +389,7 @@ install_system() {
         server_motd
         # host.conf is step 7 and was written above; nothing here changes it.
     else
-        step "Client role: discovery, SSH, and Capy's client"
+        step "Client role, step 3/3: discovery, SSH, and Capy's client"
         client_install
         client_motd
         client_next_steps

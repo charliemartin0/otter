@@ -1,0 +1,84 @@
+# The client role's desktop: KDE Plasma on Wayland, started by SDDM.
+#
+# otter-installer installs this list into the target only when the role is
+# client (lib/desktop.sh). The server role never sees it; its target stays on
+# multi-user.target with no display manager.
+#
+# These come from the network mirrors the base system already installs from,
+# not from the ISO: the live image is 567 MB and pacstrap is a network install,
+# so carrying a desktop in the image would add ~1 GB to every server boot for a
+# feature only clients use.
+#
+# A curated set, not plasma-meta. plasma-meta today drags in
+# plasma-login-manager (a second display manager with its own boot unit) and
+# keeps SDDM out of the picture, and its optional 294 MB wallpapers package is
+# not what "one sane wallpaper" means. This list is the working session and
+# nothing else: plasma-desktop + kwin + plasma-workspace + SDDM, the two
+# applications a person lands in (konsole, dolphin), a text editor (kate), the
+# Plasma settings pages that make the machine usable (kscreen, kinfocenter),
+# NetworkManager with the Plasma front end, PipeWire with WirePlumber, Mesa
+# with both Vulkan drivers, the portal, and fonts.
+plasma-desktop
+plasma-workspace
+kwin
+
+# The display manager. sddm depends on xorg-server and xorg-xauth, so its
+# greeter runs on X11, which is the stable path; the session it starts is
+# Plasma on Wayland, which is what the desktop runs.
+sddm
+
+konsole
+dolphin
+kate
+kio-extras
+kscreen
+kinfocenter
+plasma-nm
+plasma-pa
+xdg-desktop-portal-kde
+qt6-wayland
+
+# Providers named explicitly, so the installed set does not depend on which
+# answer pacman's provider menu would have taken. plasma-workspace depends on
+# qt6-multimedia-backend (ffmpeg or gstreamer), something in the desktop pulls
+# iptables (or iptables-legacy), plasma-desktop depends on the emoji-font
+# virtual, and PipeWire can provide the JACK API. FFmpeg is KDE's
+# recommendation, nftables' iptables is Arch's default, and pipewire-jack is
+# the right JACK for a PipeWire desktop: pacman's default there is jack2, a
+# second sound server nothing starts.
+qt6-multimedia-ffmpeg
+iptables
+noto-fonts-emoji
+pipewire-jack
+
+# Audio: PipeWire as the server, WirePlumber as the session manager, and the
+# PulseAudio and ALSA compatibility layers every desktop application expects.
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+
+# Graphics: Mesa and the two hardware Vulkan drivers. A VM has no hardware
+# Vulkan device and falls back to Mesa's llvmpipe/lavapipe; real AMD and Intel
+# machines use these.
+mesa
+vulkan-radeon
+vulkan-intel
+
+# Fonts: a Latin Noto set plus DejaVu; Plasma pulls the emoji font through
+# plasma-desktop. CJK is deliberately not here (noto-fonts-cjk is ~300 MB);
+# `pacman -S noto-fonts-cjk` adds it.
+noto-fonts
+ttf-dejavu
+
+# Network management. plasma-nm above is only the front end: the client role
+# runs NetworkManager (lib/desktop.sh switches the target off systemd-networkd,
+# which the server keeps), which is what a laptop's wifi, VPNs and the applet
+# all need.
+networkmanager
+xdg-utils
+
+# The branding unit's package belongs here as one more line, after it exists on
+# main: `otter-branding`. It is absent today on purpose - the installer resolves
+# this list against the repos, so a package that does not exist would fail
+# every ISO build.
