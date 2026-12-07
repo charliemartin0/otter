@@ -79,8 +79,23 @@ class Session:
         return login(self.vm, serial, self.evidence, self.password, self.user)
 
 
+WIZARD = r"(?:Pair this machine with Capy now\? |Install the essentials now\? )"
+
+
 def login(vm, serial, run, password, user="otter", timeout=900):
-    m = serial.expect(rf"{re.escape(vm.hostname)} login: |" + console.SH, timeout)
+    """Reach a logged-in shell, declining whatever first boot asks on the way.
+
+    A fresh install runs the first-boot wizard on the serial console before the
+    login prompt, so a test that only looked for `login:` would sit through it.
+    Declining both questions leaves pairing and the apps for the scenario.
+    """
+    for _ in range(4):
+        m = serial.expect(rf"(?:{re.escape(vm.hostname)} login: |{console.SH}|{WIZARD})", timeout)
+        if m.group(0).endswith(b"? "):
+            serial.note(f"first boot asked {m.group(0).decode().strip()!r}; answering no")
+            serial.send("n")
+            continue
+        break
     if m.group(0).endswith(b"login: "):
         serial.send(user)
         serial.expect(console.PASSWORD, 60)

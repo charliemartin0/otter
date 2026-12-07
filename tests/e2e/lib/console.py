@@ -114,6 +114,11 @@ class Serial:
         self.fh.write(b"\n[[driver sends ^C]]\n")
         self._write(b"\x03")
 
+    def eof(self):
+        """Ctrl-D: end the program waiting on this console without killing it."""
+        self.fh.write(b"\n[[driver sends ^D]]\n")
+        self._write(b"\x04")
+
     def send(self, line, secret=False, eol="\n"):
         self.fh.write(b"\n[[driver sends hidden input]]\n" if secret
                       else ("\n[[driver sends]] " + line.replace("\n", "\\n") + "\n").encode())

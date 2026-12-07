@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
 # otter-installer - install otter from the live ISO.
 #
-# One disk, UEFI + systemd-boot, one ext4 root, DHCP via systemd-networkd, a
-# Tailscale join, this machine's role in /etc/otter/host.conf, and - for the
-# server role - the generic agent layer and the holt package in the order
-# pkg/otter-holt/README.md requires (design: docs/design/server-role.md).
+# Three questions - the disk, the role, the host name - and everything else is
+# derived: the admin account is `otter`, its password is generated, the tailnet
+# is not joined here (pairing and `otter-client join` own that), and no package
+# is ever chosen at a prompt.
+#
+# Five named phases - partition, base, packages, configure, bootloader - and a
+# done screen that says what happens next. Each finished phase is recorded on
+# the target disk (/.otter-install-state), so a failure is resumed rather than
+# restarted: boot the ISO again and run `otter-installer --resume`.
+#
+# UEFI and BIOS both install: systemd-boot on an EFI system partition, or GRUB
+# on a BIOS boot partition, chosen from the mode the firmware actually booted
+# (lib/target.sh). One disk, no dual-boot, no LVM, no encryption.
 #
 # Reached from the live console: /root/.bash_profile runs it on tty1 and on the
 # serial console, so a headless machine reaches it too. Exiting it leaves a
@@ -19,6 +28,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 # shellcheck source=/dev/null
 . "$libdir/common.sh"
 # shellcheck source=/dev/null
+. "$libdir/state.sh"
+# shellcheck source=/dev/null
 . "$libdir/target.sh"
 # shellcheck source=/dev/null
 . "$libdir/role.sh"
@@ -27,32 +38,71 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 
 LOCK=$RUN_DIR/installer.lock
 PIDFILE=$RUN_DIR/installer.pid
-PHASE=$RUN_DIR/installer.phase
+PHASE_FILE=$RUN_DIR/installer.phase
 
 TAKEOVER=0
+AUTO=0
+RESUME=0
+FORCE=0
+NO_REBOOT=0
+ONLY_PHASE=
+
 DISK=
-HOSTNAME=otter
 ROLE=
-ADMIN_USER=
-ADMIN_PASSWORD=
-SSH_KEY_FILE=
-TS_AUTH_KEY=
+HOSTNAME=
 TS_NAME=
-TS_TAGGED=no
-TS_JOINED=no
-LIVE_OTTER_MOUNTS=0
+TS_TAGGED=
+DISK_ARG=
+ROLE_ARG=
+HOSTNAME_ARG=
+ADMIN_USER_ARG=
+ADMIN_USER=${OTTER_ADMIN_USER:-otter}
+ADMIN_PASSWORD=${OTTER_ADMIN_PASSWORD:-}
+SSH_KEY_FILE=
+
+FW=
+CURRENT_FW=
+CURRENT_PHASE=
+WROTE_DISK=0
+DISK_DESCRIPTION=
+declare -A PHASE_SECONDS=()
 
 usage() {
     cat <<EOF
-usage: $prog [--takeover]
+usage: $prog [--auto] [--resume] [--phase NAME] [--disk DEV] [--role ROLE]
+         [--hostname NAME] [options]
 
-Installs otter onto one disk from the live ISO. It asks for the disk, the host
-name, the role (server or client), the admin account and the Tailscale
-credentials, then installs and reboots.
+Installs otter onto one disk from the live ISO. On the default path it asks
+three things - the disk, the role (server or client) and the host name - and
+every answer has a default Enter accepts. It installs in five recorded phases
+(partition, base, packages, configure, bootloader) and ends on a screen that
+says what the machine does next.
 
-  --takeover   take over from an installer already running on another console
-               (refused once that one has started writing the disk)
-  -h, --help   this text
+  --auto              install without a console, taking the same defaults on
+                      the same code path (the first disk, role server, host
+                      name otter). Combine with --disk/--role/--hostname.
+  --resume            continue an interrupted install found on a disk instead
+                      of wiping it. Re-running the ISO against the same disk
+                      does this by itself; a finished install is reported, not
+                      overwritten.
+  --phase NAME        re-run one phase of an existing install (partition,
+                      base, packages, configure, bootloader). Mostly for a
+                      repair; phases are idempotent.
+  --disk DEV          the disk to install to, instead of asking (/dev/vda).
+  --role ROLE         server or client, instead of asking.
+  --hostname NAME     the machine's name, instead of asking.
+  --admin-user NAME   the human account (default: otter).
+  --admin-password V  its initial password. Default: one is generated and shown
+                      once at the end; OTTER_ADMIN_PASSWORD is the safer way to
+                      pass it (argv is visible to ps).
+  --ssh-key FILE      a public key for the admin account; password
+                      authentication over SSH is then refused.
+  --force             install again from scratch, even when the disk already
+                      carries a finished otter install.
+  --no-reboot         stay in the live shell when the install finishes.
+  --takeover          take over from an installer already running on another
+                      console (refused once that one has started writing).
+  -h, --help          this text
 
 The escape hatch: exit this program (Ctrl-D answers the question it is on) and
 the console is a plain root shell on the live ISO; run $prog again from there.
@@ -65,7 +115,8 @@ require_root() {
 
 require_tools() {
     local tool missing=()
-    for tool in sgdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab blkid lsblk jq tee; do
+    for tool in sgdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab blkid lsblk \
+        findmnt jq tee openssl; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     ((${#missing[@]} == 0)) ||
@@ -87,7 +138,7 @@ acquire_lock() {
     local other other_tty phase
     other=$(cat "$PIDFILE" 2>/dev/null || true)
     other_tty=$(ps -o tty= -p "${other:-0}" 2>/dev/null | tr -d ' ' || true)
-    phase=$(cat "$PHASE" 2>/dev/null || true)
+    phase=$(cat "$PHASE_FILE" 2>/dev/null || true)
 
     if (( TAKEOVER != 1 )); then
         say "otter-installer: another installer is already running on another console"
@@ -102,8 +153,8 @@ acquire_lock() {
     fi
 
     case $phase in
-        writing* | installing*)
-            die "refusing to take over: the other installer (pid ${other:-?}) is already $phase.
+        partition* | base* | packages* | configure* | bootloader*)
+            die "refusing to take over: the other installer (pid ${other:-?}) is already in phase $phase.
     Do not interrupt it. If it has really hung, reboot the live ISO."
             ;;
     esac
@@ -134,92 +185,148 @@ acquire_lock() {
 }
 
 set_phase() {
-    printf '%s\n' "$*" >"$PHASE"
+    printf '%s\n' "$*" >"$PHASE_FILE"
 }
 
 on_exit() {
     local rc=$?
     ts_stop
     cleanup_live_mounts
+
+    if (( rc != 0 )) && [[ -n $CURRENT_PHASE ]] && mountpoint -q "$TARGET"; then
+        FAILED_PHASE=$CURRENT_PHASE
+        state_save 2>/dev/null || true
+    fi
+
     # Only the instance that owns the lock clears the lock's bookkeeping: a
     # console that merely asked and was told "another installer is running"
     # must not delete the pidfile the real installer is using.
     if [[ -r $PIDFILE && $(<"$PIDFILE") == "$$" ]]; then
-        rm -f -- "$PIDFILE" "$PHASE"
+        rm -f -- "$PIDFILE" "$PHASE_FILE"
     fi
+
     if (( rc != 0 )); then
-        printf '\n%s: the install did not finish (exit %d).\n' "$prog" "$rc" >&2
-        printf 'Nothing was left running on the live system; the disk state is whatever the last step wrote.\n' >&2
-        printf 'The live ISO is still here: %s\n' "$RUN_DIR/tailscaled.log" >&2
+        printf '\n%s: the install stopped' "$prog" >&2
+        if [[ -n $CURRENT_PHASE ]]; then
+            printf " in phase '%s'" "$CURRENT_PHASE" >&2
+        fi
+        printf ' (exit %d).\n' "$rc" >&2
+        if (( WROTE_DISK )); then
+            printf 'The disk keeps everything the finished phases wrote; nothing else was changed.\n' >&2
+            printf 'Fix the cause, then continue from here with:  %s --resume\n' "$prog" >&2
+            printf '(No reboot is needed: the live environment is still here.)\n' >&2
+        else
+            printf 'Nothing was changed on any disk.\n' >&2
+        fi
     fi
     return $rc
 }
 
+# ---------------------------------------------------------------------------
+# The three questions. Every one has a default Enter accepts, and each is
+# skipped when the matching flag answered it already, which is what --auto and
+# a script use: the answers come from somewhere else, the code below does not.
+
+disk_in_list() {
+    list_target_disks | cut -d'|' -f1 | grep -qxF -- "$1"
+}
+
+# validate_disk <dev> -> 0 when it is a whole disk this installer may erase
+validate_disk() {
+    local dev=$1 problem=
+    if [[ $dev != /dev/* || ! -b $dev ]]; then
+        problem="is not a block device"
+    elif ! disk_in_list "$dev"; then
+        problem="is not a whole disk this installer can see (a partition, or the live medium?)"
+    elif disk_is_busy "$dev"; then
+        problem="is mounted; refusing to touch it"
+    fi
+    [[ -z $problem ]] && return 0
+    warn "'$dev' $problem"
+    return 1
+}
+
 choose_disk() {
-    local -a paths=()
-    local path size model pick p known
-    step "Target disk"
-    say "  This disk will be erased: GPT, a 1 GiB EFI system partition, one ext4 root."
-    say ""
+    local -a paths=() sizes=() models=()
+    local path size model i answer
+
     while IFS='|' read -r path size model; do
         paths+=("$path")
-        printf '  %d) %-10s %6s  %s\n' "${#paths[@]}" "$path" "$size" "$model" >&2
+        sizes+=("$size")
+        models+=("$model")
     done < <(list_target_disks)
 
-    if ((${#paths[@]} == 0)); then
+    step "Target disk"
+    ((${#paths[@]})) ||
         die "no whole disk found to install to (is one attached?)
     lsblk reports:
 $(lsblk -o NAME,SIZE,TYPE,MODEL 2>&1 | sed 's/^/      /')"
-    fi
+
+    say "  Everything on the disk you choose is erased: the partition table, any"
+    say "  other operating system, every file on it. There is no undo."
+    say ""
+    for i in "${!paths[@]}"; do
+        printf '  %d) %-10s %6s  %s\n' "$((i + 1))" "${paths[$i]}" "${sizes[$i]}" "${models[$i]}"
+    done
     say ""
 
+    if [[ -n $DISK_ARG ]]; then
+        validate_disk "$DISK_ARG" || die "the --disk value is unusable: nothing was changed"
+        DISK=$DISK_ARG
+        i=$(printf '%s\n' "${paths[@]}" | grep -nxF -- "$DISK" | cut -d: -f1 || true)
+        DISK_DESCRIPTION="$(sizes[i - 1]), ${models[i - 1]}"
+        info "disk: $DISK (--disk)"
+        return
+    fi
+
+    if (( AUTO )); then
+        DISK=${paths[0]}
+        validate_disk "$DISK" || die "the first disk is not installable: nothing was changed"
+        DISK_DESCRIPTION="${sizes[0]}, ${models[0]}"
+        info "auto: disk $DISK (the first of ${#paths[@]})"
+        return
+    fi
+
     while :; do
-        ask "Disk (number or /dev/...)" "${paths[0]}"
-        pick=$REPLY
-        if [[ $pick =~ ^[0-9]+$ ]] && ((pick >= 1 && pick <= ${#paths[@]})); then
-            DISK=${paths[pick - 1]}
+        ask "Disk (number, or /dev/...; Enter for 1)" 1
+        answer=$REPLY
+        if [[ $answer =~ ^[0-9]+$ ]]; then
+            if ((answer < 1 || answer > ${#paths[@]})); then
+                warn "pick a number from 1 to ${#paths[@]}"
+                continue
+            fi
+            DISK=${paths[answer - 1]}
+            DISK_DESCRIPTION="${sizes[answer - 1]}, ${models[answer - 1]}"
         else
-            DISK=$pick
-        fi
-        [[ $DISK == /dev/* && -b $DISK ]] || {
-            warn "'$DISK' is not a block device"
-            continue
-        }
-        known=0
-        for p in "${paths[@]}"; do [[ $p == "$DISK" ]] && known=1; done
-        ((known)) || {
-            warn "$DISK is not in the list above (a partition, or the live medium?)"
-            continue
-        }
-        if disk_is_busy "$DISK"; then
-            warn "$DISK (or one of its partitions) is mounted; refusing to touch it"
-            continue
+            validate_disk "$answer" || continue
+            DISK=$answer
+            DISK_DESCRIPTION=$(lsblk -dnro SIZE,MODEL "$DISK")
         fi
         break
     done
-
-    lsblk -o NAME,SIZE,TYPE,MOUNTPOINT "$DISK" | sed 's/^/  /'
-    ask_word "Type ERASE to wipe $DISK" ERASE ||
-        die "not confirmed: nothing was changed"
 }
 
-ask_questions() {
-    local answer
-
-    step "Host name"
-    say "  This is the machine's name: /etc/hostname, and the name Tailscale gives"
-    say "  it on the tailnet (MagicDNS). No address is ever configured anywhere."
-    while :; do
-        ask "Host name" "$HOSTNAME"
-        answer=$REPLY
-        validate_hostname "$answer" && break
-        warn "'$answer' is not a valid host name"
-    done
-    HOSTNAME=$answer
-
+choose_role() {
     step "Role"
     say "  server  the always-on machine that hosts a Capy worker (holt + a kit)"
     say "  client  a machine that finds servers by tailnet identity and SSHes to them"
+    say ""
+
+    if [[ -n $ROLE_ARG ]]; then
+        case $ROLE_ARG in
+            server | client) ROLE=$ROLE_ARG ;;
+            *) die "the --role value must be 'server' or 'client'" ;;
+        esac
+        info "role: $ROLE (--role)"
+        return
+    fi
+    if (( AUTO )); then
+        ROLE=server
+        info "auto: role server"
+        return
+    fi
+
+    local answer
     while :; do
         ask "Role (server or client)" server
         answer=$REPLY
@@ -229,233 +336,427 @@ ask_questions() {
         esac
     done
     info "role: $ROLE, tailnet tag: $(role_tag "$ROLE")"
+}
 
-    step "Admin account"
-    say "  The human account: sudo, SSH, the console. Root's password stays locked."
-    if [[ $ROLE == server ]]; then
-        say "  The agent account otter-agent takes uid 1000 first; this one gets uid >= 1001."
+choose_hostname() {
+    local default answer
+    default=$(default_hostname_for "$ROLE")
+
+    step "Host name"
+    say "  /etc/hostname, and the name this machine gets on the tailnet (MagicDNS)."
+    say "  No address is configured anywhere."
+    say ""
+
+    if [[ -n $HOSTNAME_ARG ]]; then
+        validate_hostname "$HOSTNAME_ARG" || die "'$HOSTNAME_ARG' is not a valid host name"
+        HOSTNAME=$HOSTNAME_ARG
+        info "host name: $HOSTNAME (--hostname)"
+        return
     fi
+    if (( AUTO )); then
+        HOSTNAME=$default
+        info "auto: host name $HOSTNAME"
+        return
+    fi
+
     while :; do
-        ask "Admin user name" otter
+        ask "Host name" "$default"
         answer=$REPLY
-        validate_username "$answer" && break
-        warn "'$answer' is not usable here (lower-case, no 'root', no 'otter-agent')"
+        validate_hostname "$answer" && break
+        warn "'$answer' is not a valid host name"
     done
-    ADMIN_USER=$answer
+    HOSTNAME=$answer
+}
 
-    local first second
-    while :; do
-        ask_secret "Password for $ADMIN_USER: "
-        first=$REPLY
-        [[ ${#first} -ge 8 ]] || {
-            warn "at least 8 characters"
-            continue
-        }
-        ask_secret "Repeat password: "
-        second=$REPLY
-        [[ $first == "$second" ]] || {
-            warn "the passwords do not match"
-            continue
-        }
-        break
-    done
-    ADMIN_PASSWORD=$first
-
+show_plan() {
+    step "Plan"
+    printf '  %-12s %s\n' "disk" "$DISK${DISK_DESCRIPTION:+ ($DISK_DESCRIPTION)}, erased completely"
+    printf '  %-12s %s\n' "firmware" "$(firmware_summary "$FW")"
+    printf '  %-12s %s\n' "role" "$ROLE, tag $(role_tag "$ROLE")"
+    printf '  %-12s %s\n' "host name" "$HOSTNAME"
+    printf '  %-12s %s\n' "admin" "$ADMIN_USER (password generated; --admin-password overrides)"
+    [[ -n $SSH_KEY_FILE ]] && printf '  %-12s %s\n' "ssh key" "$SSH_KEY_FILE, password auth refused"
+    printf '  %-12s %s\n' "phases" "${PHASES[*]}"
     say ""
-    say "  Optional: an SSH public key for $ADMIN_USER. With one, sshd refuses"
-    say "  passwords; without one it accepts them (key auth is the better answer)."
-    ask "SSH public key (Enter to skip)" ""
-    answer=$REPLY
-    if [[ -n $answer ]]; then
-        [[ $answer =~ ^(ssh-|ecdsa-|sk-ssh) ]] ||
-            die "that does not look like an SSH public key (it should start with ssh-ed25519, ssh-rsa, ...)"
-        SSH_KEY_FILE=$RUN_DIR/ssh-key.pub
-        umask 077
-        printf '%s\n' "$answer" >"$SSH_KEY_FILE"
-    fi
-
-    step "Tailscale"
-    if [[ -n ${TAILSCALE_AUTHKEY:-} ]]; then
-        TS_AUTH_KEY=$TAILSCALE_AUTHKEY
-        info "using the auth key from the environment (TAILSCALE_AUTHKEY)"
-        info "it is used once by tailscaled and never written to any config file"
-    else
-        say "  Join the tailnet now. Paste an auth key (hidden input, used once, never"
-        say "  written to /etc/otter or anywhere else), or press Enter and Tailscale"
-        say "  prints a login URL to open on any device with a browser."
-        ask_secret "Auth key (hidden; Enter for a URL): "
-        TS_AUTH_KEY=$REPLY
+    if (( ! AUTO )); then
+        say "  Starting in 5 seconds: Ctrl-C now stops before the disk is touched."
+        sleep 5
     fi
 }
 
-summary_and_confirm() {
-    local ssh_text tailnet_text
-    if [[ -n $SSH_KEY_FILE ]]; then
-        ssh_text="public key supplied, passwords refused"
-    else
-        ssh_text="password auth"
-    fi
-    if [[ -n $TS_AUTH_KEY ]]; then
-        tailnet_text="$(role_tag "$ROLE") (auth key)"
-    else
-        tailnet_text="$(role_tag "$ROLE") (browser login)"
-    fi
-
-    step "Ready to install"
-    printf '  %-14s %s\n' "disk" "$DISK (all of it, erased)"
-    printf '  %-14s %s\n' "host name" "$HOSTNAME"
-    printf '  %-14s %s\n' "role" "$ROLE"
-    printf '  %-14s %s\n' "admin" "$ADMIN_USER"
-    printf '  %-14s %s\n' "ssh" "$ssh_text"
-    printf '  %-14s %s\n' "tailnet" "$tailnet_text"
-    printf '  %-14s %s\n' "boot" "UEFI, systemd-boot, ext4 root on ${DISK}2"
-    say ""
-    ask_yn "Install otter and erase $DISK?" n || die "not confirmed: nothing was changed"
+read_ssh_key() {
+    local path=$1
+    [[ -f $path ]] || die "the --ssh-key file '$path' does not exist"
+    grep -qE '^(ssh-|ecdsa-|sk-ssh)' "$path" ||
+        die "'$path' does not look like an SSH public key (it should start with ssh-ed25519, ssh-rsa, ...)"
+    install -d -m 0700 "$RUN_DIR"
+    SSH_KEY_FILE=$RUN_DIR/ssh-key.pub
+    umask 077
+    awk '/^(ssh-|ecdsa-|sk-ssh)/ { print; exit }' "$path" >"$SSH_KEY_FILE"
 }
 
-# A failed join has to be visible and has to stop the install unless the person
-# at the console says otherwise: a machine that silently believes it is on the
-# tailnet is exactly the failure this acceptance item exists to prevent.
-join_with_continuation() {
-    local role=$1
-    TS_JOINED=no
-    if join_tailnet "$role" "$HOSTNAME"; then
-        TS_JOINED=yes
-        return 0
+# ---------------------------------------------------------------------------
+# The phases.
+
+human_seconds() {
+    local s=$1
+    if ((s < 60)); then
+        printf '%ss' "$s"
+    else
+        printf '%sm %ss' "$((s / 60))" "$((s % 60))"
     fi
-    say ""
-    warn "the machine is installed but is NOT on the tailnet"
-    if ask_yn "Continue the install without a tailnet join? (join later with 'sudo tailscale up')" n; then
-        warn "continuing without the tailnet; /etc/otter/host.conf records OTTER_TAILSCALE_JOINED=no"
-        TS_TAGGED=no
-        TS_NAME=$HOSTNAME
-        return 0
-    fi
-    die "stopped after the Tailscale failure: the disk is installed up to this point, nothing else was changed"
 }
 
-install_system() {
-    set_phase writing
-    step "Partitioning and formatting $DISK"
-    partition_disk "$DISK"
-    format_and_mount "$DISK"
-    lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT "$DISK" | sed 's/^/  /'
+phase_title() {
+    case $1 in
+        partition) printf 'the partition table and the filesystems' ;;
+        base) printf 'the base system and its package sources' ;;
+        packages) printf 'the role packages' ;;
+        configure) printf "accounts, services and this host's identity" ;;
+        bootloader) printf 'the kernel, the initramfs and the loader' ;;
+        done) printf 'the summary' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
 
-    set_phase installing-packages
-    step "Installing the base system"
+phase_partition() {
+    WROTE_DISK=1
+    say "  $DISK: $(firmware_summary "$FW")"
+    partition_disk "$DISK" "$FW"
+    format_and_mount "$DISK" "$FW"
+    INSTALL_STARTED=${INSTALL_STARTED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+    state_save || die "cannot record the install plan on $DISK: a resume would have nothing to read"
+    lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "$DISK" | sed 's/^/  /'
+}
+
+phase_base() {
     refresh_live_db
-    pacstrap_base
+    pacstrap_base "$FW"
+    install_pacman_sources
+}
 
-    step "Configuring the installed system"
-    ROOT_UUID=$(configure_base "$HOSTNAME")
-    install_bootloader "$ROOT_UUID"
-    in_target_sh 'systemctl enable tailscaled.service >/dev/null'
-    info "tailscaled: enabled (its state directory is filled by the join below)"
+phase_packages() {
+    if [[ $ROLE == server ]]; then
+        server_install_holt
+    else
+        install_client_desktop_packages
+        client_install_packages
+    fi
+}
 
-    set_phase configuring
+phase_configure() {
+    local password password_auth=no
+    [[ -n $SSH_KEY_FILE ]] || password_auth=yes
+
+    configure_base "$HOSTNAME"
+
+    # Recorded on the target rather than in the state file: a resume that
+    # repeats this phase sets the same password instead of inventing another.
+    password=$(record_initial_password)
+
     if [[ $ROLE == server ]]; then
         # The order this must not change: the agent user takes uid 1000 before
-        # the admin account exists.
-        step "Server role, step 1/7: the agent layer"
+        # the admin account exists (design D1).
         create_agent_user
-        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1001 "$SSH_KEY_FILE"
+        create_admin_user "$ADMIN_USER" "$password" 1001 "$SSH_KEY_FILE"
         create_kit_dirs
-        configure_sshd "$([[ -n $SSH_KEY_FILE ]] && echo no || echo yes)"
+        configure_sshd "$password_auth"
         server_multi_user
-
-        server_install_holt
-        set_phase joining-tailnet
-        step "Tailscale"
-        join_with_continuation server
-    else
-        # The desktop goes in before the tailnet join: the largest step happens
-        # while nothing else depends on a working join, and the join's own
-        # failure path stays the last thing that can stop the install.
-        set_phase installing-desktop
-        step "Client role, step 1/3: the KDE Plasma desktop"
-        install_client_desktop
-        create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1000 "$SSH_KEY_FILE"
-        set_phase joining-tailnet
-        step "Client role, step 2/3: the tailnet"
-        join_with_continuation client
-    fi
-
-    write_host_conf "$ROLE" "$HOSTNAME" "$TS_NAME" "$TS_TAGGED" "$ADMIN_USER"
-
-    if [[ $ROLE == server ]]; then
-        step "Server role, step 4/7: the kit image"
         server_build_image
         server_enable_holt
         server_motd
-        # host.conf is step 7 and was written above; nothing here changes it.
     else
-        step "Client role, step 3/3: discovery, SSH, and Capy's client"
-        client_install
+        create_admin_user "$ADMIN_USER" "$password" 1000 "$SSH_KEY_FILE"
+        configure_client_desktop
+        assert_client_desktop
+        client_assert_install
         client_motd
-        client_next_steps
     fi
+
+    join_if_scripted
+    write_host_conf "$ROLE" "$HOSTNAME" "${TS_NAME:-$HOSTNAME}" "${TS_TAGGED:-no}" "$ADMIN_USER"
 }
 
-finish() {
-    set_phase installed
-    step "Installed"
-    say "  disk        $DISK"
-    say "  host name   $HOSTNAME"
+phase_bootloader() {
+    local uuid
+    uuid=$(blkid -s UUID -o value "$(part_path "$DISK" 2)")
+    [[ -n $uuid ]] || die "cannot read the root filesystem's UUID on $DISK"
+
+    install_kernel
+    if [[ $FW == uefi ]]; then
+        install_boot_uefi "$uuid" "$DISK"
+    else
+        install_boot_bios "$uuid" "$DISK"
+    fi
+    assert_boot "$FW"
+}
+
+phase_done() {
+    # Recorded before the screen, not after it: this phase ends in a reboot, so
+    # nothing after the screen runs. A `done` left unrecorded is a disk the
+    # next boot from the ISO would treat as unfinished.
+    phase_mark_done 'done'
+    state_save || warn "cannot update the state file: the next boot from the ISO may not see this install as finished"
+    next_steps_screen
+    maybe_reboot
+}
+
+run_phase() {
+    case $1 in
+        partition) phase_partition ;;
+        base) phase_base ;;
+        packages) phase_packages ;;
+        configure) phase_configure ;;
+        bootloader) phase_bootloader ;;
+        done) phase_done ;;
+        *) die "internal: no phase called '$1'" ;;
+    esac
+}
+
+run_phases() {
+    local phase idx start secs
+    for phase in "${PHASES[@]}"; do
+        if [[ -n $ONLY_PHASE && $phase != "$ONLY_PHASE" ]]; then
+            continue
+        fi
+        if [[ -z $ONLY_PHASE ]] && phase_is_done "$phase"; then
+            say "  skip $phase: already finished on this disk"
+            continue
+        fi
+
+        CURRENT_PHASE=$phase
+        idx=$(phase_index "$phase")
+        set_phase "$phase"
+        step "[$idx/${#PHASES[@]}] $phase - $(phase_title "$phase")"
+        start=$(date +%s)
+        run_phase "$phase"
+        secs=$(($(date +%s) - start))
+        PHASE_SECONDS[$phase]=$secs
+        phase_mark_done "$phase"
+        CURRENT_PHASE=
+        info "phase $phase finished in $(human_seconds "$secs")"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Screens.
+
+next_steps_screen() {
+    local phase pw=
+    if [[ -s $(initial_password_file) ]]; then
+        pw=$(<"$(initial_password_file)")
+    fi
+
+    say ""
     say "  role        $ROLE"
-    say "  tailnet     $TS_NAME ($(role_tag "$ROLE"))"
-    say "  config      /etc/otter/host.conf on the installed machine"
+    say "  host name   $HOSTNAME"
+    say "  disk        $DISK"
+    say "  firmware    $(firmware_summary "$FW")"
+    say "  admin       $ADMIN_USER"
+    if [[ -n $pw ]]; then
+        say ""
+        say "  Initial password:"
+        say "    $pw"
+        say ""
+        say "  Write it down. It is also at /root/otter-initial-password on the"
+        say "  installed machine (root only); change it there with 'passwd'."
+    fi
     say ""
-    if [[ $ROLE == server ]]; then
-        say "  Nothing is paired yet, and this install is finished. The first boot"
-        say "  of the installed machine runs otter-first-boot at its console: it"
-        say "  pairs this machine with Capy (a QR code, a link and a code that a"
-        say "  person approves in the app) and then offers the essentials from the"
-        say "  app picker. Both can be skipped; neither can break the install."
-        say ""
-        say "  Pairing later, or again:  sudo otter-pair"
-        say "  The whole wizard again:   sudo otter-first-boot --redo"
-        say ""
-        say "  After you log in, as $ADMIN_USER:"
-    else
-        say "  Check it after the reboot, as $ADMIN_USER:"
-    fi
-    say "    cat /etc/otter/host.conf"
-    if [[ $ROLE == client ]]; then
-        # The client role runs NetworkManager; systemd-networkd is disabled there.
-        say "    systemctl status NetworkManager tailscaled"
-    else
-        say "    systemctl status systemd-networkd tailscaled"
-    fi
-    say "    tailscale status"
-    if [[ $ROLE == server ]]; then
-        say "    systemctl status holt     (inactive: parked until the kit is paired)"
-        say "    sudo otter-raft add-client   (add a second machine: it runs the printed line)"
-        say "    sudo otter-secret list       (the credentials this machine keeps; never a value)"
-    else
-        say "    otter-client find; otter-client doctor"
-    fi
+    say "  phases:"
+    for phase in "${PHASES[@]}"; do
+        if [[ -n ${PHASE_SECONDS[$phase]:-} ]]; then
+            printf '    %-12s %s\n' "$phase" "$(human_seconds "${PHASE_SECONDS[$phase]}")"
+        elif phase_is_done "$phase"; then
+            printf '    %-12s %s\n' "$phase" "already finished on this disk"
+        else
+            printf '    %-12s %s\n' "$phase" "NOT finished"
+        fi
+    done
     say ""
 
-    if ask_yn "Reboot into the installed system now?" y; then
-        sync
-        umount -R -- "$TARGET" 2>/dev/null || true
-        rm -f -- "$PIDFILE" "$PHASE"
-        reboot
-        sleep 60
+    if [[ $ROLE == server ]]; then
+        say "  This machine boots as a server. Its first boot runs a short wizard at"
+        say "  this console: it pairs the machine with Capy (a QR code and a code you"
+        say "  approve in the app) and then offers the essentials from the app picker."
+        say "  Both steps can be skipped; neither can break the machine. Log in as"
+        say "  $ADMIN_USER when the wizard is done."
+        say ""
+        say "  The one command, if the wizard does not run by itself:"
+        say "    sudo otter-first-boot --redo"
+        say ""
+        say "  Then, on this machine:"
+        say "    sudo tailscale up --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE") --ssh"
+        say "    sudo otter-raft add-client     (the second machine runs the line it prints)"
+        say "    sudo otter-secret list         (the credentials this machine keeps; never a value)"
+        say "    sudo otter-holt doctor"
     else
-        say "The target is still mounted at $TARGET. Run 'reboot' when you are ready."
+        say "  This machine boots to the KDE Plasma login screen. Log in as $ADMIN_USER"
+        say "  with the password above, open Konsole and run the one command - the key"
+        say "  comes from the server, whose 'sudo otter-raft add-client' prints the whole"
+        say "  line:"
+        say ""
+        say "    sudo otter-client join <key>"
+        say ""
+        say "  Then:"
+        say "    otter-client find      servers carrying $(role_tag server)"
+        say "    otter-client ssh       a session on one of them"
+        say "    otter-client doctor"
     fi
+    say ""
 }
 
-main() {
+maybe_reboot() {
+    local cancelled=0
+    if (( NO_REBOOT )); then
+        say "  --no-reboot: the finished system is mounted at $TARGET."
+        return 0
+    fi
+    if (( AUTO )); then
+        say "  Rebooting now."
+        sleep 2
+        do_reboot
+    fi
+    say "  Rebooting in 30 seconds. Ctrl-C stays in this live shell; the disk is"
+    say "  finished either way."
+    # sleep, not `read -t`: a timed read on the serial console did not return
+    # its timeout in a VM, which left the installer holding the console for as
+    # long as nobody typed (measured 2026-12-07).
+    if [[ -t 0 ]]; then
+        trap 'cancelled=1' INT
+        sleep 30 || true
+        trap - INT
+    fi
+    if (( cancelled )); then
+        say ""
+        say "  Staying in the live shell. Reboot when you are ready."
+        return 0
+    fi
+    do_reboot
+}
+
+do_reboot() {
+    sync
+    umount -R -- "$TARGET" 2>/dev/null || true
+    rm -f -- "$PIDFILE" "$PHASE_FILE"
+    reboot
+    sleep 60
+}
+
+already_installed_screen() {
+    step "Already installed"
+    say "  This disk already carries a finished otter install:"
+    printf '  %-12s %s\n' "disk" "$DISK"
+    printf '  %-12s %s\n' "firmware" "$(firmware_summary "$FW")"
+    printf '  %-12s %s\n' "role" "$ROLE"
+    printf '  %-12s %s\n' "host name" "$HOSTNAME"
+    printf '  %-12s %s\n' "finished" "$(sed -n 's/^updated=//p' "$(state_path)")"
+    say ""
+    say "  Nothing was changed. Boot the installed machine, or install again from"
+    say "  scratch (wiping it) with:"
+    say ""
+    say "    $prog --force"
+    say ""
+}
+
+resume_screen() {
+    local next
+    next=$(phase_next)
+    step "Resuming"
+    say "  An install is already started on $DISK, so nothing is wiped."
+    printf '  %-12s %s\n' "firmware" "$(firmware_summary "$FW")"
+    printf '  %-12s %s\n' "role" "$ROLE"
+    printf '  %-12s %s\n' "host name" "$HOSTNAME"
+    printf '  %-12s %s\n' "admin" "$ADMIN_USER"
+    printf '  %-12s %s\n' "finished" "${COMPLETED[*]:-nothing}"
+    if [[ -n $FAILED_PHASE ]]; then
+        printf '  %-12s %s\n' "failed" "$FAILED_PHASE"
+    fi
+    printf '  %-12s %s\n' "continues" "${next:-nothing (every phase is finished)}"
+    say ""
+}
+
+# ---------------------------------------------------------------------------
+# Finding what is already on a disk.
+
+# probe_install -> 0 when a disk in scope carries an otter install with a state
+# file; $TARGET is then mounted and the state loaded.
+probe_install() {
+    local -a disks=()
+    local disk
+    if [[ -n $DISK_ARG ]]; then
+        disks=("$DISK_ARG")
+    else
+        mapfile -t disks < <(list_target_disks | cut -d'|' -f1)
+    fi
+    for disk in "${disks[@]}"; do
+        if mount_existing_install "$disk"; then
+            DISK=$disk
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+
+parse_args() {
     while (($#)); do
         case $1 in
+            --auto) AUTO=1 ;;
+            --resume) RESUME=1 ;;
+            --force) FORCE=1 ;;
+            --no-reboot) NO_REBOOT=1 ;;
             --takeover) TAKEOVER=1 ;;
+            --phase)
+                shift
+                ONLY_PHASE=${1:-}
+                [[ -n $ONLY_PHASE ]] || die "--phase needs a phase name (${WORK_PHASES[*]})"
+                phase_known "$ONLY_PHASE" || die "unknown phase '$ONLY_PHASE' (try ${PHASES[*]})"
+                RESUME=1
+                ;;
+            --disk)
+                shift
+                DISK_ARG=${1:-}
+                [[ -n $DISK_ARG ]] || die "--disk needs a device"
+                ;;
+            --role)
+                shift
+                ROLE_ARG=${1:-}
+                [[ -n $ROLE_ARG ]] || die "--role needs 'server' or 'client'"
+                ;;
+            --hostname)
+                shift
+                HOSTNAME_ARG=${1:-}
+                [[ -n $HOSTNAME_ARG ]] || die "--hostname needs a name"
+                ;;
+            --admin-user)
+                shift
+                ADMIN_USER_ARG=${1:-}
+                [[ -n $ADMIN_USER_ARG ]] || die "--admin-user needs a name"
+                ;;
+            --admin-password)
+                shift
+                ADMIN_PASSWORD=${1:-}
+                [[ -n $ADMIN_PASSWORD ]] || die "--admin-password needs a value"
+                ;;
+            --ssh-key)
+                shift
+                read_ssh_key "${1:-}"
+                ;;
             -h | --help) usage; exit 0 ;;
             *) die "unknown argument '$1' (try --help)" ;;
         esac
         shift
     done
+}
+
+main() {
+    parse_args "$@"
+
+    if (( ! AUTO )) && [[ ! -t 0 ]]; then
+        die "no console is attached, so there is nobody to answer the three questions.
+    Run '$prog --auto' for an unattended install (same defaults, same code path)."
+    fi
 
     trap on_exit EXIT
 
@@ -465,39 +766,80 @@ main() {
 
     say ""
     say "${B}Otter installer${N}"
-    say "Installs otter on one disk: UEFI boot with systemd-boot, one ext4 root,"
-    say "DHCP through systemd-networkd, Tailscale on the tailnet, and this"
-    say "machine's role in /etc/otter/host.conf."
+    say "Three questions - the disk, the role, the host name - then five phases"
+    say "and a summary:"
+    say "  ${PHASES[*]}"
+    say "UEFI and BIOS both install. It erases the disk it is told to and nothing"
+    say "else."
     say ""
-    say "It erases the disk it is told to and nothing else. Exiting this program"
-    say "(Ctrl-D, or 'q' where the question allows it) leaves a root shell on the"
-    say "live ISO, and $prog starts again from there."
 
-    step "Boot mode"
-    if [[ -d /sys/firmware/efi ]]; then
-        info "UEFI: systemd-boot goes on the disk's EFI system partition, mounted at /boot"
-    else
-        die "this ISO booted in BIOS/legacy mode; the v0.1 installer installs UEFI + systemd-boot only.
-    Reboot the ISO through its UEFI entry (in QEMU: attach the OVMF firmware) and run this again.
-    Nothing has been changed."
+    CURRENT_FW=$(firmware_mode)
+    FW=$CURRENT_FW
+
+    if probe_install; then
+        if [[ -n $ROLE_ARG && $ROLE_ARG != "$ROLE" ]]; then
+            die "the install found on $DISK was planned as role $ROLE, not $ROLE_ARG.
+    A resume continues that plan; use --force to start again from scratch."
+        fi
+        if [[ -n $HOSTNAME_ARG && $HOSTNAME_ARG != "$HOSTNAME" ]]; then
+            die "the install found on $DISK was planned for host name $HOSTNAME, not $HOSTNAME_ARG.
+    A resume continues that plan; use --force to start again from scratch."
+        fi
+        if [[ -n $ADMIN_USER_ARG && $ADMIN_USER_ARG != "$ADMIN_USER" ]]; then
+            die "the install found on $DISK created the admin account $ADMIN_USER, not $ADMIN_USER_ARG.
+    A resume continues that plan; use --force to start again from scratch."
+        fi
+        if [[ $FW != "$CURRENT_FW" ]]; then
+            die "the install on $DISK was made in $FW mode, and this console booted in $CURRENT_FW mode.
+    Firmware mode is fixed for an install: an EFI system partition is not a
+    BIOS boot setup. Reboot the ISO in $FW mode to finish it."
+        fi
+        if [[ -z $(phase_next) && -z $ONLY_PHASE ]] && (( ! FORCE )); then
+            already_installed_screen
+            umount -R -- "$TARGET" 2>/dev/null || true
+            exit 0
+        fi
+
+        if (( FORCE )); then
+            say "  --force: the install on $DISK is dropped and the disk is wiped again."
+            state_drop
+            umount -R -- "$TARGET" 2>/dev/null || true
+            FW=$CURRENT_FW
+            DISK=
+            COMPLETED=()
+            FAILED_PHASE=
+            INSTALL_STARTED=
+        else
+            # Everything the finished phases wrote is on this disk already: a
+            # later failure must not claim nothing was changed.
+            WROTE_DISK=1
+            resume_screen
+            run_phases
+            return 0
+        fi
+    elif (( RESUME )); then
+        die "no otter install was found on any disk, so there is nothing to resume.
+    An interrupted install leaves /.otter-install-state on its root filesystem;
+    none of the disks attached carries one. Run '$prog' to install."
     fi
 
-    step "Network"
-    ip -br address show scope global 2>/dev/null | sed 's/^/  /' || true
-    if network_ready; then
-        info "network: up (this is the DHCP bring-up the installed system repeats at boot)"
-    else
-        die "no default route or no working DNS.
-    The live environment brings up systemd-networkd with DHCP on the wired
-    interface. Check 'ip -br address', 'ip route' and 'resolvectl status'; a VM
-    needs its NAT/slirp interface up. Nothing has been changed."
-    fi
+    # A probe that found an otter root with no usable state file resets these;
+    # this run is a fresh install, so the firmware is this console's mode.
+    [[ -z $FW ]] && FW=$CURRENT_FW
 
-    choose_disk
-    ask_questions
-    summary_and_confirm
-    install_system
-    finish
+    if [[ -z $DISK ]]; then
+        choose_disk
+    fi
+    if [[ -z $ROLE ]]; then
+        choose_role
+    fi
+    if [[ -z $HOSTNAME ]]; then
+        choose_hostname
+    fi
+    [[ -n $ADMIN_USER_ARG ]] && ADMIN_USER=$ADMIN_USER_ARG
+    show_plan
+
+    run_phases
 }
 
 main "$@"
