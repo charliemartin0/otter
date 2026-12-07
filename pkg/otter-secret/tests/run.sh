@@ -5,7 +5,7 @@
 # no kit, no raft and no network - makepkg runs it through check() on every
 # build. What a stub cannot prove (that a real kit reloads the token, that
 # github.com answers 401, that systemd restarts holt) is proved in a VM; see
-# reports/AGEN-26.md.
+# reports/AGEN-29.md.
 set -uo pipefail
 # The suite never reads the terminal: `makepkg` check() hands it the invoking
 # terminal on stdin, and a stray prompt would hang the package build instead of
