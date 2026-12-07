@@ -164,6 +164,23 @@ place a step is written. `extends` composes a larger scenario from a smaller one
 (`revoke` is `join` plus a second client), so a case cannot drift into a copy of
 the flow that already ran. `make e2e-list` validates every file it lists.
 
+## The driver has tests
+
+The serial-console driver is the one part of the harness that no ISO build can
+exercise, and a lost secret in it used to look like a successful step until the
+installer never started (issue #67). `tests/e2e/test_console.py` runs a real
+bash on a pty behind a UNIX socket, the same shape a guest's console has, and
+asserts the protocol rather than a timer:
+
+```sh
+python3 tests/e2e/test_console.py -v
+```
+
+The tests fail if a secret is written before the guest printed its read prompt,
+if a secret arrives empty or truncated without an error, or if the value lands
+in the console transcript. CI builds the ISO and has no KVM, so this is the
+command to run before touching `lib/console.py`.
+
 ## CI does not run this
 
 GitHub's runners have no `/dev/kvm`, so the workflow in
