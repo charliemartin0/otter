@@ -6,3 +6,5 @@
 *.pkg.tar.zst
 pkg/*/pkg/
 pkg/*/src/
+__pycache__/
+*.pyc

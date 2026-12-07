@@ -1,0 +1,76 @@
+name = "revoke"
+summary = "two clients join; one is revoked and is gone, and the other still reaches the server as itself"
+proves = [
+    "a second client joins with its own server-minted key, so the server has two clients by tailnet identity",
+    "otter-raft revoke removes one client from the tailnet and from the list",
+    "the revoked guest no longer reaches the server as its own address: the probe fails or arrives as somebody else (slirp NAT through the host is not a pass)",
+    "the other client still answers, and the server still sees that client's own tailnet address",
+]
+extends = "join"
+
+[[vms]]
+id = "client2"
+role = "client"
+hostname = "otter-client2"
+for = "client2"
+
+[[steps]]
+do = "install"
+vm = "client2"
+
+[[steps]]
+do = "boot"
+vm = "client2"
+
+[[steps]]
+do = "mint_client_key"
+vm = "server"
+name = "otter-client2"
+for = "client2"
+
+[[steps]]
+do = "join_client"
+vm = "client2"
+key = "mint:otter-client2"
+
+[[steps]]
+do = "assert_tags"
+vm = "client2"
+tag = "tag:raft-client"
+
+[[steps]]
+do = "assert_source_identity"
+vm = "client2"
+expect = "own"
+
+[[steps]]
+do = "assert_clients_list"
+vm = "server"
+contains = "otter-client2"
+
+[[steps]]
+do = "revoke_client"
+vm = "server"
+name = "otter-client2"
+for = "client2"
+
+[[steps]]
+do = "assert_clients_list"
+vm = "server"
+not_contains = "otter-client2"
+timeout = 90
+
+[[steps]]
+do = "assert_revoked"
+vm = "client2"
+
+[[steps]]
+do = "assert_source_identity"
+vm = "client1"
+expect = "own"
+
+[[steps]]
+do = "status"
+vm = "client1"
+checks_ok = ["role", "tailnet", "tag", "path", "identity", "package"]
+allow_warn = ["server"]
