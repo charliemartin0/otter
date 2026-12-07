@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# otter-branding - the Otter desktop identity, applied once per user.
+#
+#   otter-branding apply [--force] [--quiet]   apply the global theme once
+#   otter-branding status                      what is applied, and what the
+#                                              running session actually reports
+#   otter-branding version                     the package version
+#
+# Why a stamp file instead of an idempotent "set the theme every login": the
+# global theme carries a panel layout and a wallpaper choice, and applying it
+# overwrites whatever the person has set since. The distro is a default, not a
+# trap, so this runs exactly once, records that it ran, and never touches the
+# session again unless someone asks with --force.
+set -euo pipefail
+
+readonly look_and_feel=org.otter.desktop
+readonly version_file=/usr/share/otter/branding/VERSION
+readonly quiet_default=0
+
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+stamp=$config_home/otter/branding.stamp
+version=$(cat -- "$version_file" 2>/dev/null || printf 'unknown')
+quiet=$quiet_default
+
+say() { ((quiet)) || printf '%s\n' "$*"; return 0; }
+warn() { printf 'otter-branding: %s\n' "$*" >&2; }
+die() { warn "$*"; exit 1; }
+
+usage() {
+    sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# The panel layout and the wallpaper are applied through the running
+# plasmashell's scripting interface, and an autostart entry can win that race on
+# a slow first boot. Give plasmashell a bounded window to appear on the session
+# bus before asking it to do anything.
+wait_for_plasmashell() {
+    command -v busctl >/dev/null || return 0
+    local i
+    for i in $(seq 1 60); do
+        busctl --user status org.kde.plasmashell >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+in_plasma_session() {
+    # Set by the session itself. A login shell on tty1 has none of these, and
+    # applying a layout needs a session bus and a running plasmashell.
+    [[ ${XDG_CURRENT_DESKTOP:-} == *KDE* ]] && [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]]
+}
+
+# The theme is applied by writing the same keys the global theme carries, not by
+# calling plasma-apply-lookandfeel. That tool is a Qt GUI application: it needs a
+# display connection, and an autostart entry can start before the session's is
+# usable, where it aborts (exit 134) and leaves half a theme behind. Writing the
+# keys is what the tool does anyway, and it works from a login shell, a serial
+# console and the first autostart alike. The look-and-feel package stays
+# installed, so the theme is also a normal Global Theme in System Settings.
+apply_keys() {
+    local cfg=$1 group=$2 key=$3 value=$4
+    kwriteconfig6 --file "$cfg" --group "$group" --key "$key" "$value"
+}
+
+# [file][Group] sections in the look-and-feel defaults, one key per line.
+apply_defaults() {
+    local defaults=$1 line cfg='' group=''
+    while IFS= read -r line; do
+        case $line in
+        \[*) cfg=${line#[}; cfg=${cfg%%]*}
+             group=${line#*]}; group=${group%]}; group=${group#[} ;;
+        *=*)  [[ -n $cfg && -n $group ]] && apply_keys "$cfg" "$group" "${line%%=*}" "${line#*=}" ;;
+        esac
+    done <"$defaults"
+}
+
+# Copy the shipped colour scheme into kdeglobals and select it, which is what
+# plasma-apply-colorscheme does. [Group][Subgroup] blocks are skipped: KConfig
+# subgroups are not writable as a flat group from the command line.
+apply_color_scheme() {
+    local scheme=$1 line group=''
+    while IFS= read -r line; do
+        case $line in
+        \[*) group=${line#[}; group=${group%]}; continue ;;
+        *=*)  ;;
+        *) continue ;;
+        esac
+        [[ $group == *\]* || $group == General ]] && continue
+        apply_keys kdeglobals "$group" "${line%%=*}" "${line#*=}"
+    done <"$scheme"
+    apply_keys kdeglobals General ColorScheme Otter
+    apply_keys kdeglobals General Name Otter
+    apply_keys kdeglobals General shadeSortColumn true
+}
+
+# The panel and the wallpaper go through the running shell's scripting
+# interface, which is the documented way to change them without a GUI.
+apply_layout() {
+    local layout=$1
+    command -v busctl >/dev/null || return 1
+    busctl --user call org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell         evaluateScript s "$(cat -- "$layout")"
+}
+
+stamped_version() {
+    [[ -f $stamp ]] || return 1
+    sed -n 's/^version=//p' "$stamp" | head -n1
+}
+
+also_installed() {
+    [[ -d /usr/share/plasma/look-and-feel/$look_and_feel ]]
+}
+
+cmd_apply() {
+    local force=0
+    while (($#)); do
+        case $1 in
+        --force | -f) force=1 ;;
+        --quiet | -q) quiet=1 ;;
+        *) die "apply: unknown argument $1" ;;
+        esac
+        shift
+    done
+
+    also_installed || die "the $look_and_feel theme is not installed (reinstall otter-branding)"
+
+    local applied
+    if (( ! force )) && applied=$(stamped_version); then
+        say "already applied (version $applied, $stamp)"
+        if [[ $applied != "$version" ]]; then
+            say "the package is now $version; run 'otter-branding apply --force' to take its new defaults"
+        fi
+        return 0
+    fi
+
+    in_plasma_session ||
+        die "not inside a Plasma session (XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset}); the first login runs this for you"
+
+    command -v kwriteconfig6 >/dev/null ||
+        die "kwriteconfig6 not found (kconfig is required)"
+
+    local theme=/usr/share/plasma/look-and-feel/$look_and_feel/contents
+    local scheme=/usr/share/color-schemes/Otter.colors
+    [[ -f $scheme ]] || die "$scheme is missing (reinstall otter-branding)"
+
+    # 1. The palette: the colour scheme itself, copied into kdeglobals.
+    apply_color_scheme "$scheme"
+
+    # 2. Everything else the global theme carries: style, icons, fonts, splash,
+    #    decoration, cursor. Written from the look-and-feel's own defaults file,
+    #    so the package remains the single place those values are defined.
+    apply_defaults "$theme/defaults"
+
+    # 3. The panel layout and the wallpaper, through plasmashell. A shell that
+    #    is not up yet is waited for; if it never appears the stamp is not
+    #    written, because half a theme is worse than none.
+    wait_for_plasmashell ||
+        die "plasmashell did not appear on the session bus; nothing was stamped"
+    apply_layout "$theme/layouts/$look_and_feel.js" &&
+        say "layout applied" ||
+        warn "the panel layout could not be applied; check plasmashell"
+
+    # Konsole opens with the Otter profile by name; a colour scheme alone would
+    # leave the default profile's own colours in place.
+    if command -v kwriteconfig6 >/dev/null; then
+        kwriteconfig6 --file konsolerc --group 'Desktop Entry' --key DefaultProfile Otter.profile
+    fi
+
+    # GTK, Electron and Chromium apps are themed by kde-gtk-config's kded
+    # module, which reacts to a config change signal. A first apply is a burst
+    # of writes and the module can miss the last one, so ask it to re-read.
+    if command -v busctl >/dev/null; then
+        busctl --user call org.kde.kded6 /modules/gtkconfig org.kde.kde.gtkconfig \
+            reloadSettings >/dev/null 2>&1 || true
+    fi
+
+    install -d -m0700 -- "$config_home/otter"
+    {
+        printf 'version=%s\n' "$version"
+        printf 'applied=%s\n' "$(date -Is)"
+        printf 'look-and-feel=%s\n' "$look_and_feel"
+    } >"$stamp.tmp"
+    mv -f -- "$stamp.tmp" "$stamp"
+
+    say "applied $look_and_feel ($version)"
+}
+
+cmd_status() {
+    local applied
+    if applied=$(stamped_version); then
+        printf 'stamp     %s\n' "$stamp"
+        sed 's/^/          /' "$stamp"
+        [[ $applied == "$version" ]] ||
+            printf 'note      the package is now %s; --force re-applies the defaults\n' "$version"
+    else
+        printf 'stamp     not applied yet (%s)\n' "$stamp"
+    fi
+    printf 'package   %s%s\n' "$version" \
+        "$(also_installed && printf '' || printf ' (theme files missing)')"
+    printf 'session   %s\n' "${XDG_CURRENT_DESKTOP:-none}"
+
+    command -v kreadconfig6 >/dev/null || return 0
+    # What the session actually uses, not what the package intends: these are
+    # read back from the live kdeglobals and plasmarc.
+    local key
+    # The look-and-feel package and widgetStyle live under [KDE], the colour
+    # scheme under [General] — reading either from the wrong group reports an
+    # unthemed desktop that is in fact themed.
+    for key in LookAndFeelPackage widgetStyle; do
+        printf '%-9s %s\n' "$key" \
+            "$(kreadconfig6 --file kdeglobals --group KDE --key "$key" 2>/dev/null || true)"
+    done
+    printf '%-9s %s\n' 'ColorScheme' \
+        "$(kreadconfig6 --file kdeglobals --group General --key ColorScheme 2>/dev/null || true)"
+    printf '%-9s %s\n' 'font' "$(kreadconfig6 --file kdeglobals --group General --key font 2>/dev/null || true)"
+    printf '%-9s %s\n' 'fixed' "$(kreadconfig6 --file kdeglobals --group General --key fixed 2>/dev/null || true)"
+    printf '%-9s %s\n' 'icons' "$(kreadconfig6 --file kdeglobals --group Icons --key Theme 2>/dev/null || true)"
+    printf '%-9s %s\n' 'plasma' "$(kreadconfig6 --file plasmarc --group Theme --key name 2>/dev/null || true)"
+    printf '%-9s %s\n' 'terminal' \
+        "$(kreadconfig6 --file konsolerc --group 'Desktop Entry' --key DefaultProfile 2>/dev/null || true)"
+}
+
+main() {
+    case ${1:-} in
+    apply) shift; cmd_apply "$@" ;;
+    status) shift; cmd_status ;;
+    version | --version | -V) printf 'otter-branding %s\n' "$version" ;;
+    help | --help | -h | '') usage ;;
+    *) usage >&2; exit 2 ;;
+    esac
+}
+
+main "$@"

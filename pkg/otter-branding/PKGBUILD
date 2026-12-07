@@ -1,0 +1,110 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-branding
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter desktop identity: graphite palette, copper accent, rotating public-domain art'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('CC0-1.0' 'MIT')
+# This is a data package plus a small CLI, and it deliberately declares no hard
+# desktop dependencies: the client role's package set owns Plasma, Breeze, the
+# fonts and SDDM (the desktop baseline unit), and the ISO always carries them.
+# Making plasma-desktop a hard dependency would turn every ISO build into a
+# 1.5 GB dependency install inside the makepkg step, which is cost without a
+# guarantee -- and `otter-branding apply` already refuses to run when the theme
+# it would apply is not installed.
+depends=('bash')
+# Everything below is what makes the theme usable rather than merely present;
+# nothing here is built against.
+optdepends=(
+    'plasma-desktop: the global theme, the panel layout and the splash'
+    'plasma-workspace: plasma-apply-lookandfeel, the slideshow wallpaper'
+    'breeze: the window decoration, Plasma style and icons this palette recolours'
+    'breeze-gtk: the GTK style behind Slack, Helium and the Capy app'
+    'breeze-icons: the icon theme'
+    'kde-gtk-config: applies the palette to GTK and Electron apps'
+    'plasma-integration: Qt/Plasma integration for the daily apps'
+    'inter-font: the UI font'
+    'ttf-jetbrains-mono: the terminal font'
+    'konsole: the Otter profile and colour scheme'
+    'sddm: the login screen theme'
+    'qt6-svg: SVG rendering for the splash and the mark'
+)
+# The artwork is vendored (CC0 / public domain, credited in
+# /usr/share/wallpapers/Otter/credits.md); nothing is downloaded at build time
+# and nothing is downloaded at run time. That keeps the build reproducible on a
+# runner with no network access to museums and keeps the shipped set curated
+# rather than whatever a feed returned that day.
+source=()
+sha256sums=()
+
+_pkgroot="$startdir/files"
+
+package() {
+    # Colour schemes: the whole palette, dark and light variants.
+    install -Dm0644 "$_pkgroot/color-schemes/Otter.colors" \
+        "$pkgdir/usr/share/color-schemes/Otter.colors"
+    install -Dm0644 "$_pkgroot/color-schemes/Otter-Light.colors" \
+        "$pkgdir/usr/share/color-schemes/Otter-Light.colors"
+
+    # Global theme (look-and-feel): defaults, the panel layout and the splash.
+    install -d -m0755 "$pkgdir/usr/share/plasma/look-and-feel/org.otter.desktop"
+    cp -a "$_pkgroot/look-and-feel/org.otter.desktop/." \
+        "$pkgdir/usr/share/plasma/look-and-feel/org.otter.desktop/"
+    chmod -R a+rX "$pkgdir/usr/share/plasma/look-and-feel/org.otter.desktop"
+
+    # Wallpapers: the artwork, its slideshow definition and its credits.
+    install -d -m0755 "$pkgdir/usr/share/wallpapers/Otter"
+    cp -a "$_pkgroot/wallpapers/Otter/." "$pkgdir/usr/share/wallpapers/Otter/"
+    chmod -R a+rX "$pkgdir/usr/share/wallpapers/Otter"
+
+    # The slideshow reads the art from /usr/share/backgrounds, not from inside
+    # the wallpaper package: Plasma's image backend treats anything under
+    # /usr/share/wallpapers as an installed package and enumerates nothing, so
+    # a SlidePaths under that tree silently falls back to the default wallpaper.
+    # One symlink keeps the files in the package where the chooser needs them.
+    install -d -m0755 "$pkgdir/usr/share/backgrounds"
+    ln -s /usr/share/wallpapers/Otter/contents/images \
+        "$pkgdir/usr/share/backgrounds/otter"
+
+    # Brand assets: SVG sources plus the PNG sizes Plasma and SDDM ask for.
+    install -d -m0755 "$pkgdir/usr/share/otter/brand"
+    cp -a "$_pkgroot/brand/." "$pkgdir/usr/share/otter/brand/"
+    chmod -R a+rX "$pkgdir/usr/share/otter/brand"
+
+    # Konsole: one profile, one colour scheme, both named Otter.
+    install -Dm0644 "$_pkgroot/konsole/Otter.colorscheme" \
+        "$pkgdir/usr/share/konsole/Otter.colorscheme"
+    install -Dm0644 "$_pkgroot/konsole/Otter.profile" \
+        "$pkgdir/usr/share/konsole/Otter.profile"
+
+    # The login screen: our own small QML theme, and the drop-in that selects it.
+    install -d -m0755 "$pkgdir/usr/share/sddm/themes/otter"
+    cp -a "$_pkgroot/sddm-theme/." "$pkgdir/usr/share/sddm/themes/otter/"
+    chmod -R a+rX "$pkgdir/usr/share/sddm/themes/otter"
+    install -Dm0644 "$_pkgroot/sddm.conf.d/10-otter.conf" \
+        "$pkgdir/etc/sddm.conf.d/10-otter.conf"
+
+    # First-login application: the CLI, the version stamp it reads, and the
+    # autostart entry that runs it exactly once per user.
+    install -Dm0755 "$startdir/otter-branding" "$pkgdir/usr/bin/otter-branding"
+    printf '%s\n' "$pkgver" >"$startdir/.version"
+    install -Dm0644 "$startdir/.version" "$pkgdir/usr/share/otter/branding/VERSION"
+    rm -f "$startdir/.version"
+    install -Dm0644 "$_pkgroot/xdg/autostart/otter-branding.desktop" \
+        "$pkgdir/etc/xdg/autostart/otter-branding.desktop"
+
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-branding/README.md"
+
+    bash -n "$pkgdir/usr/bin/otter-branding"
+}
+
+# Every build re-checks the shipped set against what it claims: the artwork
+# count matches credits.md, every credit carries a licence and a link, every
+# JSON and XML file parses, and the CLI is syntactically valid. No network, no
+# display, no root.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
