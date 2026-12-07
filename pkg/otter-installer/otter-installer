@@ -22,6 +22,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 . "$libdir/target.sh"
 # shellcheck source=/dev/null
 . "$libdir/role.sh"
+# shellcheck source=/dev/null
+. "$libdir/desktop.sh"
 
 LOCK=$RUN_DIR/installer.lock
 PIDFILE=$RUN_DIR/installer.pid
@@ -38,7 +40,6 @@ TS_AUTH_KEY=
 TS_NAME=
 TS_TAGGED=no
 TS_JOINED=no
-SERVER_PAIRED=no
 LIVE_OTTER_MOUNTS=0
 
 usage() {
@@ -360,15 +361,22 @@ install_system() {
         create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1001 "$SSH_KEY_FILE"
         create_kit_dirs
         configure_sshd "$([[ -n $SSH_KEY_FILE ]] && echo no || echo yes)"
+        server_multi_user
 
         server_install_holt
         set_phase joining-tailnet
         step "Tailscale"
         join_with_continuation server
     else
+        # The desktop goes in before the tailnet join: the largest step happens
+        # while nothing else depends on a working join, and the join's own
+        # failure path stays the last thing that can stop the install.
+        set_phase installing-desktop
+        step "Client role, step 1/3: the KDE Plasma desktop"
+        install_client_desktop
         create_admin_user "$ADMIN_USER" "$ADMIN_PASSWORD" 1000 "$SSH_KEY_FILE"
         set_phase joining-tailnet
-        step "Tailscale"
+        step "Client role, step 2/3: the tailnet"
         join_with_continuation client
     fi
 
@@ -378,11 +386,10 @@ install_system() {
         step "Server role, step 4/7: the kit image"
         server_build_image
         server_enable_holt
-        server_offer_pair
         server_motd
         # host.conf is step 7 and was written above; nothing here changes it.
     else
-        step "Client role: discovery, SSH, and Capy's client"
+        step "Client role, step 3/3: discovery, SSH, and Capy's client"
         client_install
         client_motd
         client_next_steps
@@ -398,12 +405,30 @@ finish() {
     say "  tailnet     $TS_NAME ($(role_tag "$ROLE"))"
     say "  config      /etc/otter/host.conf on the installed machine"
     say ""
-    say "  Check it after the reboot, as $ADMIN_USER:"
+    if [[ $ROLE == server ]]; then
+        say "  Nothing is paired yet, and this install is finished. The first boot"
+        say "  of the installed machine runs otter-first-boot at its console: it"
+        say "  pairs this machine with Capy (a QR code, a link and a code that a"
+        say "  person approves in the app) and then offers the essentials from the"
+        say "  app picker. Both can be skipped; neither can break the install."
+        say ""
+        say "  Pairing later, or again:  sudo otter-pair"
+        say "  The whole wizard again:   sudo otter-first-boot --redo"
+        say ""
+        say "  After you log in, as $ADMIN_USER:"
+    else
+        say "  Check it after the reboot, as $ADMIN_USER:"
+    fi
     say "    cat /etc/otter/host.conf"
-    say "    systemctl status systemd-networkd tailscaled"
+    if [[ $ROLE == client ]]; then
+        # The client role runs NetworkManager; systemd-networkd is disabled there.
+        say "    systemctl status NetworkManager tailscaled"
+    else
+        say "    systemctl status systemd-networkd tailscaled"
+    fi
     say "    tailscale status"
     if [[ $ROLE == server ]]; then
-        say "    systemctl status holt; sudo otter-holt doctor"
+        say "    systemctl status holt     (inactive: parked until the kit is paired)"
         say "    sudo otter-raft add-client   (add a second machine: it runs the printed line)"
     else
         say "    otter-client find; otter-client doctor"

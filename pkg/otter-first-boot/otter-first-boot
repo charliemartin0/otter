@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# otter-first-boot - what an installed Otter server does the first time it boots.
+#
+# Two steps, in this order, on the console:
+#
+#   pairing   otter-pair: the QR, the link and the code, retried with a fresh
+#             code, approved by a person in the Capy app
+#   apps      otter-apps install --bundle essentials --yes: the picker's
+#             non-interactive path (the picker itself is another package)
+#
+# A person who skips a step, or whose approval never lands, is not stranded: the
+# machine boots normally, holt.service parks at `pairing-needed`, /etc/motd names
+# the command, and this program can be run again at any time.
+#
+# Every finished step is stamped under /var/lib/otter/first-boot/steps, so a
+# second boot neither re-pairs nor re-offers what is done. The whole wizard is
+# stamped when nothing is left to offer; the two console units use that stamp
+# (ConditionPathExists=!) to stop starting it.
+set -euo pipefail
+
+prog=${0##*/}
+state=${OTTER_FIRST_BOOT_STATE:-/var/lib/otter/first-boot}
+steps=$state/steps
+conf=${OTTER_FIRST_BOOT_CONF:-/etc/otter/holt.conf}
+
+if [[ -r $conf ]]; then
+    # shellcheck source=/dev/null
+    . "$conf"
+fi
+: "${OTTER_HOLT_STATE:=/var/lib/otter/kits/kit-1/home}"
+
+credential=$OTTER_HOLT_STATE/dock/credential.json
+
+yes=0
+redo=0
+only=
+console=
+failed=0
+
+if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && [[ ${TERM:-dumb} != dumb ]]; then
+    B=$(tput bold 2>/dev/null || true)
+    N=$(tput sgr0 2>/dev/null || true)
+else
+    B=
+    N=
+fi
+
+say() { printf '%s\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+warn() { printf '  warning: %s\n' "$*" >&2; }
+
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 2
+}
+
+usage() {
+    cat <<EOF
+usage: $prog [--yes] [--redo] [--step pair|apps] [--console TTY]
+
+The first boot of an installed Otter server: pair this machine with Capy, then
+install the essentials from the app picker. Run it again at any time; it skips
+what is already done.
+
+  --yes            answer every question with its default (for automation)
+  --redo           offer the steps again even when they are stamped done
+  --step pair      run only the pairing step
+  --step apps      run only the app picker step
+  --console TTY    what a console unit runs: exit quietly when another console
+                   is already running the wizard, or when there is nothing left
+                   to offer
+  -h, --help       this text
+
+Docs: /usr/share/doc/otter-first-boot/README.md, and docs/first-boot.md.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+
+host_name() {
+    local name=
+    if [[ -r /etc/hostname ]]; then
+        name=$(</etc/hostname)
+        name=${name%%.*}
+    fi
+    printf '%s\n' "${name:-otter}"
+}
+
+step_done() { [[ -e $steps/$1 ]]; }
+
+stamp() {
+    install -d -m 0755 -- "$steps"
+    : >"$steps/$1"
+}
+
+stamp_skipped() {
+    install -d -m 0755 -- "$steps"
+    : >"$steps/$1.skipped"
+}
+
+step_skipped() { [[ -e $steps/$1.skipped ]]; }
+
+# ask <prompt> [y|n] -> 0 for yes; --yes takes the default without asking
+ask() {
+    local prompt=$1 default=${2:-y} answer='' hint
+    if ((yes)); then
+        [[ $default == y ]]
+        return
+    fi
+    if [[ $default == y ]]; then hint='[Y/n]'; else hint='[y/N]'; fi
+    printf '  %s %s: ' "$prompt" "$hint" >&2
+    # stdin, not /dev/tty: the console units give this process the tty as its
+    # stdin, without making it the controlling terminal.
+    IFS= read -r answer || return 1
+    answer=${answer:-$default}
+    [[ $answer == [Yy]* ]]
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: pairing
+
+pairing_present() {
+    [[ -s $credential ]] && [[ -n $(jq -r '.deviceId // empty' "$credential" 2>/dev/null || true) ]]
+}
+
+step_pair() {
+    if pairing_present; then
+        if command -v otter-pair >/dev/null 2>&1; then
+            info "$(otter-pair --status 2>/dev/null || echo 'already paired')"
+        else
+            info "already paired (this kit has a credential)"
+        fi
+        stamp pairing
+        return 0
+    fi
+    if step_done pairing && ((!redo)); then
+        info "pairing: done"
+        return 0
+    fi
+    if step_skipped pairing && ((!redo)); then
+        info "pairing: skipped earlier - run 'sudo otter-pair' when you are ready"
+        return 0
+    fi
+
+    command -v otter-pair >/dev/null 2>&1 ||
+        die "otter-pair is not installed: the otter-first-boot package should ship it"
+
+    say ""
+    say "  Pairing needs the Capy app on a phone or another computer: a person"
+    say "  approves this machine there, and nothing else on this machine can."
+    say ""
+    if ! ask "Pair this machine with Capy now?" y; then
+        stamp_skipped pairing
+        info "pairing skipped; the kit parks at pairing-needed and the motd names the command"
+        return 0
+    fi
+
+    local rc=0
+    set +e
+    if ((yes)); then
+        otter-pair --yes
+    else
+        otter-pair
+    fi
+    rc=$?
+    set -e
+    if ((rc == 0)); then
+        stamp pairing
+        rm -f -- "$steps/pairing.skipped"
+        return 0
+    fi
+
+    failed=1
+    say ""
+    warn "this machine is not paired. It works, and holt.service parks itself at"
+    warn "'pairing-needed' instead of crash-looping. When someone can approve a code:"
+    warn ""
+    warn "    sudo otter-pair"
+    warn ""
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Step 2: the app picker
+
+step_apps() {
+    if step_done apps && ((!redo)); then
+        info "apps: the essentials were offered already"
+        return 0
+    fi
+    if step_skipped apps && ((!redo)); then
+        info "apps: skipped earlier - run 'sudo otter-apps' when you are ready"
+        return 0
+    fi
+
+    if ! command -v otter-apps >/dev/null 2>&1; then
+        info "apps: otter-apps is not installed on this machine, so the picker is skipped"
+        stamp apps
+        return 0
+    fi
+
+    say ""
+    say "  The essentials are a browser, the Capy app and Slack, installed from"
+    say "  the repositories, the AUR and Capy's releases. This takes a few minutes"
+    say "  and one failed item does not stop the rest. Choose other bundles later"
+    say "  by running 'sudo otter-apps'."
+    say ""
+    if ! ask "Install the essentials now?" y; then
+        stamp_skipped apps
+        info "apps skipped; 'sudo otter-apps' is the picker whenever you want it"
+        return 0
+    fi
+
+    local rc=0
+    set +e
+    otter-apps install --bundle essentials --yes
+    rc=$?
+    set -e
+    # Whatever the outcome, the step has been offered: otter-apps is idempotent
+    # and reports per-item failures itself, and re-running a failing AUR build on
+    # every boot would be worse than telling the person how to retry it.
+    stamp apps
+    rm -f -- "$steps/apps.skipped"
+    if ((rc != 0)); then
+        failed=1
+        warn "at least one item did not install (otter-apps exited $rc)."
+        warn "Every other item did. Retry with:"
+        warn ""
+        warn "    sudo otter-apps install --bundle essentials --yes"
+        warn ""
+        warn "The log is /var/log/otter/apps.log."
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# The wizard
+
+banner() {
+    say ""
+    say "${B}Otter first boot${N} - $(host_name)"
+    say ""
+    say "  Two things left: pair this machine with Capy, then choose its apps."
+    say "  Both can be done later; this machine boots and answers ssh either way."
+}
+
+next_steps() {
+    say ""
+    say "${B}Done${N}"
+    say ""
+    if pairing_present; then
+        if command -v otter-pair >/dev/null 2>&1; then
+            info "$(otter-pair --status 2>/dev/null || echo 'paired')"
+        else
+            info "paired"
+        fi
+    else
+        info "not paired yet: sudo otter-pair"
+    fi
+    info "health:  sudo systemctl status holt"
+    info "apps:    sudo otter-apps        (change what the picker installed)"
+    info "clients: sudo otter-raft add-client"
+    info "config:  /etc/otter/host.conf"
+    say ""
+    say "  Run this wizard again whenever you like: sudo $prog --redo"
+    say ""
+}
+
+# Any step still open? Then the wizard runs again at the next boot.
+settle() {
+    local open=0
+    if ! step_done pairing && ! step_skipped pairing; then open=1; fi
+    if ! step_done apps && ! step_skipped apps; then open=1; fi
+    if ((open)); then
+        return 0
+    fi
+    install -d -m 0755 -- "$state"
+    : >"$state/done"
+}
+
+wizard() {
+    banner
+    case $only in
+        pair) step_pair ;;
+        apps) step_apps ;;
+        *)
+            step_pair || true
+            step_apps || true
+            ;;
+    esac
+    settle
+    next_steps
+    return $failed
+}
+
+# On a console: one wizard at a time, and nothing when it is already finished.
+# The serial console, when the kernel was told about one, owns the wizard (the
+# serial unit's ExecCondition uses the same test). Saying so here, rather than
+# ordering this unit after that one, keeps this tty's login prompt from waiting
+# for a wizard running on another console.
+serial_console_configured() {
+    [[ -r /proc/cmdline ]] && grep -q 'console=ttyS0' /proc/cmdline
+}
+
+console_mode() {
+    install -d -m 0755 -- "$state"
+    if [[ -e $state/done ]]; then
+        return 0
+    fi
+    if [[ $console != ttyS* ]] && serial_console_configured; then
+        say ""
+        say "  Otter's first-boot wizard runs on the serial console (/dev/ttyS0)."
+        say ""
+        say "  If you cannot see that console, log in here and run either:"
+        say ""
+        say "      sudo otter-pair              just the pairing step"
+        say "      sudo otter-first-boot --redo the whole wizard"
+        say ""
+        return 0
+    fi
+    install -d -m 0700 /run/otter
+    exec 9>/run/otter/first-boot.lock
+    if ! flock -n 9; then
+        local other=
+        [[ -r /run/otter/first-boot.tty ]] && other=$(</run/otter/first-boot.tty)
+        say ""
+        say "  Otter's first-boot wizard is running on ${other:-another console}."
+        say ""
+        say "  If you cannot see that console, log in here and run:"
+        say ""
+        say "      sudo otter-pair"
+        say ""
+        return 0
+    fi
+    printf '%s\n' "${console:-console}" >/run/otter/first-boot.tty
+    wizard || true
+    rm -f -- /run/otter/first-boot.tty
+}
+
+main() {
+    while (($#)); do
+        case $1 in
+            --yes | -y) yes=1 ;;
+            --redo) redo=1 ;;
+            --step)
+                [[ $# -ge 2 ]] || die "--step needs pair or apps"
+                only=$2
+                shift
+                ;;
+            --step=*) only=${1#*=} ;;
+            --console)
+                [[ $# -ge 2 ]] || die "--console needs a tty name"
+                console=$2
+                shift
+                ;;
+            --console=*) console=${1#*=} ;;
+            -h | --help | help) usage; exit 0 ;;
+            *) die "unknown argument '$1' (try --help)" ;;
+        esac
+        shift
+    done
+    case $only in
+        '' | pair | apps) ;;
+        *) die "--step must be pair or apps, not '$only'" ;;
+    esac
+
+    # tests/run.sh drives this as a plain user against stubs; the commands it
+    # calls (otter-pair, otter-apps) refuse to run unprivileged in production.
+    if [[ -z ${OTTER_FIRST_BOOT_ASSUME_ROOT:-} ]]; then
+        (( EUID == 0 )) || die "the wizard writes kit state and installs packages: run 'sudo $prog'"
+    fi
+
+    if [[ -n $console ]]; then
+        console_mode
+    else
+        wizard
+    fi
+}
+
+main "$@"

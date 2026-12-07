@@ -3,3 +3,6 @@
 *.iso
 *.serial.log
 /repo/
+*.pkg.tar.zst
+pkg/*/pkg/
+pkg/*/src/

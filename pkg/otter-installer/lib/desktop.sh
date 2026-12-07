@@ -1,0 +1,154 @@
+# shellcheck shell=bash
+# otter-installer: the client role's desktop.
+#
+# The client is the machine a person sits at, so its target gets a graphical
+# session; the server's does not, by construction (lib/target.sh and
+# lib/role.sh install nothing desktop-shaped, and server_multi_user below is
+# the assertion that it stayed that way). Design: docs/client-desktop.md.
+#
+# Everything here happens inside the target through in_target. The package
+# list is a data file (files/desktop.packages) rather than a bash array so the
+# CI preflight can resolve it against the same repos the install will use; a
+# typo there would otherwise only fail after the disk was wiped.
+
+desktop_packages() {
+    local list=$SHARE/desktop.packages
+    [[ -f $list ]] ||
+        die "the desktop package list is missing ($list): this is not a complete otter ISO"
+    sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$list"
+}
+
+install_client_desktop() {
+    local -a pkgs=()
+    mapfile -t pkgs < <(desktop_packages)
+    ((${#pkgs[@]})) || die "the desktop package list $SHARE/desktop.packages is empty"
+
+    info "${#pkgs[@]} packages: KDE Plasma, SDDM, PipeWire, Mesa, NetworkManager"
+    in_target <<EOF
+set -euo pipefail
+
+# The target's keyring comes from the base pacstrap. Populate it again before
+# the largest download of the install: a package signed by a key the fresh
+# keyring does not trust yet fails the transaction, and the message is
+# "signature ... is unknown trust", which reads like a broken mirror.
+pacman-key --init >/dev/null 2>&1 || true
+pacman-key --populate archlinux cachyos >/dev/null 2>&1 || true
+
+# One corrupt download must not cost the whole install: retrying is safe
+# because --needed makes the second attempt skip whatever already landed, and
+# clearing the cache between attempts forces the bad file to be fetched again.
+attempt=1
+while :; do
+    if pacman -S --noconfirm --needed ${pkgs[*]}; then
+        break
+    fi
+    attempt=\$((attempt + 1))
+    if (( attempt > 3 )); then
+        echo "ERROR: the desktop packages still fail to install after 3 attempts" >&2
+        exit 1
+    fi
+    echo "  desktop packages: attempt \$((attempt - 1)) failed; clearing the cache and retrying (\$attempt/3)"
+    pacman -Scc --noconfirm >/dev/null 2>&1 || true
+    sleep 3
+done
+pacman -Q ${pkgs[*]}
+EOF
+
+    in_target <<'EOF'
+set -euo pipefail
+
+# NetworkManager owns the client's network: a laptop's wifi, VPNs and the
+# Plasma applet are all NetworkManager's, and a client left on
+# systemd-networkd would boot with a network applet that can see nothing. The
+# server keeps systemd-networkd - this is the one place the two roles' network
+# stacks differ.
+systemctl disable systemd-networkd.service systemd-networkd.socket >/dev/null 2>&1 || true
+rm -f /etc/systemd/network/20-wired.network
+install -d -m 0755 /etc/NetworkManager/conf.d
+cat >/etc/NetworkManager/conf.d/10-otter.conf <<'CONF'
+[main]
+# systemd-resolved is enabled on both roles; let NetworkManager hand DNS to it
+# instead of racing it for /etc/resolv.conf.
+dns=systemd-resolved
+CONF
+systemctl enable NetworkManager.service >/dev/null
+
+# SDDM starts at boot and starts Plasma on Wayland. Its greeter stays on X11:
+# sddm's Wayland greeter is marked experimental and needs a second compositor
+# (weston or kwin as kiosk) for the login screen alone, while the session the
+# person then uses is Plasma on Wayland either way.
+install -d -m 0755 /etc/sddm.conf.d
+cat >/etc/sddm.conf.d/10-otter.conf <<'CONF'
+[General]
+DisplayServer=x11
+Numlock=on
+CONF
+
+# Preselect the Wayland session. SDDM otherwise remembers the last session and
+# lists Wayland and X11 sessions side by side, so a fresh machine could land in
+# the X11 session on its second boot.
+install -d -m 0755 -o sddm -g sddm /var/lib/sddm 2>/dev/null ||
+    install -d -m 0755 /var/lib/sddm
+cat >/var/lib/sddm/state.conf <<'CONF'
+[Last]
+Session=plasma.desktop
+CONF
+chown sddm:sddm /var/lib/sddm/state.conf 2>/dev/null || true
+
+systemctl enable sddm.service >/dev/null
+systemctl set-default graphical.target >/dev/null
+EOF
+
+    assert_client_desktop
+    info "desktop: SDDM starts at boot, Plasma runs on Wayland (graphical.target)"
+    info "network: NetworkManager, with plasma-nm as the applet and settings page"
+}
+
+# Runs inside the target. Everything a boot to the desktop depends on is a hard
+# failure here, where the console is still root on the live ISO and the message
+# can name the missing piece, instead of a black screen after the reboot.
+assert_client_desktop() {
+    in_target <<'EOF'
+set -euo pipefail
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 3; }
+
+[[ -x /usr/bin/startplasma-wayland ]] ||
+    fail "startplasma-wayland is not in the target: the Plasma session is not installed"
+[[ -f /usr/share/wayland-sessions/plasma.desktop ]] ||
+    fail "/usr/share/wayland-sessions/plasma.desktop is missing: SDDM would list no Wayland session"
+[[ -f /usr/share/xsessions/plasmax11.desktop ]] ||
+    printf '  note: the Plasma X11 session file is absent (only the Wayland one is listed)\n'
+pacman -Q sddm plasma-desktop plasma-workspace pipewire wireplumber plasma-nm >/dev/null ||
+    fail "one of sddm, plasma-desktop, plasma-workspace, pipewire, wireplumber, plasma-nm is not installed"
+[[ -L /etc/systemd/system/display-manager.service ]] ||
+    fail "display-manager.service is not enabled: the machine would boot to a text console"
+[[ $(readlink -f /etc/systemd/system/display-manager.service) == /usr/lib/systemd/system/sddm.service ]] ||
+    fail "display-manager.service points at $(readlink -f /etc/systemd/system/display-manager.service), not sddm.service"
+[[ $(systemctl get-default) == graphical.target ]] ||
+    fail "the default systemd target is $(systemctl get-default), not graphical.target"
+systemctl is-enabled NetworkManager.service >/dev/null ||
+    fail "NetworkManager.service is not enabled: the desktop would boot without a network applet's backend"
+EOF
+}
+
+# The server role's side of the same decision: its target is a headless machine
+# and must not carry a display manager, whatever a later package might do. The
+# installer sets the target explicitly rather than trusting systemd's preset.
+server_multi_user() {
+    in_target <<'EOF'
+set -euo pipefail
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 3; }
+
+systemctl set-default multi-user.target >/dev/null
+[[ $(systemctl get-default) == multi-user.target ]] ||
+    fail "the server target's default target is $(systemctl get-default), not multi-user.target"
+[[ ! -e /etc/systemd/system/display-manager.service ]] ||
+    fail "display-manager.service is enabled on the server target"
+for pkg in sddm plasma-desktop plasma-workspace kwin; do
+    if pacman -Q "$pkg" >/dev/null 2>&1; then
+        fail "the server target has $pkg installed: the desktop is a client-only step"
+    fi
+done
+EOF
+    info "server target: multi-user.target, no display manager"
+}
