@@ -146,7 +146,8 @@ chmod 0755 "$stub"/*
 
 export PATH=$stub:$PATH
 export OTTER_HOLT_CONF=/nonexistent
-export OTTER_AGENT_USER=$(id -un)
+OTTER_AGENT_USER=$(id -un)
+export OTTER_AGENT_USER
 export OTTER_HOLT_STATE=$state
 export OTTER_STATUS_PARK_FILE=$state/park
 export OTTER_HOLT_IMAGE=otter-holt:local

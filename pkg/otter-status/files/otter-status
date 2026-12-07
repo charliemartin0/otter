@@ -380,8 +380,8 @@ check_journal() {
 }
 
 check_disk() {
-    local total used avail pct mount state_mount='' state_pct=''
-    if ! read -r total used avail pct mount < <(df -P -B1 / 2>/dev/null | awk 'NR == 2 { print $2, $3, $4, $5, $6 }'); then
+    local total avail pct state_mount='' state_pct=''
+    if ! read -r total _ avail pct _ < <(df -P -B1 / 2>/dev/null | awk 'NR == 2 { print $2, $3, $4, $5, $6 }'); then
         ck disk unknown "df could not read /" ''
         return
     fi
@@ -701,11 +701,11 @@ done
 
 # The resolver's result, so a role that never resolves still has a defined
 # answer (an unset variable under `set -u` is not a status).
-# shellcheck disable=SC2034  # the resolver's documented results, used by the checks
-rp_found=no rp_rows='' rp_matches=0 rp_server='' rp_node='' rp_online=unknown
-rp_last_seen='' rp_transport='' rp_user='' rp_account='' rp_target=''
-rp_reachable=unknown rp_probe='' rp_identity_user='' rp_identity_source=''
-rp_identity_port='' rp_self_ip='' rp_cause=''
+# shellcheck disable=SC2034  # the resolver's documented results, read by the checks
+rp_found=no rp_rows='' rp_matches=0 rp_server='' rp_node='' rp_online=unknown \
+    rp_last_seen='' rp_transport='' rp_user='' rp_account='' rp_target='' \
+    rp_reachable=unknown rp_probe='' rp_identity_user='' rp_identity_source='' \
+    rp_identity_port='' rp_self_ip='' rp_cause=''
 
 role=$(otter_role)
 load_tailnet

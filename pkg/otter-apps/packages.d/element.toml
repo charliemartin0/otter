@@ -1,0 +1,7 @@
+# Element (Matrix) is on Flathub only for Arch. Same remote as Discord.
+name = "element"
+title = "Element"
+summary = "Matrix chat, from Flathub."
+bundles = ["comms"]
+sources = ["flatpak"]
+flatpak_app = "im.riot.Riot"

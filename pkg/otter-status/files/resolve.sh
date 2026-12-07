@@ -16,6 +16,9 @@
 
 HOST_CONF=${OTTER_HOST_CONF:-/etc/otter/host.conf}
 FALLBACK_SERVERS_TAG=tag:raft-server
+# What `otter-raft add-client` tags a client key with, so `join` can assert the
+# node came out as a client whatever a hand-written host.conf says.
+FALLBACK_CLIENTS_TAG=tag:raft-client
 DEFAULT_SSH_USER=root
 DEFAULT_CONNECT_TIMEOUT=${OTTER_CONNECT_TIMEOUT:-10}
 
@@ -41,6 +44,15 @@ servers_tag() {
     local tag
     tag=$(host_conf OTTER_RAFT_SERVERS_TAG)
     printf '%s' "${tag:-$FALLBACK_SERVERS_TAG}"
+}
+
+# The tag a join has to produce. It comes from this host's own record or the
+# environment, never from a fixed value in the command: a raft that names its
+# clients differently is a file edit, not a package rebuild.
+client_tag() {
+    local tag
+    tag=$(host_conf OTTER_RAFT_CLIENT_TAG)
+    printf '%s' "${tag:-${OTTER_RAFT_CLIENT_TAG:-$FALLBACK_CLIENTS_TAG}}"
 }
 
 # The machine's role: what the record says, else what is installed. A server
@@ -269,6 +281,7 @@ otter_resolve_path() {
         return 2
     }
     rp_found=yes
+    # shellcheck disable=SC2034  # rp_rows is this library's documented result
     rp_rows=$rows
     rp_matches=$(printf '%s\n' "$rows" | grep -c . || true)
 

@@ -1,0 +1,18 @@
+url = "https://api.tailscale.com/api/v2/oauth/token"
+request = "POST"
+header = "Content-Type: application/x-www-form-urlencoded"
+data-urlencode = "client_id=kid123"
+data-urlencode = "client_secret=tskey-client-TESTSECRET123"
+data = "grant_type=client_credentials"
+data-urlencode = "scope=auth_keys devices:core"
+data-urlencode = "tags=tag:raft-client"
+silent
+show-error
+max-time = 30
+url = "https://api.tailscale.com/api/v2/tailnet/-/devices?fields=default"
+request = "GET"
+header = "Authorization: Bearer tskey-ACCESS-TOKEN"
+header = "Accept: application/json"
+silent
+show-error
+max-time = 30

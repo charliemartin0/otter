@@ -1,0 +1,34 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-raft
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter raft: mint, list and revoke the join keys a client uses'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# curl talks to the Tailscale API from a 0600 config file (never argv); jq reads
+# the API's JSON and builds the key request.
+depends=('bash' 'curl' 'jq')
+
+# Nothing here is machine configuration. The only state this package uses is the
+# server's Tailscale OAuth client at /etc/otter/raft/credentials, which is
+# written by `otter-raft rotate-credentials` from stdin and is deliberately not
+# shipped, owned or backed up by a package: a pacman upgrade must never replace
+# a secret.
+
+# makepkg runs check() on every build, and scripts/build-repo.sh (which CI's ISO
+# build calls) is a makepkg per package: every API interaction is exercised
+# against stubbed HTTP responses and a stub curl, with no network and no
+# credential.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-raft" "$pkgdir/usr/bin/otter-raft"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-raft/README.md"
+
+    bash -n "$pkgdir/usr/bin/otter-raft"
+}

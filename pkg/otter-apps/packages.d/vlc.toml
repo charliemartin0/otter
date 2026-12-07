@@ -1,0 +1,6 @@
+name = "vlc"
+title = "VLC"
+summary = "The media player that plays everything."
+bundles = ["media"]
+sources = ["repo"]
+repo_packages = ["vlc"]
