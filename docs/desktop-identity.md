@@ -110,3 +110,6 @@ the directory agree one for one. The curation tooling lives in
 `pkg/otter-branding/tools/curate/` and is reproducible against the museums'
 APIs (the Met's Open Access API and Wikimedia Commons — the Art Institute's
 IIIF refuses anonymous clients, which is documented in the design note).
+
+Curation note: crop-to-fill is right for a landscape set, but portrait works
+lose their heads at 16:10 — prefer landscape works, or letterbox them.
