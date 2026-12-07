@@ -41,3 +41,15 @@ the images against, one for one.
 | 30-joseph-vernet-moonlight.jpg | Moonlight | Joseph Vernet | n.d. | https://www.metmuseum.org/art/collection/search/339801 | CC0 (Met Open Access) |
 
 30 works.
+
+## Notes for whoever touches the wallpaper path
+
+- The slideshow must read `/usr/share/backgrounds/otter`, not
+  `/usr/share/wallpapers/Otter/contents/images`. Plasma's image backend treats
+  anything under `/usr/share/wallpapers` as an installed wallpaper package and
+  enumerates no files, so the desktop silently falls back to the default
+  wallpaper; the journal only says `Unknown or unsupported background type …
+  inode/directory`. The package installs a symlink from the first path to the
+  second.
+- Portrait-orientation works crop badly at 16:10 with crop-to-fill (the head
+  goes off the top). Prefer landscape works next time, or letterbox them.
