@@ -6,3 +6,6 @@
 *.pkg.tar.zst
 pkg/*/pkg/
 pkg/*/src/
+pkg/*/tests/.stubs/
+pkg/*/tests/.run/
+pkg/*/tests/.state/
