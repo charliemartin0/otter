@@ -108,6 +108,28 @@ if (( ${#problems[@]} == 0 && ${#pins[@]} > 0 )); then
     fi
 fi
 
+# The client role installs its desktop into the target at install time, from
+# these same repos (pkg/otter-installer/files/desktop.packages). A package that
+# left the repos would therefore fail on the installed machine, after the disk
+# was wiped - resolve the whole set here instead, where the build can stop.
+desktop_list=$repo_root/pkg/otter-installer/files/desktop.packages
+desktop_count=0
+if [[ -f $desktop_list ]]; then
+    mapfile -t desktop_packages < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$desktop_list")
+    desktop_count=${#desktop_packages[@]}
+    if (( desktop_count == 0 )); then
+        problems+=("the client desktop package list ($desktop_list) is empty")
+    elif ! pacman -S --print --print-format '%n' --config "$conf" -- "${desktop_packages[@]}" \
+            >"$work_dir/desktop-resolve.txt" 2>"$work_dir/desktop-resolve.err"; then
+        while IFS= read -r error; do
+            problems+=("the client desktop set does not resolve: $error")
+        done < <(grep -E '^error:' "$work_dir/desktop-resolve.err" || true)
+        if (( ${#problems[@]} == 0 )); then
+            problems+=("the client desktop set does not resolve; see $work_dir/desktop-resolve.err")
+        fi
+    fi
+fi
+
 if (( ${#problems[@]} > 0 )); then
     {
         echo '## ISO build blocked: package pins no longer match the repos'
@@ -130,5 +152,14 @@ fi
     echo '| package | pinned | repos now have | status |'
     echo '| --- | --- | --- | --- |'
     printf '%s\n' "${table_rows[@]}"
+    if (( desktop_count > 0 )); then
+        echo
+        echo "### Client desktop set"
+        echo
+        echo "\`pkg/otter-installer/files/desktop.packages\`: $desktop_count packages, all resolve against the configured repos."
+    fi
 } >>"$summary"
 printf 'check-pins: all pins resolve\n'
+if (( desktop_count > 0 )); then
+    printf 'check-pins: client desktop set resolves (%d packages)\n' "$desktop_count"
+fi
