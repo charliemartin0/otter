@@ -44,6 +44,23 @@ built from changed, and the kit moves to it only if the new image builds and
 starts; the image it replaced stays behind as `otter-holt:local-previous` for
 `otter-holt rollback`. See `docs/updates.md`.
 
+## Credentials
+
+Three kinds of credential live on a machine - each kit's GitHub token, the
+raft's Tailscale OAuth client, and anything you add - and one command covers all
+of them. Values are read from stdin only and never appear in argv, an
+environment variable or `list`'s output.
+
+```sh
+sudo otter-secret list                 # what exists, when, who consumes it, never a value
+sudo otter-secret set github-token < ~/github-token.txt
+sudo otter-secret rotate tailscale-oauth   # verified, then proven live
+sudo otter-secret rm my-api-key        # refuses while a running unit needs it
+```
+
+A rotation restarts the kit and makes it authenticate with the new value; a
+rotation that cannot take effect is a loud failure. See `docs/secrets.md`.
+
 ## Is this machine healthy?
 
 ```sh

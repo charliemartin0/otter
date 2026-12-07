@@ -66,20 +66,23 @@ usage: otter-raft <command> [options]
 Mint and manage the join keys of an otter raft. The server holds a scoped
 Tailscale OAuth client; a client never visits the Tailscale console.
 
-  rotate-credentials [--pool]
+  rotate-credentials [--pool] [--remove]
         Store or replace the Tailscale OAuth client. The value is read from
         stdin as one line, client-id:client-secret, never from an argument
         (argv is visible in ps). On a terminal the input is not echoed.
         The new client is verified before the old one is replaced.
         --pool stores one long-lived tag:raft-client auth key instead, for
-        the pool fallback.
+        the pool fallback. --remove deletes the stored credential (and with
+        --pool, the stored pool key) and says what stops working; it takes
+        no value. otter-secret rm is the guarded operator surface over it.
 
-  credential [oauth|pool]
+  credential [oauth|pool|--state]
         Show or set how add-client mints keys. oauth (default) mints one
         single-use key per client through the OAuth client; pool serves the
         long-lived key at /etc/otter/raft/pool.key. clients and revoke use
         the OAuth client's devices:core in both modes, so pool mode keeps
-        both files.
+        both files. --state prints what is stored and how it is owned as
+        key=value lines (no value, no length), for otter-secret's list.
 
   add-client [--name NAME] [--ttl 24h]
         Mint one single-use, non-ephemeral, preauthorised key carrying
@@ -541,10 +544,87 @@ EOF
     mv -f -- "$tmp" "$CONF" || die "cannot move the configuration into $CONF"
 }
 
+# What is stored, and how it is owned, without the values: otter-secret's
+# `list` reads this instead of re-deriving where a credential lives. One
+# key=value line per field; no secret, no prefix, no length.
+file_shape() { # PATH SHAPE-CHECK -> absent|not-a-file|unreadable|empty|malformed|present
+    local path=$1 shape=$2 body=
+    if [[ ! -e $path ]]; then printf 'absent'; return 0; fi
+    if [[ ! -f $path || -L $path ]]; then printf 'not-a-file'; return 0; fi
+    [[ -r $path ]] || { printf 'unreadable'; return 0; }
+    body=$(head -n1 -- "$path" 2>/dev/null || true)
+    body=${body%$'\r'}
+    if [[ -z $body ]]; then printf 'empty'; return 0; fi
+    if "$shape" "$body"; then printf 'present'; else printf 'malformed'; fi
+}
+
+oauth_shape() {
+    [[ -n $(cred_field TS_OAUTH_CLIENT_ID) && -n $(cred_field TS_OAUTH_CLIENT_SECRET) ]]
+}
+
+pool_shape() {
+    [[ ${1:-} == tskey-auth-* ]]
+}
+
+cmd_credential_state() {
+    local mode= oauth_state= pool_state= omode= oowner= pmode= powner= pool=
+    mode=$(credential_mode 2>/dev/null) || mode=invalid
+    pool=$(pool_key_path)
+    oauth_state=$(file_shape "$CREDENTIALS" oauth_shape)
+    pool_state=$(file_shape "$pool" pool_shape)
+    if [[ -e $CREDENTIALS ]]; then
+        omode=$(stat -c %a -- "$CREDENTIALS" 2>/dev/null) || omode=unknown
+        oowner=$(stat -c %u -- "$CREDENTIALS" 2>/dev/null) || oowner=unknown
+    fi
+    if [[ -e $pool ]]; then
+        pmode=$(stat -c %a -- "$pool" 2>/dev/null) || pmode=unknown
+        powner=$(stat -c %u -- "$pool" 2>/dev/null) || powner=unknown
+    fi
+    printf 'mode=%s\n' "$mode"
+    printf 'oauth_path=%s\n' "$CREDENTIALS"
+    printf 'oauth_state=%s\n' "$oauth_state"
+    printf 'oauth_mode=%s\n' "${omode:-unknown}"
+    printf 'oauth_owner=%s\n' "${oowner:-unknown}"
+    printf 'pool_path=%s\n' "$pool"
+    printf 'pool_state=%s\n' "$pool_state"
+    printf 'pool_mode=%s\n' "${pmode:-unknown}"
+    printf 'pool_owner=%s\n' "${powner:-unknown}"
+}
+
+# Removing is the package's own verb because it owns where the files live; the
+# guard that says "this machine still needs it" is otter-secret's.
+cmd_remove_credentials() {
+    local pool=0 path= what=
+    while (($#)); do
+        case $1 in
+            --pool) pool=1; shift ;;
+            *) die "rotate-credentials --remove takes only --pool" ;;
+        esac
+    done
+    if ((pool)); then
+        path=$(pool_key_path); what="raft pool key"
+    else
+        path=$CREDENTIALS; what="Tailscale OAuth credential"
+    fi
+    [[ -e $path ]] || die "no $what at $path: nothing to remove"
+    [[ -f $path && ! -L $path ]] || die "$path is not a regular file (or is a symlink): refusing to remove it"
+    rm -f -- "$path" || die "cannot remove $path"
+    info "removed $path"
+    if ((pool)); then
+        info "pool mode has nothing to hand out until 'rotate-credentials --pool' stores a key again"
+    else
+        info "add-client, clients and revoke fail until 'rotate-credentials' stores one again (docs/raft.md)"
+    fi
+}
+
 cmd_credential() {
     local want=${1:-} mode
-    (($# <= 1)) || die "credential takes at most one argument: oauth or pool"
+    (($# <= 1)) || die "credential takes at most one argument: oauth, pool or --state"
     case $want in
+        --state)
+            cmd_credential_state
+            return 0
+            ;;
         '')
             mode=$(credential_mode)
             info "mode: $mode"
@@ -602,23 +682,29 @@ cmd_store_pool_key() {
     printf '%s\n' "$line" >"$tmp"
     chmod 0600 "$tmp"
     mv -f -- "$tmp" "$path" || die "cannot move the pool key into $path"
-    info "stored $path ($(stat -c %a -- "$path"), $(stat -c %s -- "$path") bytes)"
+    info "stored $path ($(stat -c %a -- "$path"))"
     info "one long-lived key: every client joins with it until you rotate it in the console"
     info "switch this server to it with: sudo $prog credential pool"
 }
 
 cmd_rotate_credentials() {
-    local line id secret dir tmp mode
-    case ${1:-} in
-        '') ;;
-        --pool)
-            (($# == 1)) || die "rotate-credentials --pool takes no further arguments"
-            cmd_store_pool_key
-            return 0
-            ;;
-        -h | --help) usage; exit 0 ;;
-        *) die "the credential is read from stdin, never from an argument (argv is visible in ps): '$prog rotate-credentials < file'" ;;
-    esac
+    local line id secret dir tmp mode pool=0 remove=0
+    while (($#)); do
+        case $1 in
+            --pool) pool=1; shift ;;
+            --remove) remove=1; shift ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "the credential is read from stdin, never from an argument (argv is visible in ps): '$prog rotate-credentials < file'" ;;
+        esac
+    done
+    if ((remove)); then
+        if ((pool)); then cmd_remove_credentials --pool; else cmd_remove_credentials; fi
+        return 0
+    fi
+    if ((pool)); then
+        cmd_store_pool_key
+        return 0
+    fi
 
     if [[ -t 0 ]]; then
         printf 'Tailscale OAuth client (client-id:client-secret, input hidden): ' >&2
@@ -676,7 +762,7 @@ EOF
         rm -f -- "$tmp"
         die "cannot move the new credential into $CREDENTIALS"
     }
-    info "stored $CREDENTIALS ($(stat -c %a -- "$CREDENTIALS"), $(stat -c %s -- "$CREDENTIALS") bytes)"
+    info "stored $CREDENTIALS ($(stat -c %a -- "$CREDENTIALS"))"
     info "this client can mint single-use $CLIENT_TAG keys and list/remove client devices"
 }
 

@@ -240,16 +240,18 @@ server_install_holt() {
     # and an [otter] dependency there fails the build.
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-holt otter-raft otter-first-boot otter-apps
-pacman -Q otter-holt otter-raft otter-first-boot otter-apps
+pacman -S --noconfirm --needed otter-holt otter-raft otter-secret otter-first-boot otter-apps
+pacman -Q otter-holt otter-raft otter-secret otter-first-boot otter-apps
 EOF
     [[ -x $TARGET/usr/bin/otter-apps ]] ||
         die "otter-apps is not executable in the target: the first boot would have no picker to offer"
     [[ -x $TARGET/usr/bin/otter-raft ]] ||
         die "otter-raft is not executable in the target: the server could not mint a client's join key"
+    [[ -x $TARGET/usr/bin/otter-secret ]] ||
+        die "otter-secret is not executable in the target: the machine would have no way to list or rotate its credentials"
     [[ -x $TARGET/usr/bin/otter-pair ]] ||
         die "otter-pair is not executable in the target: the machine would boot with no way to pair it"
-    info "step 3/7: otter-holt, otter-raft, otter-first-boot and otter-apps installed into the target from [otter]"
+    info "step 3/7: otter-holt, otter-raft, otter-secret, otter-first-boot and otter-apps installed into the target from [otter]"
 }
 
 # Step 4: build the kit image as the agent user, with the target's agent home
@@ -348,6 +350,7 @@ Otter server - role: server, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
   pairing   sudo otter-pair        (the kit is parked at pairing-needed until then)
   wizard    sudo otter-first-boot --redo   (pairing, then the app picker)
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
+  secrets   sudo otter-secret list         (what this machine stores; never a value)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf
 EOF

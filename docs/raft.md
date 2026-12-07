@@ -92,14 +92,17 @@ server-shaped secret and belongs on the server only.
 ### Store it on the server
 
 ```sh
-sudo otter-raft rotate-credentials
+sudo otter-secret set tailscale-oauth
 Tailscale OAuth client (client-id:client-secret, input hidden):
 ```
 
 Paste **one line**, `client-id:client-secret`, and press Enter. The input is not
 echoed; it is read from stdin, never from argv or an environment variable. The
-command exchanges a token first and only then replaces the file, so a typo
-leaves the working credential in place. It creates
+credential is exchanged for a token first and only then replaces the stored one,
+so a typo leaves the working credential in place, and the command goes on to
+prove the new client can list the raft's devices. `sudo otter-raft
+rotate-credentials` is the same storage without that wrapper, and
+`docs/secrets.md` is the surface over every credential a machine keeps. It creates
 `/etc/otter/raft/credentials`, mode 0600 root, from a temporary file written in
 the same directory and renamed.
 
@@ -111,8 +114,8 @@ TS_OAUTH_CLIENT_SECRET="tskey-client-…"
 ```
 
 Keep it out of backups and configuration management. To rotate, create a new
-OAuth client, run `rotate-credentials` again, confirm the old one is gone from
-**Trust credentials**, and delete the old client there.
+OAuth client, run `sudo otter-secret rotate tailscale-oauth`, confirm the old one
+is gone from **Trust credentials**, and delete the old client there.
 
 ## First client
 
@@ -238,9 +241,9 @@ happen:
 
 | What happened | What still works | What to do |
 | --- | --- | --- |
-| The OAuth client secret was rotated in the console | every joined client; the nodes' own keys are independent | create/keep the new secret, run `rotate-credentials` with it |
-| The OAuth client was deleted or lost its scopes/tag | every joined client | create a new OAuth client, `rotate-credentials`, delete the old one |
-| The credential file is missing or unreadable | every joined client | `rotate-credentials` |
+| The OAuth client secret was rotated in the console | every joined client; the nodes' own keys are independent | create/keep the new secret, run `otter-secret rotate tailscale-oauth` with it |
+| The OAuth client was deleted or lost its scopes/tag | every joined client | create a new OAuth client, `otter-secret rotate tailscale-oauth`, delete the old one |
+| The credential file is missing or unreadable | every joined client | `otter-secret set tailscale-oauth` |
 | Tailscale returns 401/403 from `add-client`, `clients` or `revoke` | every joined client | read the message: it names the client, scopes and tag; fix the credential and rotate |
 | `400 requested tags … are invalid or not permitted` | the tag is not on the credential's **Auth keys** scope, or `tagOwners` does not let the credential assign it (see "the tag has to be granted twice") | fix both halves; no reinstall |
 
@@ -249,8 +252,10 @@ that use the credential. A server whose credential is broken can still be
 reached by its clients; it just cannot add or remove one until the credential
 is fixed.
 
-`rotate-credentials` verifies the new client against the token endpoint before
-replacing the file, so a wrong secret never takes the working one away.
+`otter-secret rotate tailscale-oauth` (and `rotate-credentials` under it)
+verifies the new client against the token endpoint before replacing the file, so
+a wrong secret never takes the working one away, and then proves the stored
+client by listing the raft. `docs/secrets.md` has the full rotation story.
 
 ## Troubleshooting
 
@@ -280,9 +285,12 @@ server, and every client joins with it. The **client** UX is identical
 2. On the server, store it (read from stdin, 0600, never argv):
 
    ```sh
-   sudo otter-raft rotate-credentials --pool
+   sudo otter-secret set tailscale-pool
    Tailscale pool auth key (tag tag:raft-client, input hidden):
    ```
+
+   (`sudo otter-raft rotate-credentials --pool` writes the same file without
+   the `otter-secret` wrapper.)
 
    It lands at `/etc/otter/raft/pool.key`.
 3. Switch the server:

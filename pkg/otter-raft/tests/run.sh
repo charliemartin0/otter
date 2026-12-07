@@ -289,7 +289,10 @@ expect_eq "revoke: ambiguous target is not dialled" 0 "$(wc -c <"$root/delete.lo
 
 export STUB_DEVICES=$DEVICES
 reset_logs
-out=$("$cli" revoke laptop 2>&1)
+# </dev/null: the refusal is the command finding no answer on stdin, and under
+# `makepkg` check() stdin is the invoking terminal - without the redirect this
+# test sits at the prompt forever.
+out=$("$cli" revoke laptop </dev/null 2>&1)
 rc=$?
 expect_eq "revoke: refuses an unconfirmed revoke" 1 "$rc"
 expect_in "revoke: says to pass --yes" "--yes" "$out"
@@ -354,6 +357,43 @@ out=$(printf '%s\n' 'not-a-key' | "$cli" rotate-credentials --pool 2>&1)
 rc=$?
 expect_eq "rotate --pool: refuses a non-key" 1 "$rc"
 expect_eq "rotate --pool: the stored key is unchanged" "$POOLKEY" "$(cat "$POOL")"
+
+# --- state: what is stored and how it is owned, never the value -----------
+reset_logs
+out=$("$cli" credential --state 2>&1)
+rc=$?
+expect_eq "state: exit 0" 0 "$rc"
+expect_in "state: names the mode" "mode=oauth" "$out"
+expect_in "state: names the oauth path" "oauth_path=$CRED" "$out"
+expect_in "state: reports the oauth credential present" "oauth_state=present" "$out"
+expect_in "state: reports its mode" "oauth_mode=600" "$out"
+expect_in "state: names the pool path" "pool_path=$POOL" "$out"
+expect_in "state: reports the pool key present" "pool_state=present" "$out"
+expect_missing "state: never prints the client secret" "$SECRET" "$out"
+expect_missing "state: never prints a prefix of it" "${SECRET:0:14}" "$out"
+expect_missing "state: never prints the pool key" "$POOLKEY" "$out"
+
+# --- remove: the package owns the file and says what stops working --------
+cp -- "$CRED" "$root/cred.bak"
+out=$("$cli" rotate-credentials --remove 2>&1)
+rc=$?
+expect_eq "remove: exit 0" 0 "$rc"
+expect_eq "remove: the credential is gone" "gone" "$([[ -e $CRED ]] && echo there || echo gone)"
+expect_in "remove: names what stops working" "add-client" "$out"
+out=$("$cli" credential --state 2>&1)
+expect_in "remove: state reports it absent" "oauth_state=absent" "$out"
+out=$("$cli" rotate-credentials --remove 2>&1)
+rc=$?
+expect_eq "remove: a second remove fails" 1 "$rc"
+cp -- "$root/cred.bak" "$CRED"
+chmod 0600 "$CRED"
+
+out=$("$cli" rotate-credentials --pool --remove 2>&1)
+rc=$?
+expect_eq "remove --pool: exit 0" 0 "$rc"
+expect_eq "remove --pool: the pool key is gone" "gone" "$([[ -e $POOL ]] && echo there || echo gone)"
+expect_in "remove --pool: says what stops working" "pool" "$out"
+expect_in "remove: the credential survived" "oauth_state=present" "$("$cli" credential --state 2>&1)"
 
 # --- help / version --------------------------------------------------------
 out=$("$cli" version)

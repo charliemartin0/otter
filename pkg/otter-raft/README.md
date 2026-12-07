@@ -32,13 +32,18 @@ is never written to a log.
 
 ## Use
 
-    sudo otter-raft rotate-credentials    # paste client-id:client-secret, hidden
+    sudo otter-secret set tailscale-oauth # paste client-id:client-secret, hidden
+    sudo otter-raft rotate-credentials    # the same storage, without the wrapper
     sudo otter-raft credential            # oauth (default) or pool
     sudo otter-raft add-client --name laptop --ttl 24h
     #  -> otter-client join tskey-auth-…   (printed once; paste on the new machine)
     sudo otter-raft clients
     sudo otter-raft revoke laptop
     sudo otter-raft revoke laptop --yes   # scripts: no prompt
+
+`otter-secret` (`docs/secrets.md`) wraps this: it stores from stdin, proves the
+new client by listing the raft, and guards removal. `credential --state` and
+`rotate-credentials --remove [--pool]` are the machine-facing halves of that.
 
 `rotate-credentials --pool` stores one long-lived tagged key at
 `/etc/otter/raft/pool.key`, and `credential pool` makes `add-client` serve it;
