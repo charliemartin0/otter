@@ -1,0 +1,80 @@
+name = "join"
+summary = "a client installs without a tailnet, joins with a server-minted key, and reaches the server as itself"
+proves = [
+    "a client installs with an invalid auth key and continues offline, so the installed machine has no tailnet of its own",
+    "the server mints one single-use key with otter-raft add-client and the client joins with it, nothing hand-minted",
+    "the joined node really carries tag:raft-client (the tag comes from the key) and this raft's own server answers it",
+    "the server saw SSH_CLIENT from the guest's own tailnet address, not the host's, so the reachability is the guest's",
+    "otter-raft clients lists the client on the server and otter-status on the client exits 0",
+]
+interactive = false
+requires = ["OTTER_TS_SERVER_AUTH_KEY", "OTTER_TS_OAUTH_CLIENT_ID", "OTTER_TS_OAUTH_CLIENT_SECRET"]
+
+[[vms]]
+id = "server"
+role = "server"
+hostname = "otter-server"
+
+[[vms]]
+id = "client1"
+role = "client"
+hostname = "otter-client1"
+for = "client1"
+
+[[steps]]
+do = "install"
+vm = "server"
+
+[[steps]]
+do = "install"
+vm = "client1"
+
+[[steps]]
+do = "boot"
+vm = "server"
+
+[[steps]]
+do = "boot"
+vm = "client1"
+
+[[steps]]
+do = "run"
+vm = "client1"
+cmd = "tailscale status 2>&1 | head -n3; grep OTTER_TAILSCALE_JOINED /etc/otter/host.conf"
+expect_exit = 0
+
+[[steps]]
+do = "set_raft_credential"
+vm = "server"
+
+[[steps]]
+do = "mint_client_key"
+vm = "server"
+name = "otter-client1"
+for = "client1"
+
+[[steps]]
+do = "join_client"
+vm = "client1"
+key = "mint:otter-client1"
+
+[[steps]]
+do = "assert_tags"
+vm = "client1"
+tag = "tag:raft-client"
+
+[[steps]]
+do = "assert_source_identity"
+vm = "client1"
+expect = "own"
+
+[[steps]]
+do = "assert_clients_list"
+vm = "server"
+contains = "otter-client1"
+
+[[steps]]
+do = "status"
+vm = "client1"
+checks_ok = ["role", "tailnet", "tag", "path", "identity", "package"]
+allow_warn = ["server"]

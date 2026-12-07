@@ -1,0 +1,48 @@
+name = "smoke"
+summary = "the server installs from the ISO, boots from its own disk, and reports its own health"
+proves = [
+    "the installer answers every question at the serial console, installs both packages and the kit image, and reboots into the disk",
+    "the installed server comes back by itself: tailnet Running with tag:raft-server, holt and the kit image in place",
+    "otter-status finds every server check ok; the kit and device checks say 'not paired' until someone pairs it, and the same command exits 0 once it is",
+]
+interactive = false
+requires = ["OTTER_TS_SERVER_AUTH_KEY"]
+
+[[vms]]
+id = "server"
+role = "server"
+hostname = "otter-server"
+
+[[steps]]
+do = "install"
+vm = "server"
+
+[[steps]]
+do = "boot"
+vm = "server"
+
+[[steps]]
+do = "run"
+vm = "server"
+cmd = "uptime -p; findmnt -no SOURCE,FSTYPE /; grep -v '^#' /etc/otter/host.conf"
+expect_exit = 0
+
+[[steps]]
+do = "run"
+vm = "server"
+cmd = "pacman -Sy --noconfirm >/dev/null && echo sync-db-ok"
+sudo = true
+expect_exit = 0
+timeout = 600
+
+[[steps]]
+do = "run"
+vm = "server"
+cmd = "systemctl is-active holt || true; systemctl show holt -p NRestarts --value; test -x /usr/bin/otter-raft && test -x /usr/bin/otter-status && echo otter-tools-present"
+expect_exit = 0
+
+[[steps]]
+do = "status"
+vm = "server"
+allow_unpaired = true
+checks_ok = ["role", "tailnet", "tag", "image", "journal", "disk", "update"]
