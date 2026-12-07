@@ -72,7 +72,10 @@ usage: $prog <verb>
             only: no build, no root
   token     store the kit's GitHub fine-grained token, read from stdin (never
             from an argument: argv is visible in ps), or remove it with
-            --remove; the kit is mounted read-only at /run/secrets/otter/
+            --remove; the kit is mounted read-only at /run/secrets/otter/.
+            --state reports what is stored and whether the running kit has it
+            (no value, no length, for otter-secret's list); --verify asks
+            github.com from inside the kit whether the token still works
   doctor    report the health of the unit, the kit, the image and the
             credentials seam; run it as root (or as the agent user)
 
@@ -647,6 +650,98 @@ cmd_image() {
 }
 
 
+# The kit's token state without reading the value: what is stored, how it is
+# owned, and whether the running kit has this copy. Machine-readable key=value
+# lines with no secret and no length in them, because otter-secret's `list` is
+# built on this output and has to be safe to run in front of anyone.
+cmd_token_state() {
+    local tok=$OTTER_HOLT_CREDENTIALS/github-token
+    local state=absent perm= owner= dperm= unit_state= container_state=no-agent loaded=unknown
+    local body= uid= names= out= rc=0
+
+    if [[ -d $OTTER_HOLT_CREDENTIALS ]]; then
+        dperm=$(stat -c %a -- "$OTTER_HOLT_CREDENTIALS" 2>/dev/null) || dperm=unknown
+    fi
+    if [[ -e $tok ]]; then
+        if [[ ! -f $tok ]]; then
+            state=not-a-file
+        elif [[ ! -r $tok ]]; then
+            state=unreadable
+        else
+            perm=$(stat -c %a -- "$tok" 2>/dev/null) || perm=unknown
+            owner=$(stat -c %u -- "$tok" 2>/dev/null) || owner=unknown
+            body=$(cat -- "$tok" 2>/dev/null) || body=
+            body=${body%$'\r'}
+            if [[ -z $body ]]; then state=empty
+            elif token_shape_ok "$body"; then state=present
+            else state=malformed; fi
+        fi
+    fi
+
+    unit_state=$(systemctl is-active "$unit" 2>/dev/null) || true
+    uid=$(agent_uid) || uid=
+    if [[ -z $uid ]]; then
+        container_state=no-agent
+    else
+        container_state=stopped
+        names=$(as_agent podman ps --filter "name=^${container}$" --format '{{.Names}}' 2>/dev/null) || names=
+        [[ $names == "$container" ]] && container_state=running
+    fi
+
+    case $state in
+        present)
+            if [[ $container_state != running ]]; then
+                loaded=no-container
+            else
+                set +e
+                out=$(as_agent timeout 30 podman exec "$container" otter-credentials status 2>&1)
+                rc=$?
+                set -e
+                if (( rc == 0 )); then
+                    loaded=yes
+                elif [[ $out == *"executable file not found"* || $out == *"no such file or directory"* ]]; then
+                    loaded=image-without-seam
+                else
+                    loaded=stale
+                fi
+            fi
+            ;;
+        absent | empty) loaded=absent ;;
+        *) loaded=broken ;;
+    esac
+
+    printf 'path=%s\n' "$tok"
+    printf 'kit=%s\n' "$OTTER_HOLT_KIT"
+    printf 'agent_uid=%s\n' "${uid:-unknown}"
+    printf 'stored=%s\n' "$state"
+    printf 'mode=%s\n' "${perm:-unknown}"
+    printf 'owner=%s\n' "${owner:-unknown}"
+    printf 'dir_mode=%s\n' "${dperm:-missing}"
+    printf 'unit=%s\n' "${unit_state:-unknown}"
+    printf 'container=%s\n' "$container_state"
+    printf 'loaded=%s\n' "$loaded"
+}
+
+# Ask github.com, from inside the running kit, whether the token the kit holds
+# works. The classification is shared with doctor so the two cannot disagree;
+# nothing from the token itself is ever printed.
+cmd_token_verify() {
+    local uid= names=
+    uid=$(agent_uid) || die "user $OTTER_AGENT_USER does not exist: there is no kit to ask"
+    names=$(as_agent podman ps --filter "name=^${container}$" --format '{{.Names}}' 2>/dev/null) || names=
+    if [[ $names != "$container" ]]; then
+        printf 'live=no-container\n'
+        return 3
+    fi
+    github_auth_probe
+    case $probe_class in
+        ok) printf 'live=ok\n'; return 0 ;;
+        rejected) printf 'live=rejected\n'; return 1 ;;
+        unreachable) printf 'live=unreachable\n'; return 1 ;;
+        *) printf 'live=failed\n'; return 1 ;;
+    esac
+}
+
 # Store the kit's GitHub token, or remove it. The value is read from stdin and
 # only from stdin: as an argument it would sit in `ps` and /proc/<pid>/cmdline
 # for the life of the call. It is written as the agent user, 0600, into the one
@@ -656,6 +751,16 @@ cmd_token() {
     case ${1:-} in
         '') ;;
         --remove) remove=yes ;;
+        --state)
+            (($# == 1)) || die "--state takes no further arguments"
+            cmd_token_state
+            return 0
+            ;;
+        --verify)
+            (($# == 1)) || die "--verify takes no further arguments"
+            cmd_token_verify
+            return
+            ;;
         -h | --help) usage; exit 0 ;;
         *)
             die "the token is read from stdin, never from an argument (argv is visible in ps): '$prog token < file'"
@@ -722,10 +827,9 @@ cmd_token() {
     as_agent mv -f -- "$tmp" "$tok" || die "cannot move $tmp into place as $tok"
     trap - EXIT
 
-    local size mode
-    size=$(stat -c %s -- "$tok" 2>/dev/null) || die "wrote $tok but cannot stat it"
+    local mode
     mode=$(stat -c '%a %u:%g' -- "$tok" 2>/dev/null) || die "wrote $tok but cannot stat it"
-    info "stored $tok ($mode, $size bytes) for kit $OTTER_HOLT_KIT"
+    info "stored $tok ($mode) for kit $OTTER_HOLT_KIT"
     local extra
     extra=$(find "$dir" -mindepth 1 -maxdepth 1 -type f ! -name github-token ! -name '.github-token.*' 2>/dev/null)
     if [[ -n $extra ]]; then
@@ -815,30 +919,49 @@ doctor_token_extra_files() {
     problems=$((problems + 1))
 }
 
+# github_auth_probe: ask the running kit's own gh whether github.com accepts
+# the token it holds. Sets probe_class (ok, rejected, unreachable, failed) and
+# probe_out. Shared by `doctor` and `token --verify` so their verdicts cannot
+# disagree.
+github_auth_probe() {
+    probe_out=
+    probe_class=failed
+    set +e
+    probe_out=$(as_agent timeout 30 podman exec "$container" gh auth status 2>&1)
+    probe_rc=$?
+    set -e
+    if [[ $probe_out == *"Logged in to github.com"* ]]; then
+        probe_class=ok
+    elif [[ $probe_out =~ (HTTP\ 401|Bad\ credentials|Requires\ authentication|authentication\ failed) ]]; then
+        probe_class=rejected
+    elif (( probe_rc == 124 )) || [[ $probe_out =~ (dial\ tcp|no\ such\ host|Could\ not\ resolve|network\ is\ unreachable|Temporary\ failure|context\ deadline) ]]; then
+        probe_class=unreachable
+    fi
+    return 0
+}
+
 # Whether the token in the running kit works, in words that tell a rejected
 # token apart from a github.com the kit cannot reach.
 doctor_github_auth() {
-    local out= rc=0
-    set +e
-    out=$(as_agent timeout 30 podman exec "$container" gh auth status 2>&1)
-    rc=$?
-    set -e
-    if [[ $out == *"Logged in to github.com"* ]]; then
-        report github "gh auth status: logged in to github.com ($(grep -Eo 'account [^ ]+|as [^ ]+' <<<"$out" | head -n1 | sed 's/^account //; s/^as //'))"
-        return 0
-    fi
-    if [[ $out =~ (HTTP\ 401|Bad\ credentials|Requires\ authentication|authentication\ failed) ]]; then
-        report github "github.com REJECTED the token (401): expired, revoked, or not scoped to the repo"
-        hint "store a fresh fine-grained token (contents: read, that repository): 'sudo $prog token', then 'sudo systemctl restart $unit'"
-        problems=$((problems + 1))
-        return 1
-    fi
-    if (( rc == 124 )) || [[ $out =~ (dial\ tcp|no\ such\ host|Could\ not\ resolve|network\ is\ unreachable|Temporary\ failure|context\ deadline) ]]; then
-        report github "could not reach github.com: this says nothing about the token"
-        hint "check the kit's network: podman exec $container getent hosts github.com"
-        return 1
-    fi
-    report github "gh auth status failed (exit $rc): $(tail -n1 <<<"$out")"
+    github_auth_probe
+    case $probe_class in
+        ok)
+            report github "gh auth status: logged in to github.com ($(grep -Eo 'account [^ ]+|as [^ ]+' <<<"$probe_out" | head -n1 | sed 's/^account //; s/^as //'))"
+            return 0
+            ;;
+        rejected)
+            report github "github.com REJECTED the token (401): expired, revoked, or not scoped to the repo"
+            hint "store a fresh fine-grained token (contents: read, that repository): 'sudo $prog token', then 'sudo systemctl restart $unit'"
+            problems=$((problems + 1))
+            return 1
+            ;;
+        unreachable)
+            report github "could not reach github.com: this says nothing about the token"
+            hint "check the kit's network: podman exec $container getent hosts github.com"
+            return 1
+            ;;
+    esac
+    report github "gh auth status failed (exit $probe_rc): $(tail -n1 <<<"$probe_out")"
     hint "gh and git are wired at image build time: if the image predates that, 'sudo $prog rebuild && sudo systemctl restart $unit'"
     problems=$((problems + 1))
     return 1
