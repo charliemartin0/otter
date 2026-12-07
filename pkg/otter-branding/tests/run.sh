@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# What every build of otter-branding proves before the package exists.
+#
+# This package is mostly data, so the checks are about the data claiming the
+# truth: the artwork set matches its credits one for one, every credit names a
+# licence and a source link, every JSON/XML file parses, the QML and the layout
+# template are structurally sane, the background lists agree with the images on
+# disk, and the CLI is a valid bash script.
+#
+# No network, no display, no root: this runs inside makepkg's check().
+set -euo pipefail
+
+startdir=${startdir:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}
+cd -- "$startdir"
+
+fail=0
+ok() { printf 'ok   %s\n' "$*"; }
+bad() {
+    printf 'FAIL %s\n' "$*" >&2
+    fail=1
+}
+
+echo "== cli"
+bash -n otter-branding && ok "otter-branding parses" || bad "otter-branding has a syntax error"
+grep -q 'readonly look_and_feel=org.otter.desktop' otter-branding &&
+    ok "the CLI names the shipped theme" || bad "the CLI does not name org.otter.desktop"
+# The apply step must be a no-op after the stamp exists: that is the whole
+# contract, so the stamp check is asserted rather than assumed.
+grep -q 'stamped_version' otter-branding &&
+    grep -q 'already applied' otter-branding &&
+    ok "apply is stamped and idempotent" || bad "apply does not consult a stamp file"
+# The apply path must not depend on a Qt display: plasma-apply-lookandfeel
+# aborts (exit 134) from an autostart on a busy boot, which is why the keys are
+# written directly and only the layout goes through D-Bus.
+grep -qE '^[^#]*plasma-apply-lookandfeel' otter-branding &&
+    bad "apply still calls plasma-apply-lookandfeel" || ok "apply does not need a display"
+grep -q 'evaluateScript' otter-branding &&
+    ok "the layout is pushed through plasmashell" || bad "apply never applies the panel layout"
+grep -q 'kwriteconfig6' otter-branding &&
+    ok "the config keys are written with kwriteconfig6" || bad "apply does not write config keys"
+
+echo "== theme files"
+for path in \
+    files/look-and-feel/org.otter.desktop/metadata.json \
+    files/look-and-feel/org.otter.desktop/contents/defaults \
+    files/look-and-feel/org.otter.desktop/contents/layouts/org.otter.desktop.js \
+    files/look-and-feel/org.otter.desktop/contents/splash/Splash.qml \
+    files/look-and-feel/org.otter.desktop/contents/splash/images/otter-mark.png \
+    files/color-schemes/Otter.colors \
+    files/color-schemes/Otter-Light.colors \
+    files/konsole/Otter.colorscheme \
+    files/konsole/Otter.profile \
+    files/sddm-theme/Main.qml \
+    files/sddm-theme/Field.qml \
+    files/sddm-theme/backgrounds.js \
+    files/sddm-theme/metadata.desktop \
+    files/sddm-theme/theme.conf \
+    files/sddm.conf.d/10-otter.conf \
+    files/brand/otter-mark.svg \
+    files/brand/otter-wordmark.svg \
+    files/xdg/autostart/otter-branding.desktop; do
+    [[ -s $path ]] && ok "$path" || bad "$path is missing or empty"
+done
+
+python3 - <<'PY' || fail=1
+import json, sys, xml.etree.ElementTree as ET
+from pathlib import Path
+
+bad = []
+
+def check(cond, msg):
+    if not cond:
+        bad.append(msg)
+
+for p in Path("files").rglob("*.json"):
+    try:
+        json.loads(p.read_text())
+    except Exception as e:
+        bad.append(f"{p}: {e}")
+
+for p in Path("files").rglob("*.svg"):
+    try:
+        ET.parse(p)
+    except Exception as e:
+        bad.append(f"{p}: {e}")
+
+lnf = json.loads(Path("files/look-and-feel/org.otter.desktop/metadata.json").read_text())
+check(lnf["KPlugin"]["Id"] == "org.otter.desktop", "look-and-feel Id must be org.otter.desktop")
+check(lnf.get("KPackageStructure") == "Plasma/LookAndFeel", "KPackageStructure must be Plasma/LookAndFeel")
+check("X-Plasma-APIVersion" in lnf["KPlugin"], "the look-and-feel must declare X-Plasma-APIVersion")
+
+defaults = Path("files/look-and-feel/org.otter.desktop/contents/defaults").read_text()
+check("ColorScheme=Otter" in defaults, "defaults must select the Otter colour scheme")
+check("Theme=org.otter.desktop" in defaults, "defaults must select the Otter splash")
+check("font=Inter" in defaults, "defaults must set Inter for the UI font")
+check("fixed=JetBrains Mono" in defaults, "defaults must set JetBrains Mono for the fixed font")
+
+layout = Path("files/look-and-feel/org.otter.desktop/contents/layouts/org.otter.desktop.js").read_text()
+check("org.kde.slideshow" in layout, "the layout must use the slideshow wallpaper plugin")
+check("SlideInterval" in layout and "3600" in layout, "the layout must rotate hourly (3600 s)")
+check("SlideshowMode\", 0" in layout.replace("writeConfig(", ""), "the layout must ask for random order")
+check('SlidePaths", "/usr/share/backgrounds/otter"' in layout,
+      "the slideshow must read /usr/share/backgrounds/otter, not a path inside /usr/share/wallpapers")
+check('"/usr/share/wallpapers/Otter/contents/images"' not in layout,
+      "a SlidePaths under /usr/share/wallpapers enumerates nothing and falls back")
+check("panel.height = 40" in layout, "the panel must be 40px")
+check("panel.floating = true" in layout, "the panel must float")
+check('location = "top"' in layout, "the panel must sit at the top")
+for widget in ("kickoff", "icontasks", "systemtray", "digitalclock"):
+    check(widget in layout, f"the panel must carry {widget}")
+
+scheme = Path("files/color-schemes/Otter.colors").read_text()
+check("ColorScheme=Otter" in scheme, "the colour scheme must name itself Otter")
+check("DecorFocus" not in scheme, "typo guard")
+check("DecorationFocus=201,138,94" in scheme, "the accent must be Otter copper (201,138,94)")
+pkgbuild = Path("PKGBUILD").read_text()
+check("/usr/share/backgrounds/otter" in pkgbuild, "the package must ship the backgrounds symlink")
+check(scheme.count("[Colors:") == 8, f"expected 8 colour groups, found {scheme.count('[Colors:')}")
+
+light = Path("files/color-schemes/Otter-Light.colors").read_text()
+check("ColorScheme=OtterLight" in light, "the light scheme must name itself OtterLight")
+check("[Colors:Selection]" in light, "the light scheme needs a selection group")
+
+sddm = Path("files/sddm-theme/Main.qml").read_text()
+check("sddm.login(" in sddm, "the login theme must call sddm.login")
+check("opacity: 0.45" in sddm, "the login scrim must be 45%")
+check("width: 360" in sddm, "the login card must be 360px wide")
+check("/usr/share/wallpapers/Otter" not in sddm, "artwork paths belong in backgrounds.js")
+check("import \"backgrounds.js\"" in sddm, "the login theme must import the generated artwork list")
+
+meta = Path("files/sddm-theme/metadata.desktop").read_text()
+check("QtVersion=6" in meta, "the SDDM theme must declare QtVersion=6 or SDDM runs the Qt5 greeter")
+check("Type=sddm-theme" in meta, "the SDDM theme must declare Type=sddm-theme")
+check("Theme-API=2.0" in meta, "the SDDM theme must declare Theme-API=2.0")
+
+splash = Path("files/look-and-feel/org.otter.desktop/contents/splash/Splash.qml").read_text()
+check("property int stage" in splash, "the splash must consume the stage property")
+check("#C98A5E" in splash, "the splash progress line must be copper")
+check("#101417" in splash, "the splash background must be the view colour")
+
+if bad:
+    print("\n".join("FAIL " + b for b in bad), file=sys.stderr)
+    sys.exit(1)
+print("ok   JSON, SVG, defaults, layout, schemes, QML")
+PY
+
+echo "== artwork"
+python3 - <<'PY' || fail=1
+import re, sys
+from pathlib import Path
+
+root = Path("files/wallpapers/Otter")
+images = sorted((root / "contents/images").glob("*.jpg"))
+credits = (root / "credits.md").read_text()
+
+rows = []
+for line in credits.splitlines():
+    if not line.startswith("| ") or line.startswith("| file ") or set(line) <= set("| -"):
+        continue
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    if cells and cells[0].endswith(".jpg"):
+        rows.append(cells)
+
+bad = []
+names = {p.name for p in images}
+listed = {c[0] for c in rows}
+if len(images) != 30:
+    bad.append(f"expected 30 shipped works, found {len(images)}")
+if names != listed:
+    bad.append(f"credits.md and the images disagree: {sorted(names ^ listed)[:4]}")
+for cells in rows:
+    if len(cells) < 6:
+        bad.append(f"credit row for {cells[0]} has {len(cells)} cells, expected 6")
+        continue
+    _, title, artist, date, link, licence = cells[:6]
+    if not title or not artist or not date:
+        bad.append(f"{cells[0]}: title, artist and date are required")
+    if not re.match(r"^https://", link):
+        bad.append(f"{cells[0]}: collection link must be an https URL")
+    if "Public domain" not in licence and "CC0" not in licence:
+        bad.append(f"{cells[0]}: licence must be public domain or CC0, got {licence!r}")
+
+for js in (root.parent.parent / "sddm-theme/backgrounds.js",):
+    text = js.read_text()
+    listed_paths = set(re.findall(r'"([^"]+\.jpg)"', text))
+    expected = {f"/usr/share/wallpapers/Otter/contents/images/{n}" for n in names}
+    if listed_paths != expected:
+        bad.append(f"{js.name} does not list exactly the shipped works")
+
+if bad:
+    print("\n".join("FAIL " + b for b in bad), file=sys.stderr)
+    sys.exit(1)
+print(f"ok   {len(images)} works credited one for one")
+PY
+
+if ((fail)); then
+    echo "tests: failed" >&2
+    exit 1
+fi
+echo "tests: ok"
