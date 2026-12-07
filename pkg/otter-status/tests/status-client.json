@@ -1,0 +1,47 @@
+{
+  "Version": "1.80.0-t123",
+  "BackendState": "Running",
+  "Self": {
+    "ID": "nClient1",
+    "HostName": "raft-client",
+    "DNSName": "raft-client.tailnet-abc.ts.net.",
+    "OS": "linux",
+    "Online": true,
+    "TailscaleIPs": ["100.110.81.59", "fd7a:115c:a1e0::2"],
+    "Tags": ["tag:raft-client"]
+  },
+  "Peer": {
+    "nServer1": {
+      "ID": "nServer1",
+      "HostName": "raft-server",
+      "DNSName": "raft-server.tailnet-abc.ts.net.",
+      "OS": "linux",
+      "Online": true,
+      "TailscaleIPs": ["100.126.3.61"],
+      "Tags": ["tag:raft-server"],
+      "SSH_HostKeys": ["ssh-ed25519 AAAA"],
+      "LastSeen": "2026-12-07T09:40:00Z"
+    },
+    "nStale1": {
+      "ID": "nStale1",
+      "HostName": "otter-1",
+      "DNSName": "otter-1.tailnet-abc.ts.net.",
+      "OS": "linux",
+      "Online": false,
+      "TailscaleIPs": ["100.76.229.51"],
+      "Tags": ["tag:raft-server"],
+      "SSH_HostKeys": ["ssh-ed25519 AAAA"],
+      "LastSeen": "2026-12-06T21:00:00Z"
+    },
+    "nNas1": {
+      "ID": "nNas1",
+      "HostName": "nas",
+      "DNSName": "nas.tailnet-abc.ts.net.",
+      "OS": "linux",
+      "Online": true,
+      "TailscaleIPs": ["100.90.0.9"],
+      "Tags": [],
+      "LastSeen": "2026-12-07T09:40:00Z"
+    }
+  }
+}

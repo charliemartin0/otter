@@ -2,7 +2,7 @@
 
 pkgname=otter-client
 pkgver=0.1.0
-pkgrel=2
+pkgrel=4
 pkgdesc='Otter client: find a server by tailnet identity and SSH to it'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -11,7 +11,9 @@ license=('custom')
 # Tailscale SSH and the one that still works when the tailnet policy does not
 # grant it. tailscale is not a hard dependency of the CLI (it reports its
 # absence in words), but a client without it cannot discover anything.
-depends=('bash' 'jq' 'openssh')
+# otter-status carries /usr/lib/otter/resolve.sh: `ssh` and `doctor` resolve the
+# path through it, so this package cannot work without it.
+depends=('bash' 'jq' 'openssh' 'otter-status')
 optdepends=('tailscale: the tailnet this client discovers servers on')
 
 # Nothing here is machine configuration: the CLI carries no host name, no
