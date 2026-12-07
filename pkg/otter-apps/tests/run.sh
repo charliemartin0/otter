@@ -218,10 +218,18 @@ if ((want_format)); then
 fi
 cat >"$out" <<'APP'
 #!/usr/bin/env bash
-if [[ ${1:-} == --appimage-extract ]]; then
-    mkdir -p squashfs-root/usr/share/icons/hicolor/256x256/apps
-    printf 'PNG' >squashfs-root/usr/share/icons/hicolor/256x256/apps/app.png
-fi
+# An image whose icon is a top-level symlink into the icon theme, like Capy's:
+# extracting the glob alone yields the link, not what it points at.
+case ${2:-} in
+    .DirIcon) ;;
+    usr/share/icons/*)
+        mkdir -p squashfs-root/usr/share/icons/hicolor/512x512/apps
+        printf 'PNG' >squashfs-root/usr/share/icons/hicolor/512x512/apps/app.png
+        ;;
+    *.png)
+        ln -sf usr/share/icons/hicolor/512x512/apps/app.png squashfs-root/app.png
+        ;;
+esac
 exit 0
 APP
 chmod 0755 "$out"
@@ -329,7 +337,10 @@ check "the run reports what it did" contains "$work/last.out" "installed (aur: s
 check "the log holds the commands" contains "$work/log/apps.log" "pacman -S --needed --noconfirm -- firefox"
 
 calls_before=$(wc -l <"$STUB_CALLS")
+record_before=$(stat -c %y "$work/state/installed/firefox")
 check "a second run succeeds" run_app install --bundle essentials --yes
+check "and leaves the record it already had" bash -c "[[ \$(stat -c %y '$work/state/installed/firefox') == '$record_before' ]]"
+check "with the source still in it" contains "$work/state/installed/firefox" "repo: firefox"
 check "and skips what is here" contains "$work/last.out" "already installed; skipped"
 tail -n "+$((calls_before + 1))" "$STUB_CALLS" >"$work/new.calls"
 check "and runs no install command" not_contains "$work/new.calls" "pacman -S --needed --noconfirm -- firefox"

@@ -289,7 +289,7 @@ install_queue() {
         if item_installed "$item" && ! item_update_pending "$item"; then
             item_running "$n" "$total" "$item" "$label"
             item_result "already installed; skipped"
-            record_installed "$item" "${ITEM_INSTALLED_SOURCE:-}" "already present"
+            record_skipped "$item" "${ITEM_INSTALLED_SOURCE:-}"
             skipped=$((skipped + 1))
             continue
         fi
