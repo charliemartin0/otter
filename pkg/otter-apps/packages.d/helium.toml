@@ -1,0 +1,20 @@
+# Helium is in no distribution repository: the AUR's `helium-browser-bin`
+# repackages upstream's own release build. That is the install, because a real
+# package updates with the rest of the system.
+#
+# The fallback is upstream's official AppImage rather than the pkgforge one the
+# plan named: helium-linux publishes its AppImage itself, its README recommends
+# it, and it warns that unlisted packaging is officially unsupported. An
+# unofficial build as the fallback for an official app is the wrong trade.
+#
+# x86_64 only: the asset name is upstream's, and there is no arm64 template yet.
+name = "helium"
+title = "Helium"
+summary = "A private Chromium browser; AUR, with upstream's AppImage as fallback."
+bundles = ["essentials"]
+sources = ["aur", "appimage"]
+aur_package = "helium-browser-bin"
+appimage_channel = "https://github.com/imputnet/helium-linux/releases/latest"
+appimage_asset = "helium-{tag}-x86_64.AppImage"
+arch = ["x86_64"]
+default = true
