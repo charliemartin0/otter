@@ -8,7 +8,7 @@ is not there. Design: `docs/design/client-role.md`.
 
 | Path | What it is |
 | --- | --- |
-| `/usr/bin/otter-client` | `find`, `join`, `ssh`, `doctor`, `version` |
+| `/usr/bin/otter-client` | `find`, `servers`, `prefer`, `join`, `ssh`, `doctor`, `version` |
 | `/usr/lib/otter/resolve.sh` | **not owned here** — the shared resolver from `otter-status`; `ssh` and `doctor` source it, so the probe and the session cannot disagree |
 | `/etc/ssh/ssh_config.d/50-otter.conf` | The SSH bound for every connection this machine makes: `ConnectTimeout 10`, `ConnectionAttempts 1`, `ServerAliveInterval 15`, `ServerAliveCountMax 3` |
 | `/usr/share/doc/otter-client/README.md` | This file |
@@ -22,8 +22,11 @@ server is whatever carries `tag:raft-server` on the tailnet right now.
     otter-client join KEY     # consume a key the server minted (root)
     otter-client find         # members carrying tag:raft-server
     otter-client find --name otter --json
-    otter-client ssh          # a session on the first server that is up
-    otter-client ssh otter -- uptime
+    otter-client servers      # every tagged server: reachability, latency, last seen
+    otter-client servers --json
+    otter-client prefer NAME  # record a default server by MagicDNS name
+    otter-client ssh          # the preferred / only / chosen server
+    otter-client ssh --to otter -- uptime
     otter-client ssh otter --tty -- sudo otter-holt doctor
     otter-client doctor       # host.conf, the tailnet, the servers, a bounded probe
     otter-status              # the whole machine, with an exit code for monitoring
@@ -32,9 +35,15 @@ server is whatever carries `tag:raft-server` on the tailnet right now.
 `ssh otter` (plain OpenSSH, MagicDNS name) works too, and is bounded by
 `50-otter.conf`.
 
-`ssh` takes `--tag`, `--user`, `--transport auto|openssh|tailscale`,
+`ssh` takes `--to NAME`, `--tag`, `--user`, `--transport auto|openssh|tailscale`,
 `--timeout SECONDS`, `--batch` (never prompt; needs a key) and `--tty`.
 Everything after `--` runs on the server instead of opening a shell.
+
+With several servers online, `ssh` uses the recorded preference, then asks (on a
+terminal) or refuses with the list and the two fixes (a script). `prefer NAME`
+records the default as a MagicDNS name in `/etc/otter/host.conf`;
+`prefer --clear` removes it. An address is refused in both `prefer` and
+`ssh --to`: the discovery contract is a tag plus a name, never an address.
 
 `join` is the other half of the server's `otter-raft add-client`: it joins the
 tailnet with the single-use key, asserts the node actually carries
