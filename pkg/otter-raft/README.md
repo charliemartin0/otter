@@ -45,8 +45,9 @@ is never written to a log.
 `clients`/`revoke` keep using the OAuth client in either mode. `docs/raft.md`
 has the trade-offs.
 
-`clients` shows `HOSTNAME`, `TAILNET IP`, `STATE` and `LAST SEEN` for every
-device carrying `tag:raft-client`. `revoke` accepts a hostname, MagicDNS name or
+`clients` shows `HOSTNAME`, `TAILNET IP`, `STATE`, `JOINED` and `LAST SEEN`
+for every device carrying `tag:raft-client`; `JOINED` is the node's creation
+time, so its age. `revoke` accepts a hostname, MagicDNS name or
 node id, refuses a target that does not carry the client tag (so the server
 itself cannot be removed with this command), and asks for confirmation unless
 `--yes` is given.

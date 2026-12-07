@@ -554,7 +554,7 @@ client_checks() {
             "power the server on; 'otter-client find' lists what else the tailnet has" ''
     elif [[ $(printf '%s\n' "$rp_rows" | online_rows | grep -c .) -gt 1 ]]; then
         ck server warn "${rp_server} is online, and $rp_matches members carry $tag" \
-            "more than one server is up: this client uses the first online one by name (otter-client find)" ''
+            "more than one server is up: --to NAME picks one, and prefer NAME records the default" ''
     elif ((rp_matches > 1)); then
         ck server ok "$rp_server (online, $tag; $rp_matches carry the tag, the others are offline)"
     else

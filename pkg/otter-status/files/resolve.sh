@@ -55,6 +55,33 @@ client_tag() {
     printf '%s' "${tag:-${OTTER_RAFT_CLIENT_TAG:-$FALLBACK_CLIENTS_TAG}}"
 }
 
+# A tailnet member is named, never addressed. The discovery contract is a tag
+# in host.conf plus an optional preference that is a MagicDNS name; an address
+# written there would be a second discovery mechanism that goes stale the
+# moment the tailnet changes (and the one a NATed guest can follow by accident).
+valid_tailnet_name() {
+    local name=$1
+    [[ -n $name && $name != *[[:space:]]* ]] || return 1
+    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9.-]*\.?$ ]] || return 1
+    [[ ! $name =~ ^[0-9.]+$ ]] || return 1
+    [[ $name != *:* && $name != */* ]] || return 1
+    return 0
+}
+
+# The optional default server: a name from host.conf, or nothing. It is read
+# through the same file the installer owns, and a value that is an address is a
+# refusal, not a fallback, because a configured address is exactly the thing
+# this contract exists to prevent.
+preferred_server() {
+    local name
+    name=$(host_conf OTTER_RAFT_PREFERRED_SERVER)
+    [[ -n $name ]] || return 1
+    if ! valid_tailnet_name "$name"; then
+        otter_die "OTTER_RAFT_PREFERRED_SERVER=$name is not a tailnet name. The discovery contract records a tag and an optional name, never an address: run 'otter-client prefer <name>'"
+    fi
+    printf '%s' "$name"
+}
+
 # The machine's role: what the record says, else what is installed. A server
 # carries otter-holt; a client carries otter-client.
 otter_role() {
@@ -211,6 +238,97 @@ row_field() {
     printf '%s' "$row" | cut -f"$n"
 }
 
+# otter_peer_latency HOST [SECONDS]
+#
+# One Tailscale-level ping: the tailnet round trip and the route it took,
+# without touching sshd. This is the latency `otter-client servers` reports;
+# `tailscale ping` is the only tool that measures the tailnet path itself, and
+# a peer that answers it is a peer whose tailnet entry is live.
+#
+# Results: pl_latency_ms (integer, empty on failure), pl_route (direct|derp).
+# Returns 0 when a pong came back.
+otter_peer_latency() {
+    local host=$1 secs=${2:-3} out line ms route s
+    pl_latency_ms='' pl_route=''
+    command -v tailscale >/dev/null 2>&1 || return 1
+    if out=$(timeout $((secs + 2)) tailscale ping --c 1 --until-direct=false \
+        --timeout "${secs}s" "$host" 2>&1); then
+        :
+    else
+        return 1
+    fi
+    line=$(printf '%s\n' "$out" | grep -E 'pong from .* in ' | tail -n1)
+    [[ -n $line ]] || return 1
+    ms=$(printf '%s\n' "$line" | sed -nE 's/.* in ([0-9]+(\.[0-9]+)?)ms.*/\1/p')
+    if [[ -z $ms ]]; then
+        s=$(printf '%s\n' "$line" | sed -nE 's/.* in ([0-9]+(\.[0-9]+)?)s.*/\1/p')
+        [[ -n $s ]] && ms=$(awk -v s="$s" 'BEGIN { printf "%d", s * 1000 }')
+    fi
+    [[ -n $ms ]] || return 1
+    route=$(printf '%s\n' "$line" | sed -nE 's/.* via ([^ ]+) in .*/\1/p')
+    case $route in
+        DERP*) pl_route=derp ;;
+        *:*) pl_route=direct ;;
+        *) pl_route='' ;;
+    esac
+    pl_latency_ms=${ms%.*}
+    return 0
+}
+
+# otter_list_servers [--tag TAG] [--name NAME] [--timeout S] [--no-ping]
+#
+# Every tailnet member that matches, with the fields a fleet listing needs:
+#   fqdn <TAB> short <TAB> online <TAB> ssh <TAB> tags <TAB> last seen
+#        <TAB> latency ms <TAB> route
+#
+# Latency is measured for online members only (`tailscale ping`); an offline
+# member is never dialled, so its latency and route stay empty. --no-ping is
+# for selection prompts, which do not need a measurement per server.
+#
+# Results: ls_rows (the rows), ls_matches (how many). Returns 2 when nothing
+# matches (resolve_rows already printed what the tailnet does have).
+otter_list_servers() {
+    local tag='' name='' secs=3 ping=1
+    while (($#)); do
+        case $1 in
+            --tag) tag=${2:-}; shift 2 || shift ;;
+            --tag=*) tag=${1#*=}; shift ;;
+            --name) name=${2:-}; shift 2 || shift ;;
+            --name=*) name=${1#*=}; shift ;;
+            --timeout) secs=${2:-}; shift 2 || shift ;;
+            --timeout=*) secs=${1#*=}; shift ;;
+            --no-ping) ping=0; shift ;;
+            *) otter_die "list_servers: unknown argument '$1'" ;;
+        esac
+    done
+    [[ $secs =~ ^[0-9]+$ ]] || otter_die "list_servers: --timeout wants a number of seconds"
+    [[ -n $tag || -n $name ]] || tag=$(servers_tag)
+
+    local rows
+    rows=$(resolve_rows "$name" "$tag") || return 2
+    # shellcheck disable=SC2034  # ls_matches is this library's documented result
+    ls_matches=$(printf '%s\n' "$rows" | grep -c . || true)
+
+    local -a out=()
+    local fqdn short online ssh tags seen lat route
+    while IFS=$'\t' read -r fqdn short online ssh tags seen; do
+        [[ -n $fqdn || -n $short ]] || continue
+        lat='' route=''
+        if ((ping)) && [[ $online == true ]]; then
+            if otter_peer_latency "${fqdn:-$short}" "$secs"; then
+                lat=$pl_latency_ms
+                route=$pl_route
+            fi
+        fi
+        out+=("$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+            "$fqdn" "$short" "$online" "$ssh" "$tags" "$seen" "$lat" "$route")")
+    done <<<"$rows"
+    ((${#out[@]})) || return 2
+    # shellcheck disable=SC2034  # ls_rows is this library's documented result
+    ls_rows=$(printf '%s\n' "${out[@]}")
+    printf '%s\n' "$ls_rows"
+}
+
 # otter_resolve_path [--name HOST] [--tag TAG] [--user USER] [--transport MODE] [--timeout S] [--no-probe]
 #
 # The one resolution: which tailnet member is the server, which transport ssh
@@ -285,19 +403,42 @@ otter_resolve_path() {
     rp_rows=$rows
     rp_matches=$(printf '%s\n' "$rows" | grep -c . || true)
 
-    local online
-    online=$(printf '%s\n' "$rows" | online_rows || true)
-    if [[ -n $online ]]; then
-        chosen=$(printf '%s\n' "$online" | head -n1)
-        rp_online=yes
-    else
-        chosen=$(printf '%s\n' "$rows" | head -n1)
-        rp_online=no
-        rp_server=$(row_field "$chosen" 1)
-        rp_node=$(row_field "$chosen" 2)
-        rp_last_seen=$(row_field "$chosen" 6)
-        rp_cause="the tailnet reports ${rp_server:-$rp_node} offline${rp_last_seen:+ (last seen $rp_last_seen)}"
-        return 1
+    local online pref
+    # A recorded preference is part of the one resolution: ssh, doctor and
+    # otter-status must not disagree about which server this machine uses. It
+    # only applies when no name was asked for (a tag still filters the
+    # candidates), and a preferred server that is offline is reported offline
+    # rather than silently skipped.
+    chosen=''
+    if [[ -z $name ]]; then
+        pref=$(preferred_server || true)
+        if [[ -n $pref ]]; then
+            chosen=$(printf '%s\n' "$rows" | awk -F'\t' -v p="$pref" '$1 == p || $2 == p { print; exit }')
+            if [[ -n $chosen && $(row_field "$chosen" 3) != true ]]; then
+                rp_online=no
+                rp_server=$(row_field "$chosen" 1)
+                rp_node=$(row_field "$chosen" 2)
+                rp_last_seen=$(row_field "$chosen" 6)
+                rp_cause="the preferred server ${rp_server:-$rp_node} is offline${rp_last_seen:+ (last seen $rp_last_seen)}"
+                return 1
+            fi
+            [[ -n $chosen ]] && rp_online=yes
+        fi
+    fi
+    if [[ -z $chosen ]]; then
+        online=$(printf '%s\n' "$rows" | online_rows || true)
+        if [[ -n $online ]]; then
+            chosen=$(printf '%s\n' "$online" | head -n1)
+            rp_online=yes
+        else
+            chosen=$(printf '%s\n' "$rows" | head -n1)
+            rp_online=no
+            rp_server=$(row_field "$chosen" 1)
+            rp_node=$(row_field "$chosen" 2)
+            rp_last_seen=$(row_field "$chosen" 6)
+            rp_cause="the tailnet reports ${rp_server:-$rp_node} offline${rp_last_seen:+ (last seen $rp_last_seen)}"
+            return 1
+        fi
     fi
 
     rp_server=$(row_field "$chosen" 1)

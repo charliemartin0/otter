@@ -90,7 +90,8 @@ Tailscale OAuth client; a client never visits the Tailscale console.
 
   clients
         List the tailnet devices carrying tag:raft-client: hostname, tailnet
-        IP, online/offline, last seen.
+        IP, online/offline, joined (the node's creation time, so its age) and
+        last seen.
 
   revoke <name|node-id> [--yes]
         Remove a client device from the tailnet. Only devices carrying
@@ -129,7 +130,7 @@ require_credentials() {
     if (( 8#$mode & 077 )); then
         die "$CREDENTIALS is mode $mode, not 0600: 'sudo chmod 600 $CREDENTIALS' before any key is minted"
     fi
-    if [[ $owner != 0 && $owner != $EUID ]]; then
+    if [[ $owner != 0 && $owner != "$EUID" ]]; then
         die "$CREDENTIALS is owned by uid $owner, not root or you: refusing to mint keys with it"
     fi
 
@@ -180,7 +181,7 @@ require_secret_file() {
     if ((8#$mode & 077)); then
         die "$path is mode $mode, not 0600: 'sudo chmod 600 $path' first"
     fi
-    if [[ $owner != 0 && $owner != $EUID ]]; then
+    if [[ $owner != 0 && $owner != "$EUID" ]]; then
         die "$path is owned by uid $owner, not root or you: refusing to trust a $what there"
     fi
     dir=$(dirname -- "$path")
@@ -334,15 +335,16 @@ print_clients() {
         info "no devices carry $CLIENT_TAG"
         return 0
     fi
-    printf '%-28s %-16s %-8s %s\n' HOSTNAME 'TAILNET IP' STATE 'LAST SEEN'
+    printf '%-28s %-16s %-8s %-20s %s\n' HOSTNAME 'TAILNET IP' STATE JOINED 'LAST SEEN'
     printf '%s' "$json" | jq -r '
         .[] | [
             (.hostname // "?"),
             ((.addresses // [])[0] // "-"),
             (if (.connectedToControl // false) then "online" else "offline" end),
+            ((.created // "-") | sub("\\.[0-9]+Z$"; "Z")),
             (.lastSeen // "-")
         ] | @tsv' |
-        awk -F'\t' '{ printf "%-28s %-16s %-8s %s\n", $1, $2, $3, $4 }'
+        awk -F'\t' '{ printf "%-28s %-16s %-8s %-20s %s\n", $1, $2, $3, $4, $5 }'
 }
 
 cmd_clients() {
@@ -471,7 +473,7 @@ cmd_revoke() {
     ensure_tmp
     json=$(clients_json "$RUN_TMP/devices.json")
     local -a matches=()
-    local row id node host name addr online seen short
+    local id node host name addr online seen short
     while IFS=$'\t' read -r id node host name addr online seen; do
         [[ -n $id ]] || continue
         short=${name%%.*}
