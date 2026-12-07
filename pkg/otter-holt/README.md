@@ -111,7 +111,7 @@ that kit and into nothing else. The contract is `docs/design/server-role.md`
 
 | Where | What | Who writes it |
 | --- | --- | --- |
-| `$OTTER_HOLT_CREDENTIALS/github-token` on the host | the token, `0600`, owned by `otter-agent`, in the kit's `0700` credentials directory | `otter-holt token` |
+| `$OTTER_HOLT_CREDENTIALS/github-token` on the host | the token, `0600`, owned by `otter-agent`, in the kit's `0700` credentials directory | `otter-secret set github-token`, which runs `otter-holt token` |
 | `/run/secrets/otter/` in the kit | that same directory, mounted **read-only** | `run` (`-v …:/run/secrets/otter:ro`), and `pair` and the probe, which share its flags |
 | `~/.config/gh/hosts.yml` in the kit | gh's own config file for `github.com`, `0600`, written from the token at container start, gone with the container | `otter-credentials sync`, first thing in `otter-entrypoint` |
 | `/etc/gitconfig` in the image | `credential.https://github.com.helper = !/usr/bin/gh auth git-credential`, plus `url.insteadOf` for the ssh URLs repositories print | the Containerfile, at build time |
@@ -122,10 +122,16 @@ The token is read from **stdin**, never from an argument: argv is visible in
 `ps` to every user on the host for the life of the call.
 
 ```sh
-sudo otter-holt token < ~/github-token.txt     # from a file
-sudo otter-holt token                          # or type it; input is not echoed
-sudo systemctl restart holt                    # so the kit's gh config is rewritten
+sudo otter-secret set github-token < ~/github-token.txt   # from a file
+sudo otter-secret rotate github-token                     # verified, restarted, proved
+sudo otter-holt token < ~/github-token.txt                # the storage on its own
+sudo otter-holt token --state                             # what is stored, no value
 ```
+
+`otter-secret` is the operator surface (`docs/secrets.md`): it checks a new
+token against github.com before it replaces the stored one, restarts `holt`, and
+makes the kit's `gh` prove it. `otter-holt token` remains the storage layer and
+prints the path, mode and byte count, never the value.
 
 `token` refuses to write anywhere except the kit's own credentials directory,
 and refuses that directory if it is not `0700` and owned by `otter-agent` — a
@@ -134,12 +140,14 @@ mistyped `OTTER_HOLT_CREDENTIALS` cannot publish a token. It writes with
 never has the directory open on a half-written token. It prints the path, the
 mode and the byte count, never the value.
 
-**Rotation** is the same command with the new token, then
-`systemctl restart holt`: the kit's `hosts.yml` is written at container start,
-so a restart is what makes the new token the one gh and git use. Rebuild the
-image for nothing — rotation never touches a layer. **Removing** it is
-`sudo otter-holt token --remove` (the kit keeps the copy it made at start until
-it restarts, and that copy is inside the container, never on the host).
+**Rotation** is `sudo otter-secret rotate github-token`, which restarts `holt`
+itself: the kit's `hosts.yml` is written at container start, so a restart is
+what makes the new token the one gh and git use, and the tool waits for the kit
+to show it. Rebuild the image for nothing — rotation never touches a layer.
+**Removing** it is `sudo otter-secret rm github-token --force` while the kit is
+running (the kit keeps the copy it made at start until it restarts, and that
+copy is inside the container, never on the host). `otter-holt token --remove` is
+the storage half.
 
 ### What a shell in the worktree gets
 

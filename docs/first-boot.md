@@ -175,7 +175,8 @@ device row should be removed in Capy's device settings first.
 
 - **Clients.** A client-role machine's first boot belongs to the client role's
   own unit; this package is the server's.
-- **The GitHub token** (`sudo otter-holt token < file`) is optional and separate:
+- **The GitHub token** (`sudo otter-secret set github-token < file`, or
+  `sudo otter-holt token` for just the storage) is optional and separate:
   a kit with no token runs, and only `gh`/`git push` inside it fail, saying so.
 - **`otter-raft add-client`** mints a join key for another machine. The wizard
   does not do it: a second machine is not part of a first boot.

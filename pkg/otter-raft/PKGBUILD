@@ -2,7 +2,7 @@
 
 pkgname=otter-raft
 pkgver=0.1.0
-pkgrel=1
+pkgrel=3
 pkgdesc='Otter raft: mint, list and revoke the join keys a client uses'
 arch=('any')
 url='https://github.com/charliemartin0/otter'

@@ -416,6 +416,7 @@ finish() {
     if [[ $ROLE == server ]]; then
         say "    systemctl status holt     (inactive: parked until the kit is paired)"
         say "    sudo otter-raft add-client   (add a second machine: it runs the printed line)"
+        say "    sudo otter-secret list       (the credentials this machine keeps; never a value)"
     else
         say "    otter-client find; otter-client doctor"
     fi

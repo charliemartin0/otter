@@ -1,0 +1,34 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-secret
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='Otter secret: set, rotate, remove and list the credentials a machine keeps'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# curl checks a GitHub token against github.com before it replaces the stored
+# one, from a 0600 config file so the value never reaches argv.
+depends=('bash' 'curl' 'systemd')
+# The two credential classes that belong to a package are stored by that
+# package: otter-holt owns the kit's GitHub token, otter-raft owns the raft's
+# Tailscale client and pool key. This tool reaches those paths instead of
+# holding a second copy. They are optional because a credential of your own at
+# /etc/otter/secrets works on any machine.
+optdepends=('otter-holt: the GitHub token the machine kit consumes'
+            'otter-raft: the raft Tailscale OAuth client and pool key')
+
+# makepkg runs check() on every build, and scripts/build-repo.sh (which CI's ISO
+# build calls) is a makepkg per package. The tests stub otter-holt, otter-raft,
+# systemctl and curl: no root, no kit, no network, no secret.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-secret" "$pkgdir/usr/bin/otter-secret"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-secret/README.md"
+
+    bash -n "$pkgdir/usr/bin/otter-secret"
+}

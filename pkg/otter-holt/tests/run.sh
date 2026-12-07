@@ -76,6 +76,13 @@ esac
 exit 0
 EOF
 
+cat >"$stub/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_LOG"
+[[ ${1:-} == is-active ]] && printf '%s\n' "${STUB_UNIT_STATE:-inactive}"
+exit 0
+EOF
+
 cat >"$stub/pacman" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_LOG"
@@ -83,7 +90,7 @@ printf '%s\n' "$*" >>"$STUB_LOG"
 exit 0
 EOF
 
-chmod 0755 "$stub/podman" "$stub/pacman"
+chmod 0755 "$stub/podman" "$stub/pacman" "$stub/systemctl"
 export PATH=$stub:$PATH
 export STUB_LOG=$work/calls.log
 export STUB_HOLT_VERSION=0.1.0-5
@@ -132,6 +139,16 @@ has() {
     else
         detail="missing '$needle' in $(basename "$file"): $(tr '\n' '|' <"$file" | cut -c1-260)"
         notok "$what"
+    fi
+}
+
+hasnt() {
+    local needle=$1 what=$2 file=${3:-$work/out}
+    if grep -qF -- "$needle" "$file"; then
+        detail="found '$needle' in $(basename "$file")"
+        notok "$what"
+    else
+        ok "$what"
     fi
 }
 
@@ -231,6 +248,39 @@ has 'rebuild  needed' "the human report asks for a rebuild when the labels are g
 a=$("$holt" image --json | jq -r '.inputs_hash')
 b=$("$holt" image --json | jq -r '.inputs_hash')
 [[ $a == "$b" ]] && ok "the same context hashes the same twice" || notok "the same context hashes the same twice"
+
+# --- token --state: what is stored, never the value -----------------------
+# The kit's credentials live in a fixture directory; no agent user exists here,
+# so the state is "stored, but no kit is running".
+creds=$work/kit-creds
+mkdir -p "$creds"
+chmod 0700 "$creds"
+export OTTER_HOLT_CREDENTIALS=$creds
+printf 'github_pat_TOKENTEST0123456789abcdef\n' >"$creds/github-token"
+chmod 0600 "$creds/github-token"
+
+"$holt" token --state >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "token --state exits 0" || notok "token --state exits 0"
+has 'stored=present' "token --state reports the token present"
+has 'mode=600' "token --state reports the file mode"
+has 'loaded=no-container' "token --state says no kit is running"
+hasnt 'github_pat_TOKENTEST' "token --state never prints the value"
+hasnt 'bytes' "token --state never prints a length"
+
+chmod 0644 "$creds/github-token"
+"$holt" token --state >"$work/out" 2>"$work/err"
+has 'mode=644' "token --state reports a file any user can read"
+chmod 0600 "$creds/github-token"
+
+rm -f "$creds/github-token"
+"$holt" token --state >"$work/out" 2>"$work/err"
+has 'stored=absent' "token --state reports no token"
+has 'loaded=absent' "and that nothing holds one"
+
+"$holt" token --state extra >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 2 ]] && ok "token --state refuses further arguments" || notok "token --state refuses further arguments"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
