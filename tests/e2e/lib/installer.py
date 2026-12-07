@@ -39,10 +39,14 @@ def _root_shell(serial, run):
     serial.run("cat /etc/os-release | head -n2; uname -r", timeout=60)
 
 
-def _set_secret(serial, var, value, marker):
-    serial.send(f"stty -echo; IFS= read -r {var}; export {var}; stty echo; echo {marker}")
-    serial.send(value, secret=True)
-    _await(serial, marker, 60, var)
+def _set_secret(serial, var, value):
+    """Hand one secret to the live environment, verified at the console.
+
+    The console driver types it only while the shell is inside `read` and reads
+    the variable back as a digest, so a secret that did not take raises here
+    rather than leaving the installer to run without its key or admin password.
+    """
+    serial.read_secret(var, value)
 
 
 def _set_env(serial, key=None, admin_password=None):
@@ -54,10 +58,10 @@ def _set_env(serial, key=None, admin_password=None):
     transcript. A client role gets no tailnet key at all.
     """
     if admin_password:
-        _set_secret(serial, "OTTER_ADMIN_PASSWORD", admin_password, "OTTER-ADMIN-PW-SET")
+        _set_secret(serial, "OTTER_ADMIN_PASSWORD", admin_password)
         serial.note("OTTER_ADMIN_PASSWORD is in the live environment; the installer reads it, it is never written")
     if key:
-        _set_secret(serial, "TAILSCALE_AUTHKEY", key, "OTTER-KEY-SET")
+        _set_secret(serial, "TAILSCALE_AUTHKEY", key)
         serial.note("TAILSCALE_AUTHKEY is in the live environment; the installer reads it, it is never written")
 
 
