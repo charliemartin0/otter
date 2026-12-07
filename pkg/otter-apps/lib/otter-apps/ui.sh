@@ -74,7 +74,19 @@ log_open() {
         die "cannot write $LOG (run with sudo, or set OTTER_APPS_LOG)"
 }
 
-log() { printf '%s\n' "$*" >>"$LOG"; }
+# log is tolerant of a log it cannot write: `list` and `status` run as a person,
+# and the only commands that must reach the log are the ones an install runs.
+log() { printf '%s\n' "$*" >>"${LOG:-/dev/null}" 2>/dev/null || true; }
+
+# log_bytes: where the log ends, so one command's output can be told from the
+# output before it. A failure is explained from the command's own words rather
+# than guessed from its exit code.
+log_bytes() { stat -c %s -- "$LOG" 2>/dev/null || printf '0'; }
+
+# log_has_since <offset> <text>: did this command's output say TEXT?
+log_has_since() {
+    tail -c +"$(($1 + 1))" -- "$LOG" 2>/dev/null | grep -aqF -- "$2"
+}
 
 # note: a line a person should see *and* the log should keep.
 note() {
@@ -264,6 +276,7 @@ install_queue() {
     }
 
     step "Installing $total application(s)"
+    pacman_lock_clear
     for item in "${queue[@]}"; do
         n=$((n + 1))
         label=$(item_source_label "$item")

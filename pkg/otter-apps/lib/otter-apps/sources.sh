@@ -12,6 +12,7 @@
 # `pacman -U` as root for the result.
 
 BUILDER=${OTTER_APPS_BUILDER:-otter-apps-builder}
+PACMAN_LOCK=${OTTER_APPS_PACMAN_LOCK:-/var/lib/pacman/db.lck}
 BUILD_HOME=$STATE/builder
 AUR_RPC=https://aur.archlinux.org
 
@@ -19,6 +20,35 @@ AUR_RPC=https://aur.archlinux.org
 # repo: a pacman package, from an official repository or from [otter].
 
 repo_packages() { printf '%s\n' "${ITEM_REPO[$1]}" | sed '/^$/d'; }
+
+# pacman_lock_clear: an interrupted run - a first boot that lost power, a VM that
+# was killed, a person who pressed Ctrl-C - leaves pacman's database lock behind,
+# and every later install then fails with "unable to lock database": a message
+# about a concurrent package manager when the truth is that the last run never
+# finished. No pacman owns the lock if no pacman is running.
+pacman_lock_clear() {
+    [[ -e $PACMAN_LOCK ]] || return 0
+    pgrep -x pacman >/dev/null 2>&1 && return 0
+    note "clearing pacman's database lock, left behind by an interrupted run"
+    log "removing the stale $PACMAN_LOCK (no pacman is running)"
+    rm -f -- "$PACMAN_LOCK" 2>/dev/null || true
+}
+
+# pacman_reason <offset> <packages>: what pacman actually said, in one line. The
+# generic "is it in a repository this machine has?" is wrong for a lock, and a
+# wrong reason costs more than no reason.
+pacman_reason() {
+    local offset=$1 packages=$2
+    if log_has_since "$offset" "unable to lock database"; then
+        printf "%s" "pacman's database is locked: another package manager is running, or a stale $PACMAN_LOCK is left over"
+    elif log_has_since "$offset" "target not found"; then
+        printf '%s' "pacman has no package called $packages in an enabled repository"
+    elif log_has_since "$offset" "invalid or corrupted package"; then
+        printf '%s' "a package signature could not be verified for $packages"
+    else
+        printf '%s' "pacman could not install $packages (its output is in the log)"
+    fi
+}
 
 repo_installed() {
     local name=$1
@@ -41,6 +71,9 @@ repo_install() {
         fi
     done < <(printf '%s\n' "${ITEM_REQUIRES[$name]}")
 
+    local offset
+    offset=$(log_bytes)
+
     # --needed is what makes a second run a no-op: pacman skips what it already
     # has, so this command is idempotent by itself.
     if logged pacman -S --needed --noconfirm -- "${packages[@]}"; then
@@ -58,7 +91,7 @@ repo_install() {
         ITEM_DETAIL="repo: ${packages[*]}"
         return 0
     fi
-    FAIL_REASON="pacman could not install ${packages[*]} (is it in a repository this machine has?)"
+    FAIL_REASON=$(pacman_reason "$offset" "${packages[*]}")
     return 1
 }
 
@@ -103,8 +136,10 @@ aur_install() {
 
     # base-devel is makepkg's own toolchain and git fetches the tree; both are
     # prerequisites of any AUR build, not of this item.
+    local offset
+    offset=$(log_bytes)
     if ! logged pacman -S --needed --noconfirm --asdeps base-devel git; then
-        FAIL_REASON="could not install base-devel and git, which every AUR build needs"
+        FAIL_REASON=$(pacman_reason "$offset" "base-devel, git")
         return 1
     fi
     if ! ensure_builder; then
@@ -136,13 +171,14 @@ aur_install() {
 
     # Runtime dependencies first, from the repositories: an AUR dependency the
     # repository does not carry is a real gap, and pacman's refusal names it.
+    offset=$(log_bytes)
     if ((${#depends[@]})) && ! logged pacman -S --needed --noconfirm -- "${depends[@]}"; then
-        FAIL_REASON="$package needs ${depends[*]}, and not all of them are in an enabled repository"
+        FAIL_REASON="$package needs ${depends[*]}: $(pacman_reason "$offset" "${depends[*]}")"
         return 1
     fi
     if ((${#makedepends[@]})) &&
         ! logged pacman -S --needed --noconfirm --asdeps -- "${makedepends[@]}"; then
-        FAIL_REASON="$package needs ${makedepends[*]} to build, and not all of them are in an enabled repository"
+        FAIL_REASON="$package needs ${makedepends[*]} to build: $(pacman_reason "$offset" "${makedepends[*]}")"
         return 1
     fi
 

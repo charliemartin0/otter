@@ -85,6 +85,11 @@ case $cmd in
         ;;
     -Sy) exit 0 ;;
     -S)
+        if [[ -n ${STUB_LOCKED:-} ]]; then
+            printf 'error: failed to init transaction (unable to lock database)\n' >&2
+            printf 'error: could not lock database: File exists\n' >&2
+            exit 1
+        fi
         for p in "$@"; do
             [[ $p == -* ]] && continue
             case " ${STUB_REPO_FAIL:-} " in
@@ -198,6 +203,7 @@ run_app() {
         OTTER_APPS_STATE=$work/state \
         OTTER_APPS_LOG=$work/log/apps.log \
         OTTER_APPS_LOCK=$work/apps.lock \
+        OTTER_APPS_PACMAN_LOCK=$work/pacman.lck \
         OTTER_APPS_NO_ROOT_CHECK=1 \
         "$app" "$@" >"$work/last.out" 2>&1
 }
@@ -379,6 +385,22 @@ CATALOG=$ar
 check "an item for another architecture is skipped" run_app install --bundle dev --yes
 check "and the run still succeeds" contains "$work/last.out" "not published for"
 check "and nothing was installed" not_contains "$STUB_CALLS" "pacman -S --needed --noconfirm -- other-pkg"
+
+printf '\n interrupted runs\n'
+wipe_state
+printf 'stale' >"$work/pacman.lck"
+CATALOG=$here/packages.d
+check "a stale pacman lock does not wedge the run" run_app install zed --yes
+check "it was cleared and said so" contains "$work/last.out" "clearing pacman's database lock"
+check "the lock is gone" test ! -e "$work/pacman.lck"
+check "and the item installed" contains "$STUB_DIR/installed.pacman" "zed"
+
+wipe_state
+CATALOG=$here/packages.d
+export STUB_LOCKED=1
+ncheck "a lock that is really held fails the item" run_app install zed --yes
+unset STUB_LOCKED
+check "and the reason names the lock" contains "$work/last.out" "database is locked"
 
 # The picker needs a terminal; where there is a pty to borrow, drive it the way
 # a person would: open a bundle, select all of it, install, confirm.
