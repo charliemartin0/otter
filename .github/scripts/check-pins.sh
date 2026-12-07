@@ -119,7 +119,7 @@ if [[ -f $desktop_list ]]; then
     desktop_count=${#desktop_packages[@]}
     if (( desktop_count == 0 )); then
         problems+=("the client desktop package list ($desktop_list) is empty")
-    elif ! pacman -S --print --print-format '%n' --config "$conf" -- "${desktop_packages[@]}" \
+    elif ! pacman -S --print --noconfirm --print-format '%n' --config "$conf" -- "${desktop_packages[@]}" \
             >"$work_dir/desktop-resolve.txt" 2>"$work_dir/desktop-resolve.err"; then
         while IFS= read -r error; do
             problems+=("the client desktop set does not resolve: $error")
