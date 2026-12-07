@@ -1,0 +1,703 @@
+#!/usr/bin/env bash
+# otter-update - keep an Otter machine current, and keep the kit image with it.
+#
+#   check   is anything available, and what happens to the kit image if I apply
+#           it. 0 when current, 10 when there is something to apply, 2 when the
+#           question cannot be answered.
+#   apply   refresh the repos, upgrade the system, then rebuild the kit image
+#           when its packages or build inputs changed, and report what happened.
+#
+# One command, both roles: a client has no kit image, so only the system half
+# runs there. The order is fixed and is the whole point of the command - pacman
+# first, image second - because the image is built from packaged inputs, so it
+# has to be built from the *new* ones.
+#
+# The image rebuild is delegated to `otter-holt rebuild`, which builds to a tag
+# of its own and moves OTTER_HOLT_IMAGE only after the new image builds *and*
+# starts. A failed rebuild therefore leaves the previous image serving, and
+# this command says so in words and in its exit status (3).
+#
+# Design and the JSON contract: docs/updates.md.
+set -euo pipefail
+
+prog=${0##*/}
+schema=1
+
+host_conf=${OTTER_UPDATE_HOST_CONF:-/etc/otter/host.conf}
+pacman_conf=${OTTER_UPDATE_PACMAN_CONF:-/etc/pacman.conf}
+version_file=${OTTER_UPDATE_VERSION_FILE:-/usr/lib/otter/version}
+pacman=${OTTER_UPDATE_PACMAN:-pacman}
+holt=${OTTER_UPDATE_HOLT:-otter-holt}
+systemctl=${OTTER_UPDATE_SYSTEMCTL:-systemctl}
+
+# check:  0 current, 10 something to apply, 2 could not tell
+# apply:  0 applied, 2 failed, 3 system updated but the kit image was not
+#         switched, 4 declined, 5 image switched but the kit unit did not come
+#         back
+readonly EXIT_CURRENT=0 EXIT_UPDATES=10 EXIT_ERROR=2 EXIT_IMAGE_UNSWITCHED=3
+readonly EXIT_DECLINED=4 EXIT_UNIT_DOWN=5
+
+verb=
+format=human
+assume_yes=no
+dry_run=no
+force_image=no
+
+usage() {
+    cat <<EOF
+usage: $prog <check|apply> [options]
+
+  check           report whether anything is available, from [otter] and from
+                  the distro, and whether the kit image would be rebuilt
+  apply           refresh the repos, upgrade the system, rebuild the kit image
+                  if the kit's packages or build inputs changed, and report
+
+options
+  --json          check: one JSON document on stdout, for otter-status and
+                  scripts; the shape is documented in docs/updates.md
+  --dry-run       apply: print the transaction and whether the image would be
+                  rebuilt, change nothing
+  --yes           apply: do not ask for confirmation
+  --rebuild-image apply: rebuild the kit image even when its inputs are
+                  unchanged (re-resolves the floating Dock and Debian packages)
+
+config   /etc/otter/host.conf (role), $pacman_conf (the [otter] source)
+state    /usr/lib/otter/version, the kit image's labels
+unit     holt.service (server role)
+
+Exit codes: check 0/10/2, apply 0/2/3/4/5 - see docs/updates.md.
+EOF
+}
+
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit "$EXIT_ERROR"; }
+warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
+
+tmpdir=
+cleanup() { if [[ -n ${tmpdir:-} ]]; then rm -rf -- "$tmpdir"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# ---------------------------------------------------------------------------
+# What this machine is
+
+host_name() {
+    local name=
+    if [[ -r /etc/hostname ]]; then
+        name=$(</etc/hostname)
+        name=${name%%.*}
+    fi
+    printf '%s\n' "${name:-otter}"
+}
+
+# host.conf is shell-sourceable (it is a valid systemd EnvironmentFile), so it
+# is read in a subshell: nothing it holds can leak into this script.
+detect_role() {
+    local role=
+    if [[ -r $host_conf ]]; then
+        role=$(bash -c '. "$1" >/dev/null 2>&1; printf "%s" "${OTTER_ROLE:-}"' _ "$host_conf" 2>/dev/null || true)
+    fi
+    case $role in
+        server | client)
+            printf '%s\n' "$role"
+            return 0
+            ;;
+    esac
+    # No usable host.conf (a live environment, or an older install): the kit is
+    # the thing that makes a machine a server.
+    if [[ -f /etc/otter/holt.conf ]] || command -v otter-holt >/dev/null 2>&1; then
+        printf 'server\n'
+    elif command -v otter-client >/dev/null 2>&1; then
+        printf 'client\n'
+    else
+        printf 'unknown\n'
+    fi
+}
+
+sys_version= sys_release= sys_build= sys_version_source=
+read_system_version() {
+    sys_version= sys_release= sys_build=
+    sys_version_source=$version_file
+    local key= val=
+    if [[ -r $version_file ]]; then
+        while IFS='=' read -r key val; do
+            val=${val%\"}
+            val=${val#\"}
+            case $key in
+                OTTER_VERSION) sys_version=$val ;;
+                OTTER_RELEASE) sys_release=$val ;;
+                OTTER_BUILD_DATE) sys_build=$val ;;
+            esac
+        done <"$version_file"
+    fi
+    if [[ -z $sys_version ]]; then
+        # An older machine has no version file. os-release carries the same
+        # number, so say where the answer came from rather than refusing it.
+        sys_version_source=/etc/os-release
+        if [[ -r /etc/os-release ]]; then
+            while IFS='=' read -r key val; do
+                val=${val%\"}
+                val=${val#\"}
+                case $key in
+                    VERSION_ID) sys_version=$val ;;
+                esac
+            done </etc/os-release
+        fi
+    fi
+    sys_version=${sys_version:-unknown}
+}
+
+# The [otter] source, so a machine that only holds the ISO's baked copy of the
+# repo can say so instead of reporting "up to date" for ever.
+otter_server() {
+    awk '
+        /^[[:space:]]*\[/ { inot = ($0 ~ /^[[:space:]]*\[otter\][[:space:]]*$/) }
+        inot && /^[[:space:]]*Server[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            print
+            exit
+        }
+    ' "$pacman_conf" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# The package answer
+#
+# pacman is asked against a throwaway DBPath with the installed database
+# symlinked in. That is what makes `check` and `--dry-run` true answers without
+# changing this machine: the sync databases are downloaded fresh into a temp
+# directory, and nothing under /var/lib/pacman is written.
+
+db_path=
+open_db() {
+    local real=
+    real=$(pacman-conf DBPath 2>/dev/null || true)
+    real=${real:-/var/lib/pacman/}
+    [[ -d $real/local ]] || real=/var/lib/pacman/
+    [[ -d $real/local ]] || die "cannot find pacman's local database (is this an Arch machine?)"
+    tmpdir=$(mktemp -d "${TMPDIR:-/var/tmp}/otter-update.XXXXXXXX") ||
+        die "cannot create a temporary directory for the database"
+    db_path=$tmpdir/db
+    mkdir -p -- "$db_path"
+    ln -sfn -- "${real%/}/local" "$db_path/local"
+}
+
+sync_ok=yes sync_error=
+sync_databases() {
+    local out=
+    if ! out=$("$pacman" --config "$pacman_conf" --dbpath "$db_path" --logfile /dev/null -Sy --noconfirm 2>&1); then
+        sync_ok=no
+        sync_error=$(printf '%s\n' "$out" | grep -iE 'failed to (update|synchronise|synchronize)|error:' | head -n3 || true)
+        [[ -n $sync_error ]] || sync_error=$(printf '%s\n' "$out" | tail -n2)
+        sync_error=$(tr '\n' ' ' <<<"$sync_error")
+    fi
+}
+
+# "name|current|available|repo", one per package in the transaction.
+rows=() trans_error= otter_count=0 distro_count=0
+collect_transaction() {
+    local out= rc=0 installed= otter_pkgs= line= name= avail= cur= repo=
+    local -A have=()
+
+    set +e
+    out=$("$pacman" --dbpath "$db_path" --logfile /dev/null -Su --print --print-format '%n %v' 2>&1)
+    rc=$?
+    set -e
+    if (( rc != 0 )); then
+        trans_error=$(printf '%s\n' "$out" | grep -E 'error|conflict|cannot|unresolvable' | head -n3 || true)
+        [[ -n $trans_error ]] || trans_error=$(printf '%s\n' "$out" | tail -n2)
+        return 1
+    fi
+
+    installed=$("$pacman" -Q 2>/dev/null || true)
+    while IFS=' ' read -r name cur; do
+        [[ -n $name ]] && have[$name]=$cur
+    done <<<"$installed"
+
+    otter_pkgs=$("$pacman" --dbpath "$db_path" --logfile /dev/null -Sl otter 2>/dev/null | awk '{print $2}' || true)
+
+    rows=()
+    otter_count=0 distro_count=0
+    while IFS=' ' read -r name avail; do
+        [[ -n $name && -n $avail ]] || continue
+        cur=${have[$name]:-}
+        [[ -n $cur ]] || cur='-'
+        repo=distro
+        if [[ -n $otter_pkgs ]] && grep -qxF -- "$name" <<<"$otter_pkgs"; then
+            repo=otter
+            otter_count=$((otter_count + 1))
+        else
+            distro_count=$((distro_count + 1))
+        fi
+        rows+=("$name|$cur|$avail|$repo")
+    done <<<"$out"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# The kit-image answer
+#
+# `otter-holt image --json` owns the question "does this image match what the
+# package ships now", so there is one implementation of it; this command only
+# decides what applying would do.
+
+role= image_json= image_ok=yes image_error= predicted_rebuild=false holt_pending=no
+image_legacy=no
+collect_image() {
+    image_json= image_ok=yes image_error= predicted_rebuild=false holt_pending=no image_legacy=no
+
+    local row= name=
+    for row in "${rows[@]}"; do
+        name=${row%%|*}
+        if [[ $name == otter-holt ]]; then
+            holt_pending=yes
+            break
+        fi
+    done
+
+    [[ $role == server ]] || return 0
+
+    if ! command -v "$holt" >/dev/null 2>&1; then
+        image_ok=no
+        image_error="otter-holt is not installed, so the kit image cannot be inspected ('pacman -S otter-holt')"
+        predicted_rebuild=true
+        return 0
+    fi
+    local out= rc=0
+    set +e
+    out=$("$holt" image --json 2>&1)
+    rc=$?
+    set -e
+    if (( rc == 0 )) && jq -e . >/dev/null 2>&1 <<<"$out"; then
+        image_json=$out
+    elif grep -qi 'unknown verb' <<<"$out"; then
+        # The upgrade path from a machine whose otter-holt predates this verb:
+        # the update carries the new one, and it is the update's job to rebuild
+        # the image, so this is not an error - it is a note.
+        image_legacy=yes
+    else
+        image_ok=no
+        image_error="otter-holt could not report the image ('$holt image --json' exited $rc: $(tr '\n' ' ' <<<"$out" | cut -c1-160))"
+        image_json=
+        return 0
+    fi
+
+    if [[ $image_legacy == yes ]]; then
+        [[ $holt_pending == yes || $force_image == yes ]] && predicted_rebuild=true
+        return 0
+    fi
+    if [[ $(jq -r '.rebuild_required' <<<"$image_json") == true || $holt_pending == yes || $force_image == yes ]]; then
+        predicted_rebuild=true
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Output
+
+# Notes are the sentences a person needs and a script may print: they are the
+# only place this command explains itself.
+notes=()
+collect_notes() {
+    local server= row= name= note=
+    server=$(otter_server)
+
+    if [[ $sync_ok != yes ]]; then
+        printf -v note 'the package databases could not be fully refreshed (%s): the answer below may be incomplete' "$sync_error"
+        notes+=("$note")
+    fi
+    if [[ -n $trans_error ]]; then
+        printf -v note 'pacman cannot resolve the upgrade transaction: %s' "$trans_error"
+        notes+=("$note")
+    fi
+    if [[ -n $server && ( $server == file://* || $server == /* ) ]]; then
+        printf -v note 'the [otter] repo is a local copy (%s): Otter packages never update from it. Point [otter] at the distro'"'"'s package server - see docs/updates.md' "$server"
+        notes+=("$note")
+    fi
+
+    case $role in
+        server)
+            if [[ $image_ok != yes ]]; then
+                notes+=("$image_error")
+            elif [[ $image_legacy == yes ]]; then
+                notes+=("the installed otter-holt predates image reporting: the update carries the new one, and apply rebuilds the kit image with it")
+            else
+                if [[ $(jq -r '.present' <<<"$image_json") != true ]]; then
+                    notes+=("the kit image has not been built yet: apply builds it")
+                elif [[ $(jq -r '.rebuild_required' <<<"$image_json") == true ]]; then
+                    printf -v note "the kit image's packaged inputs no longer match the image (%s): apply rebuilds it" "$(jq -r '.reason' <<<"$image_json")"
+                    notes+=("$note")
+                fi
+                if [[ $holt_pending == yes ]]; then
+                    notes+=("otter-holt is in this update and it ships the kit image's build inputs, so the image rebuild is chained after the upgrade")
+                fi
+            fi
+            ;;
+        client)
+            notes+=("client role: this machine runs no kit image, so there is nothing to rebuild here")
+            ;;
+        *)
+            notes+=("this machine has no Otter role in $host_conf: only the system packages were considered")
+            ;;
+    esac
+
+    for row in "${rows[@]}"; do
+        name=${row%%|*}
+        if [[ $name == linux-cachyos || $name == mkinitcpio ]]; then
+            notes+=("this update includes $name: reboot to run the new kernel and initramfs")
+            break
+        fi
+    done
+}
+
+print_rows() {
+    local row= name= cur= avail= repo=
+    for row in "${rows[@]}"; do
+        IFS='|' read -r name cur avail repo <<<"$row"
+        printf '    %-26s %-12s -> %-12s [%s]\n' "$name" "$cur" "$avail" "$repo"
+    done
+}
+
+print_human() {
+    local mode=$1 note=
+    printf '%s %s - %s (%s)\n\n' "$prog" "$mode" "$(host_name)" "$role"
+
+    if [[ $sys_version_source == /etc/os-release ]]; then
+        printf '  system   Otter %s (from os-release: %s is missing on this machine)\n' \
+            "$sys_version" "$version_file"
+    else
+        printf '  system   Otter %s (release %s, built %s)\n' \
+            "$sys_version" "$sys_release" "${sys_build:-unknown}"
+    fi
+    if [[ $role == server && $image_ok == yes && -n $image_json ]]; then
+        printf '  kit      %s, otter-holt %s, Dock %s\n' \
+            "$(jq -r '.tag' <<<"$image_json")" \
+            "$(jq -r '.image_version // "unknown"' <<<"$image_json")" \
+            "$(jq -r '.dock_version // "unknown"' <<<"$image_json")"
+        printf '           %s, built %s\n' \
+            "$(jq -r '.image_id // "missing"' <<<"$image_json" | cut -c1-19)" \
+            "$(jq -r '.built // .created // "unknown"' <<<"$image_json")"
+    fi
+    printf '\n'
+    if (( ${#rows[@]} == 0 )); then
+        printf '  no package updates\n'
+    else
+        printf '  %d update(s) (%d from [otter], %d from the distro)\n\n' \
+            "${#rows[@]}" "$otter_count" "$distro_count"
+        print_rows
+        printf '\n'
+    fi
+
+    if [[ $role == server && $image_ok == yes && -n $image_json ]]; then
+        if [[ $predicted_rebuild == true ]]; then
+            printf '  kit image  would be rebuilt'
+            [[ $holt_pending == yes ]] && printf ' (otter-holt is in this update)'
+            [[ $force_image == yes ]] && printf ' (--rebuild-image)'
+            printf '\n'
+            local changed=
+            changed=$(jq -r '.inputs_changed | join(", ")' <<<"$image_json")
+            [[ -n $changed ]] && printf '             build inputs changed: %s\n' "$changed"
+            printf '             previous image kept as %s\n' "$(jq -r '.previous_tag' <<<"$image_json")"
+        else
+            printf '  kit image  unchanged: no kit package and no image input changed\n'
+        fi
+    elif [[ $role == server && $image_legacy == yes ]]; then
+        printf '  kit image  %s\n' "$( [[ $predicted_rebuild == true ]] && echo 'would be rebuilt by the updated otter-holt (the installed one predates image reporting)' || echo 'the installed otter-holt predates image reporting; no rebuild is chained' )"
+    fi
+
+    for note in "${notes[@]}"; do
+        printf '  note  %s\n' "$note"
+    done
+
+    if [[ $mode == check ]]; then
+        printf '\n'
+        if [[ $sync_ok != yes || -n $trans_error || $image_ok != yes ]]; then
+            printf 'cannot say: %d package(s) seen, but the check did not finish\n' "${#rows[@]}"
+        elif (( ${#rows[@]} == 0 )) && [[ $predicted_rebuild == false ]]; then
+            printf 'up to date\n'
+        else
+            printf 'something to apply: %s apply\n' "$prog"
+        fi
+    fi
+}
+
+print_json() {
+    local packages_json= changed_json= notes_json= row= name= cur= avail= repo=
+    local available_version=$sys_version available_release=$sys_release server=
+    server=$(otter_server)
+
+    packages_json=$(
+        for row in "${rows[@]}"; do
+            IFS='|' read -r name cur avail repo <<<"$row"
+            printf '%s|%s|%s|%s\n' "$name" "$cur" "$avail" "$repo"
+        done | jq -R -s 'split("\n") | map(select(length > 0) | split("|") | {name: .[0], current: .[1], available: .[2], repo: .[3]})'
+    )
+
+    changed_json='[]'
+    if [[ $image_ok == yes && -n $image_json ]]; then
+        changed_json=$(jq -c '.inputs_changed' <<<"$image_json")
+    fi
+    notes_json=$(printf '%s\n' "${notes[@]}" | jq -R -s 'split("\n") | map(select(length > 0))')
+
+    for row in "${rows[@]}"; do
+        IFS='|' read -r name cur avail repo <<<"$row"
+        if [[ $name == otter-release ]]; then
+            available_release=$avail
+            available_version=${avail%%-*}
+        fi
+    done
+
+    local up_to_date=true finished=true
+    if (( ${#rows[@]} )) || [[ $predicted_rebuild == true ]]; then
+        up_to_date=false
+    fi
+    if [[ $sync_ok != yes || -n $trans_error || $image_ok != yes ]]; then
+        finished=false
+    fi
+
+    jq -n \
+        --argjson schema "$schema" \
+        --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg hostname "$(host_name)" \
+        --arg role "$role" \
+        --argjson up_to_date "$up_to_date" \
+        --argjson finished "$finished" \
+        --arg current_version "$sys_version" \
+        --arg current_release "$sys_release" \
+        --arg current_build "$sys_build" \
+        --arg available_version "$available_version" \
+        --arg available_release "$available_release" \
+        --argjson packages "$packages_json" \
+        --argjson otter_count "$otter_count" \
+        --argjson distro_count "$distro_count" \
+        --argjson image_rebuild_required "$predicted_rebuild" \
+        --argjson image "${image_json:-null}" \
+        --argjson image_changes "$changed_json" \
+        --arg otter_server "$server" \
+        --argjson notes "$notes_json" \
+        '{
+            schema: $schema,
+            generated_at: $generated_at,
+            hostname: $hostname,
+            role: $role,
+            up_to_date: $up_to_date,
+            finished: $finished,
+            current: {
+                version: $current_version,
+                release: (if $current_release == "" then null else $current_release end),
+                build_date: (if $current_build == "" then null else $current_build end)
+            },
+            available: {
+                version: $available_version,
+                release: $available_release,
+                build_date: null,
+                count: ($packages | length),
+                otter_count: $otter_count,
+                distro_count: $distro_count,
+                packages: $packages
+            },
+            image_rebuild_required: $image_rebuild_required,
+            image_version: (
+                if ($image != null and ($image.present == true)) then {
+                    tag: $image.tag,
+                    version: $image.image_version,
+                    build_date: ($image.built // $image.created),
+                    image_id: $image.image_id,
+                    dock: $image.dock_version
+                } else null end
+            ),
+            image_changes: $image_changes,
+            image: $image,
+            source: {
+                otter_server: (if $otter_server == "" then null else $otter_server end),
+                otter_is_local_copy: ($otter_server != "" and ($otter_server | test("^(file://|/)")))
+            },
+            notes: $notes
+        }'
+}
+
+# ---------------------------------------------------------------------------
+# Verbs
+
+need_root() {
+    (( EUID == 0 )) && return 0
+    # The package's own tests replace pacman, podman and systemctl, so they have
+    # no root to give and no privilege to keep: the tool never gains one, and a
+    # real pacman refuses a non-root caller anyway.
+    [[ ${OTTER_UPDATE_TEST_UNPRIVILEGED:-} == 1 ]] && return 0
+    die "apply upgrades the system and rebuilds the kit image: run 'sudo $prog apply'"
+}
+
+collect() {
+    role=$(detect_role)
+    read_system_version
+    open_db
+    sync_databases
+    collect_transaction || true
+    collect_image
+    notes=()
+    collect_notes
+}
+
+image_doc() {
+    if [[ -n $image_json ]]; then printf '%s\n' "$image_json"; else printf 'null\n'; fi
+}
+
+answer_is_unknown() {
+    [[ $sync_ok != yes || -n $trans_error || $image_ok != yes ]]
+}
+
+nothing_to_do() {
+    (( ${#rows[@]} == 0 )) && [[ $predicted_rebuild == false ]]
+}
+
+cmd_check() {
+    collect
+    if [[ $format == json ]]; then
+        print_json
+    else
+        print_human check
+    fi
+    if answer_is_unknown; then
+        exit "$EXIT_ERROR"
+    fi
+    if nothing_to_do; then
+        exit "$EXIT_CURRENT"
+    fi
+    exit "$EXIT_UPDATES"
+}
+
+cmd_apply() {
+    collect
+
+    if [[ $format == json ]]; then
+        die "--json is for check; apply reports in words"
+    fi
+
+    # Unknown first: a failed database refresh looks exactly like "nothing to
+    # do" if the order is reversed, and that is the silent rot this command
+    # exists to end.
+    if answer_is_unknown; then
+        print_human apply
+        printf '\nrefusing to apply: the update set is not known\n'
+        exit "$EXIT_ERROR"
+    fi
+    if nothing_to_do; then
+        print_human apply
+        printf '\nnothing to apply: this machine and its kit image are current\n'
+        exit "$EXIT_CURRENT"
+    fi
+
+    print_human apply
+    if [[ $dry_run == yes ]]; then
+        printf '\n--dry-run: nothing was changed. Applying would run:\n\n'
+        printf '  pacman -Syu        %d package(s)\n' "${#rows[@]}"
+        print_rows
+        if [[ $predicted_rebuild == true ]]; then
+            printf '\n  otter-holt rebuild  the kit image would be rebuilt\n'
+        else
+            printf '\n  (no kit image rebuild: nothing the image is built from changed)\n'
+        fi
+        exit "$EXIT_CURRENT"
+    fi
+
+    need_root
+
+    if [[ $assume_yes != yes ]]; then
+        if [[ ! -t 0 ]]; then
+            printf '\nrefusing to apply without a terminal or --yes (nothing was changed)\n' >&2
+            exit "$EXIT_DECLINED"
+        fi
+        local answer=
+        printf '\nApply these updates? [y/N] '
+        IFS= read -r answer || answer=
+        case $answer in
+            y | Y | yes | YES) ;;
+            *)
+                printf 'nothing was changed\n'
+                exit "$EXIT_DECLINED"
+                ;;
+        esac
+    fi
+
+    local started=$SECONDS
+    printf '\n%s: upgrading %d package(s)\n' "$prog" "${#rows[@]}"
+    if ! "$pacman" --config "$pacman_conf" -Syu --noconfirm; then
+        printf '\n%s: the upgrade failed, so nothing after it ran: the kit image was not touched and keeps serving what it served before\n' "$prog" >&2
+        printf "  'sudo pacman -Syu' runs the same transaction and keeps its own output\n" >&2
+        exit "$EXIT_ERROR"
+    fi
+
+    local rc=0 switched=no before_id= after_id= hrc=0
+    if [[ $role == server ]]; then
+        collect_image
+        if [[ $predicted_rebuild == true ]]; then
+            before_id=$(jq -r '.image_id // ""' <<<"$(image_doc)")
+            printf '%s: rebuilding the kit image (the current image keeps serving until the new one builds and starts)\n' "$prog"
+            set +e
+            "$holt" rebuild
+            hrc=$?
+            set -e
+            collect_image
+            after_id=$(jq -r '.image_id // ""' <<<"$(image_doc)")
+            [[ -n $after_id && $after_id != "$before_id" ]] && switched=yes
+            case $hrc in
+                0) ;;
+                5) rc=$EXIT_UNIT_DOWN ;;
+                *) rc=$EXIT_IMAGE_UNSWITCHED ;;
+            esac
+        fi
+    fi
+
+    local elapsed=$((SECONDS - started)) note=
+    read_system_version
+    # The notes were written before the upgrade; re-read them so nothing stale
+    # ("the installed otter-holt predates image reporting") is printed as if it
+    # were still true.
+    notes=()
+    collect_notes
+    printf '\n%s: %s in %ds\n' "$prog" "$( if [[ $rc == 0 ]]; then echo done; else echo 'done, with a problem'; fi )" "$elapsed"
+    printf '  system   %d package(s) upgraded; now Otter %s (release %s)\n' \
+        "${#rows[@]}" "$sys_version" "${sys_release:-unknown}"
+    if [[ $role == server ]]; then
+        if [[ $switched == yes && $image_ok == yes && -n $image_json ]]; then
+            printf '  kit      %s is now otter-holt %s (Dock %s); the previous image is kept as %s\n' \
+                "$(jq -r '.tag' <<<"$image_json")" \
+                "$(jq -r '.image_version // "unknown"' <<<"$image_json")" \
+                "$(jq -r '.dock_version // "unknown"' <<<"$image_json")" \
+                "$(jq -r '.previous_tag' <<<"$image_json")"
+            printf '  unit     holt.service is %s\n' "$("$systemctl" is-active holt 2>/dev/null || true)"
+        elif [[ $rc == "$EXIT_IMAGE_UNSWITCHED" ]]; then
+            printf '  kit      NOT switched: the kit still serves the image it served before this update\n'
+            printf '           the reason is above; nothing is half-built, and the update can be re-run after a fix\n'
+        elif [[ $switched == no ]]; then
+            printf '  kit      unchanged: otter-holt rebuild found nothing to rebuild\n'
+        fi
+    fi
+    for note in "${notes[@]}"; do
+        printf '  note     %s\n' "$note"
+    done
+    exit "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# Arguments: one verb, long options, in any order.
+
+for arg in "$@"; do
+    case $arg in
+        check | apply)
+            [[ -z $verb ]] || die "one verb at a time ('$verb' was already given)"
+            verb=$arg
+            ;;
+        --json) format=json ;;
+        --yes | -y) assume_yes=yes ;;
+        --dry-run | -n) dry_run=yes ;;
+        --rebuild-image) force_image=yes ;;
+        -h | --help | help) usage && exit 0 ;;
+        *) die "unknown argument: $arg (try '$prog --help')" ;;
+    esac
+done
+
+case ${verb:-} in
+    '') usage >&2; exit "$EXIT_ERROR" ;;
+    check) cmd_check ;;
+    apply) cmd_apply ;;
+esac

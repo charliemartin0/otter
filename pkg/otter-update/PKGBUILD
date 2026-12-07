@@ -1,0 +1,33 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-update
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter update: check for and apply updates, with the kit image rebuilt after them'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# jq builds the --json document and reads `otter-holt image --json`; coreutils
+# is for the temporary database directory and sha256sum.
+depends=('bash' 'pacman' 'jq' 'coreutils')
+# The kit image belongs to otter-holt: this package decides *when* to rebuild it
+# and never touches the image itself. A client has no otter-holt, so it is not a
+# hard dependency.
+optdepends=('otter-holt: rebuild the kit image and report its version (server role)')
+
+# makepkg runs check() on every build, and scripts/build-repo.sh (which CI's ISO
+# build calls) is a makepkg per package: role detection, the pacman transaction,
+# the image decision, --dry-run changing nothing, the apply order and every exit
+# code are checked against stubbed pacman/otter-holt/systemctl. No network, no
+# root, no podman.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-update" "$pkgdir/usr/bin/otter-update"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-update/README.md"
+
+    bash -n "$pkgdir/usr/bin/otter-update"
+}
