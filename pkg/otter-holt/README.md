@@ -9,7 +9,7 @@ layer the installer creates. Design: `docs/design/server-role.md` (PR #20).
 | Path | What it is |
 | --- | --- |
 | `/usr/lib/systemd/system/holt.service` | System unit, `User=otter-agent`, `Restart=always`, `RestartSec=5` |
-| `/usr/bin/otter-holt` | `run`, `pair`, `rebuild`, `token`, `doctor` |
+| `/usr/bin/otter-holt` | `run`, `pair`, `rebuild`, `rollback`, `image`, `token`, `doctor` |
 | `/etc/otter/holt.conf` | `EnvironmentFile` for the unit, `backup=` (so edits survive as `.pacnew`) |
 | `/usr/share/otter/holt/Containerfile` | Image build context for `capy-dock`-shaped kit image (Debian bookworm-slim, uid 1000 `capy`, Dock under `/opt/capy`) |
 | `/usr/share/otter/holt/otter-credentials` | Goes into the image at `/usr/local/bin/otter-credentials`: turns the mounted token into gh's config, and reports what the kit can see |
@@ -74,6 +74,19 @@ image built before the unit is started; network up before step 4.
   the terminal over.
 - `rebuild` is pairing-neutral: the state lives in the bind directory, so an
   image rebuild and `systemctl restart holt` never re-pair.
+- `rebuild` is also the reason a kit is never left without a working image. It
+  builds to `<image>-<otter-holt release>-<inputs hash>`, runs the new image
+  before trusting it, keeps the image it replaces as `<image>-previous`, and
+  only then moves `<image>` and restarts the unit. A failed build therefore
+  leaves the old image serving and the tag unmoved; nothing to rebuild when the
+  image already matches the packaged inputs (`--force` builds anyway).
+  `rollback` swaps `<image>` and `<image>-previous`, so a worse image is
+  undone without a build. Operator documentation: `docs/updates.md`.
+- `image` (and `image --json`) reports what the image *is*, from its own
+  labels: the otter-holt release it was built from, when, the hash of the build
+  context it was built from, which packaged inputs differ now, and whether that
+  means a rebuild. Read-only, no root. `otter-update` and `otter-status`
+  read the JSON instead of parsing labels themselves.
 - `doctor` is the local workup: config, agent user, unit state, status marker,
   pairing credential and its device id, the three kit directories, the kit's
   GitHub token (host file and, inside the running container, `gh auth status`),

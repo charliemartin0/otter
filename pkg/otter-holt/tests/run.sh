@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# pkg/otter-holt's tests: the image's account of itself. This is the decision
+# that says whether a rebuild is needed, so a wrong answer here is either silent
+# rot (built from inputs nothing ships any more) or a needless 1.1 GB rebuild.
+#
+# `otter-holt image` is read-only by design, so this needs no root, no podman
+# and no network: podman, pacman and the image's labels are stubs, and the build
+# context is a fixture. What a stub cannot prove - that a failed build leaves the
+# previous image serving - is proved in a VM; see reports/AGEN-25.md.
+set -uo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+holt=$here/../otter-holt
+work=$(mktemp -d "${TMPDIR:-/tmp}/otter-holt-test.XXXXXXXX")
+pass=0
+fail=0
+
+cleanup() { rm -rf -- "$work"; }
+trap cleanup EXIT
+
+stub=$work/bin
+ctx=$work/context
+mkdir -p "$stub" "$ctx"
+
+# --- the packaged build context -------------------------------------------
+
+printf 'FROM scratch\nCOPY otter-credentials /usr/local/bin/otter-credentials\n' >"$ctx/Containerfile"
+printf '#!/bin/sh\nexit 0\n' >"$ctx/otter-credentials"
+printf '#!/bin/sh\nexec capy "$@"\n' >"$ctx/otter-entrypoint"
+
+# The manifest the image claims for that context, as the build would write it.
+manifest_of() {
+    local f rel
+    for f in "$@" ; do
+        rel=${f#"$ctx"/}
+        printf '%s=%s\n' "$rel" "$(sha256sum -- "$f" | cut -c1-16)"
+    done
+}
+image_inputs=$(manifest_of "$ctx/Containerfile" "$ctx/otter-credentials" "$ctx/otter-entrypoint" |
+    awk -F= '{ printf "%s%s=%s", sep, $1, $2; sep = "," } END { print "" }')
+# What the image and the current context hash to: sha256 of the manifest with
+# one entry per line, first 8 hex (the same function otter-holt uses).
+manifest_sha() { printf '%s
+' "$(printf '%s
+' "$1" | tr ',' '
+')" | sha256sum | cut -c1-8; }
+inputs_sha=$(manifest_sha "$image_inputs")
+
+# --- stubs -----------------------------------------------------------------
+
+cat >"$stub/podman" <<EOF
+#!/usr/bin/env bash
+# image inspect / run, against the labels in \$STUB_LABELS (null = no labels)
+printf '%s\n' "\$*" >>"\$STUB_LOG"
+case \${1:-} in
+    image)
+        [[ \${2:-} == inspect ]] || exit 1
+        ref=\${!#}
+        if [[ -n \${STUB_MISSING:-} && \$ref == "\$STUB_MISSING" ]]; then
+            printf 'Error: no such image %s\n' "\$ref" >&2
+            exit 125
+        fi
+        id=\$STUB_IMAGE_ID
+        labels=\$STUB_LABELS
+        if [[ \$ref == *-previous ]]; then
+            [[ -n \${STUB_PREVIOUS_ID:-} ]] || { printf 'Error: no such image\n' >&2; exit 125; }
+            id=\$STUB_PREVIOUS_ID
+            labels=\${STUB_PREVIOUS_LABELS:-null}
+        fi
+        printf '%s|%s|%s\n' "\$id" "\${STUB_EPOCH:-1700000000}" "\$labels"
+        ;;
+    run)
+        printf 'capy 0.11.0\n'
+        ;;
+esac
+exit 0
+EOF
+
+cat >"$stub/pacman" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_LOG"
+[[ ${1:-} == -Q ]] && printf 'otter-holt %s\n' "$STUB_HOLT_VERSION"
+exit 0
+EOF
+
+chmod 0755 "$stub/podman" "$stub/pacman"
+export PATH=$stub:$PATH
+export STUB_LOG=$work/calls.log
+export STUB_HOLT_VERSION=0.1.0-5
+export STUB_IMAGE_ID=sha256:1111111111111111111111111111111111111111111111111111111111111111
+export OTTER_HOLT_BUILD_DIR=$ctx
+export OTTER_HOLT_CONF=$work/holt.conf
+
+cat >"$work/holt.conf" <<'FIX'
+OTTER_AGENT_USER=otter-agent
+OTTER_HOLT_KIT=kit-1
+OTTER_HOLT_IMAGE=otter-holt:local
+FIX
+
+# Labels as the rebuild writes them: version, inputs, built.
+labels_for() {
+    jq -cn --arg v "$1" --arg i "$2" --arg b "${3:-2026-12-07T10:00:00Z}" \
+        '{"io.otter.holt.version": $v, "io.otter.holt.inputs": $i, "io.otter.holt.built": $b}'
+}
+
+# --- helpers ---------------------------------------------------------------
+
+ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$*"; }
+notok() {
+    fail=$((fail + 1))
+    printf 'FAIL %s\n' "$*"
+    [[ -n ${detail:-} ]] && printf '     %s\n' "$detail"
+    detail=
+    return 0
+}
+
+jq_is() {
+    local filter=$1 want=$2 what=$3 got
+    got=$(jq -r "$filter" <"$work/out" 2>/dev/null)
+    if [[ $got == "$want" ]]; then
+        ok "$what"
+    else
+        detail="jq '$filter' = '$got', wanted '$want'; body: $(tr '\n' ' ' <"$work/out" | cut -c1-260)"
+        notok "$what"
+    fi
+}
+
+has() {
+    local needle=$1 what=$2 file=${3:-$work/out}
+    if grep -qF -- "$needle" "$file"; then
+        ok "$what"
+    else
+        detail="missing '$needle' in $(basename "$file"): $(tr '\n' '|' <"$file" | cut -c1-260)"
+        notok "$what"
+    fi
+}
+
+image_json() {
+    "$holt" image --json >"$work/out" 2>"$work/err"
+    local rc=$?
+    if (( rc != 0 )); then
+        detail="'$holt image --json' exited $rc: $(tr '\n' ' ' <"$work/err" | cut -c1-200)"
+        notok "image --json runs"
+    fi
+    return 0
+}
+
+# --- the image matches the packaged inputs --------------------------------
+
+export STUB_LABELS=$(labels_for 0.1.0-5 "$image_inputs")
+image_json
+jq_is '.present' 'true' "the image is found"
+jq_is '.holt_version' '0.1.0-5' "the packaged otter-holt version is reported"
+jq_is '.image_version' '0.1.0-5' "the image's version label is reported"
+jq_is '.built' '2026-12-07T10:00:00Z' "the image's build date label is reported"
+jq_is '.dock_version' 'capy 0.11.0' "the Dock version comes from the image itself"
+jq_is '.inputs_changed | length' '0' "nothing is named as changed"
+jq_is '.rebuild_required' 'false' "a matching image needs no rebuild"
+jq_is '.reason' 'the image matches the packaged build inputs' "and says why"
+jq_is '.previous_present' 'false' "no previous image is claimed"
+
+# --- one packaged file changed -------------------------------------------
+
+printf 'FROM scratch\nCOPY otter-credentials /usr/local/bin/x\n' >"$ctx/Containerfile"
+export STUB_LABELS=$(labels_for 0.1.0-5 "$image_inputs")
+image_json
+jq_is '.rebuild_required' 'true' "a changed Containerfile needs a rebuild"
+jq_is '.inputs_changed | join(",")' 'Containerfile' "the changed file is named"
+jq_is '.reason' 'the packaged build inputs differ from the image' "and the reason is the inputs"
+
+# --- a file the image does not have --------------------------------------
+
+printf 'FROM scratch\nCOPY otter-credentials /usr/local/bin/otter-credentials\n' >"$ctx/Containerfile"
+: >"$ctx/otter-extra"
+image_json
+jq_is '.inputs_changed | join(",")' 'otter-extra' "a new input the image lacks is a change"
+rm -f "$ctx/otter-extra"
+
+# --- the image carries no labels (a v0.1 build) --------------------------
+
+export STUB_LABELS=null
+image_json
+jq_is '.present' 'true' "an unlabelled image is still present"
+jq_is '.image_version' 'null' "with no version label"
+jq_is '.rebuild_required' 'true' "an unlabelled image needs one rebuild"
+jq_is '.reason' 'the image carries no build labels (it was built before Otter recorded them)' "for a stated reason"
+
+# --- no image at all -----------------------------------------------------
+
+export STUB_LABELS=null STUB_MISSING='otter-holt:local'
+image_json
+jq_is '.present' 'false' "a missing image is absent, not an error"
+jq_is '.rebuild_required' 'true' "a missing image needs a rebuild"
+jq_is '.reason' 'the image has not been built yet' "and says so"
+unset STUB_MISSING
+
+# --- a version-only difference is not a rebuild --------------------------
+# A pkgrel bump that changes no image input must not pull 1.1 GB again.
+
+export STUB_LABELS=$(labels_for 0.1.0-4 "$image_inputs")
+image_json
+jq_is '.rebuild_required' 'false' "a version-only difference needs no rebuild"
+jq_is '.version_note' 'the image was built from otter-holt 0.1.0-4; the packaged build inputs have not changed since' "but the drift is stated"
+jq_is '.build_tag' "otter-holt:local-0.1.0-5-$inputs_sha" "the next build's tag is named"
+
+# --- the previous image is reported for rollback -------------------------
+
+export STUB_LABELS=$(labels_for 0.1.0-5 "$image_inputs")
+export STUB_PREVIOUS_ID=sha256:0000000000000000000000000000000000000000000000000000000000000000
+export STUB_PREVIOUS_LABELS=$(labels_for 0.1.0-4 "$image_inputs")
+image_json
+jq_is '.previous_present' 'true' "a kept previous image is reported"
+jq_is '.previous_version' '0.1.0-4' "with its own version"
+jq_is '.previous_tag' 'otter-holt:local-previous' "under the fixed rollback name"
+
+jq_is '.inputs_hash | length' '8' "the packaged inputs hash is short and stable"
+jq_is '.image_inputs_hash' "$inputs_sha" "and the image's hash is the one the build wrote"
+
+# --- human output ---------------------------------------------------------
+
+"$holt" image >"$work/out" 2>"$work/err"
+has 'rebuild  not needed' "the human report says nothing is to be done"
+has 'otter-holt:local-previous' "and names the rollback image"
+
+export STUB_LABELS=null
+"$holt" image >"$work/out" 2>"$work/err"
+has 'rebuild  needed' "the human report asks for a rebuild when the labels are gone"
+
+# --- the manifest is deterministic ---------------------------------------
+
+a=$("$holt" image --json | jq -r '.inputs_hash')
+b=$("$holt" image --json | jq -r '.inputs_hash')
+[[ $a == "$b" ]] && ok "the same context hashes the same twice" || notok "the same context hashes the same twice"
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+(( fail == 0 ))
