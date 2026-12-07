@@ -1,0 +1,13 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Otter"
+            }
+        ],
+        "Description": "Rotating public-domain fine art, curated for a dark desktop",
+        "Id": "Otter",
+        "License": "CC0-1.0",
+        "Name": "Otter"
+    }
+}
