@@ -54,4 +54,4 @@ Exit codes: `0` done or healthy, `1` refused or unproven, `2` usage.
 `systemctl` and `curl` are stubs, so no root, no kit, no raft, no network and no
 secret are involved. The claims a stub cannot make - a kit reloading the token,
 github.com answering `401`, systemd restarting `holt` - are proved in a VM; see
-`reports/AGEN-26.md` in the captain drive.
+`reports/AGEN-29.md` in the captain drive.
