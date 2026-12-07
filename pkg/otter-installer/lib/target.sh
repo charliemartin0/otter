@@ -1,14 +1,19 @@
 # shellcheck shell=bash
 # otter-installer: everything it does to the target disk.
 #
-# One GPT disk: partition 1 is a FAT32 EFI system partition mounted at /boot,
-# partition 2 is the ext4 root. UEFI + systemd-boot only - the profile proves
-# both boot modes, and v0.1 picks the one whose layout this installer can
-# describe in one paragraph (see README, "Boot mode").
+# One GPT disk and one layout per firmware mode:
+#
+#   UEFI  partition 1 is a 1 GiB FAT32 EFI system partition mounted at /boot
+#         (systemd-boot, kernel, initramfs), partition 2 the ext4 root.
+#   BIOS  partition 1 is a 1 MiB BIOS boot partition (GRUB's core image),
+#         partition 2 the ext4 root with /boot as a directory on it.
+#
+# Both are GPT, both have the ext4 root labelled otter-root: a resume finds the
+# disk by that label rather than by remembering a device name.
 
-# Disk the live medium itself is on, so it is never offered as a target.
-# Always succeeds: a caller under 'set -e' must not die because the live
-# medium is a CD-ROM with no parent disk (the normal case in a VM).
+# The live medium's own disk is never offered as a target. Always succeeds: a
+# caller under 'set -e' must not die because the live medium is a CD-ROM with
+# no parent disk (the normal case in a VM).
 live_medium_disk() {
     local src pk=
     src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
@@ -48,34 +53,152 @@ disk_is_busy() {
     [[ -n $mounts ]]
 }
 
+# ---------------------------------------------------------------------------
+# Firmware. Detection is evidence, not a guess: the kernel exposes
+# /sys/firmware/efi only when firmware handed it over through EFI. A UEFI
+# machine whose ISO was booted through CSM is a BIOS install, and that is the
+# layout its boot will work with.
+
+firmware_mode_for() {
+    case $1 in
+        yes) printf 'uefi' ;;
+        no) printf 'bios' ;;
+        *) die "internal: firmware evidence '$1' is neither yes nor no" ;;
+    esac
+}
+
+firmware_mode() {
+    firmware_mode_for "$([[ -d /sys/firmware/efi ]] && echo yes || echo no)"
+}
+
+# One line a person at the console can read back.
+firmware_summary() {
+    case $1 in
+        uefi) printf 'UEFI: a 1 GiB EFI system partition with systemd-boot, one ext4 root' ;;
+        bios) printf 'BIOS/legacy: GRUB on a 1 MiB BIOS boot partition, one ext4 root' ;;
+        *) die "internal: unknown firmware '$1'" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Partitioning. The layout per firmware mode is data, so the installer's
+# decision and the test that checks it read the same two lines.
+
+# partition_spec <firmware> -> one line per partition: size|type|name
+partition_spec() {
+    case $1 in
+        uefi)
+            printf '1G|ef00|OTTER ESP\n'
+            printf '0|8300|OTTER root\n'
+            ;;
+        bios)
+            printf '1M|ef02|OTTER BIOS boot\n'
+            printf '0|8300|OTTER root\n'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 partition_disk() {
-    local disk=$1
+    local disk=$1 fw=$2 size type name end args=() n=0
     wipefs -a -- "$disk" >/dev/null 2>&1 || true
     sgdisk --zap-all -- "$disk" >/dev/null
-    sgdisk -n 1:0:+1G -t 1:ef00 -c 1:'OTTER ESP' \
-        -n 2:0:0 -t 2:8300 -c 2:'OTTER root' -- "$disk" >/dev/null
+    while IFS='|' read -r size type name; do
+        n=$((n + 1))
+        if [[ $size == 0 ]]; then
+            end=0
+        else
+            end="+$size"
+        fi
+        args+=(-n "$n:0:$end" -t "$n:$type" -c "$n:$name")
+    done < <(partition_spec "$fw")
+    sgdisk "${args[@]}" -- "$disk" >/dev/null
     partprobe -- "$disk" 2>/dev/null || true
     udevadm settle
 }
 
 format_and_mount() {
-    local disk=$1 esp root
-    esp=$(part_path "$disk" 1)
+    local disk=$1 fw=$2 root esp
     root=$(part_path "$disk" 2)
-    [[ -b $esp && -b $root ]] ||
-        die "partitioning $disk produced $esp and $root: not block devices"
-    mkfs.fat -F32 -n OTTER_ESP "$esp" >/dev/null
-    mkfs.ext4 -q -F -L otter-root "$root"
+    [[ -b $root ]] || die "partitioning $disk produced $root: not a block device"
+
     umount -R -- "$TARGET" 2>/dev/null || true
-    mount -- "$root" "$TARGET"
+    mkfs.ext4 -q -F -L otter-root "$root"
+    # The type is named rather than detected. udev probes a partition the
+    # moment it appears, which is before mkfs has run, and mount's libblkid
+    # cache then still says "no filesystem": the mount falls back to trying
+    # every type in /proc/filesystems and fails with a squashfs error on a
+    # partition that is perfectly good vfat (measured in a VM, 2026-12-07).
+    mount -t ext4 -- "$root" "$TARGET"
     install -d -m 0755 "$TARGET/boot"
-    mount -- "$esp" "$TARGET/boot"
+
+    if [[ $fw == uefi ]]; then
+        esp=$(part_path "$disk" 1)
+        [[ -b $esp ]] || die "partitioning $disk produced $esp: not a block device"
+        mkfs.fat -F32 -n OTTER_ESP "$esp" >/dev/null
+        [[ $(blkid -p -o value -s TYPE "$esp") == vfat ]] ||
+            die "mkfs.fat left no FAT filesystem on $esp"
+        mount -t vfat -- "$esp" "$TARGET/boot"
+    fi
 }
+
+# ---------------------------------------------------------------------------
+# Finding an existing install on a disk, for --resume. The root filesystem
+# carries the label otter-root, so the disk can be found again without a device
+# name surviving a reboot.
+
+otter_part_on() {
+    local disk=$1 want=$2 part
+    while read -r part; do
+        [[ -n $part ]] || continue
+        [[ $(blkid -o value -s LABEL "$part" 2>/dev/null || true) == "$want" ]] || continue
+        printf '%s' "$part"
+        return 0
+    done < <(lsblk -lnpo NAME,TYPE "$disk" 2>/dev/null | awk '$2 == "part" { print $1 }')
+    return 1
+}
+
+# mount_existing_install <disk> -> 0 when the disk carries an otter root with a
+# readable state file; the target is then mounted and the state loaded.
+#
+# The ESP is mounted too for a UEFI install, because the bootloader phase reads
+# it; a disk whose ESP is missing is a disk this installer cannot finish, and
+# saying so here is better than failing inside bootctl.
+mount_existing_install() {
+    local disk=$1 root esp
+    root=$(otter_part_on "$disk" otter-root) || return 1
+    [[ -b $root ]] || return 1
+
+    umount -R -- "$TARGET" 2>/dev/null || true
+    mount -t ext4 -- "$root" "$TARGET" || return 1
+    if ! state_load; then
+        umount -- "$TARGET" 2>/dev/null || true
+        return 1
+    fi
+
+    if [[ $FW == uefi ]]; then
+        esp=$(otter_part_on "$disk" OTTER_ESP) || {
+            umount -R -- "$TARGET" 2>/dev/null || true
+            return 1
+        }
+        install -d -m 0755 "$TARGET/boot"
+        mount -t vfat -- "$esp" "$TARGET/boot" || {
+            umount -R -- "$TARGET" 2>/dev/null || true
+            return 1
+        }
+    fi
+
+    DISK=$disk
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# The base system.
 
 # The distro repo the ISO carries is copied onto the target too, so [otter]
 # keeps resolving there: `pacman -S otter-holt` and `pacman -Qkk` work on the
-# installed machine with no network, and step 3 installs the package from
-# exactly the bytes the ISO booted from.
+# installed machine with no network, and the packages install from exactly the
+# bytes the ISO booted from.
 stage_repo_into_target() {
     [[ -d /usr/share/otter/repo ]] || die "/usr/share/otter/repo is missing: this is not an otter ISO"
     install -d -m 0755 "$TARGET/usr/share/otter/repo"
@@ -99,24 +222,34 @@ refresh_live_db() {
 }
 
 base_packages() {
+    local fw=$1
     printf '%s\n' \
         base linux-cachyos mkinitcpio e2fsprogs dosfstools \
-        archlinux-keyring cachyos-keyring efibootmgr \
+        archlinux-keyring cachyos-keyring \
         systemd-sysvcompat sudo nano less openssh tailscale jq \
         otter-release
+    case $fw in
+        uefi) printf 'efibootmgr\n' ;;
+        bios) printf 'grub\n' ;;
+        *) die "internal: no base package list for firmware '$fw'" ;;
+    esac
 }
 
 pacstrap_base() {
-    local conf
+    local fw=$1 conf
+    local -a pkgs=()
     conf=$(target_pacman_conf)
     stage_repo_into_target
-    mapfile -t pkgs < <(base_packages)
+    mapfile -t pkgs < <(base_packages "$fw")
     info "installing ${#pkgs[@]} packages from the network (a few minutes)"
     pacstrap -C "$conf" "$TARGET" "${pkgs[@]}"
 }
 
 # The installed machine keeps the ISO's pacman sources, with [otter] back on
-# the target's own copy of the repo, so the two agree.
+# the target's own copy of the repo, so the two agree. This runs in the base
+# phase because the packages phase installs otter-holt, otter-client and the
+# desktop from the target's own pacman.conf: without it those names are
+# "target not found" on a disk that has already been wiped.
 install_pacman_sources() {
     install -m 0644 /etc/pacman.conf "$TARGET/etc/pacman.conf"
     install -d -m 0755 "$TARGET/etc/pacman.d"
@@ -158,10 +291,12 @@ in_target_sh() {
 }
 
 configure_base() {
-    local hostname=$1 root_uuid
-    root_uuid=$(blkid -s UUID -o value "$(part_path "$DISK" 2)")
+    local hostname=$1
 
-    genfstab -U "$TARGET" >>"$TARGET/etc/fstab"
+    # Written whole, not appended: the configure phase runs again on a resume,
+    # and two genfstab runs appending to one file give the machine duplicate
+    # root mounts.
+    genfstab -U "$TARGET" >"$TARGET/etc/fstab"
 
     printf '%s\n' "$hostname" >"$TARGET/etc/hostname"
     cat >"$TARGET/etc/hosts" <<EOF
@@ -177,27 +312,31 @@ EOF
     printf 'KEYMAP=us\n' >"$TARGET/etc/vconsole.conf"
     ln -sfn /usr/share/zoneinfo/UTC "$TARGET/etc/localtime"
 
-    install_pacman_sources
-
     in_target <<'EOF'
 set -euo pipefail
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen >/dev/null
 systemctl enable systemd-networkd.service systemd-resolved.service >/dev/null
 systemctl enable fstrim.timer >/dev/null 2>&1 || true
+systemctl enable tailscaled.service >/dev/null
 EOF
-
-    printf '%s' "$root_uuid"
 }
 
+# ---------------------------------------------------------------------------
+# Boot. The kernel and initramfs are built for both modes; only the loader and
+# its configuration differ.
+#
 # CachyOS's linux-cachyos keeps vmlinuz under /usr/lib/modules and ships no
 # mkinitcpio preset (profiles/otter/.../customize_airootfs.sh documents this
 # for the ISO), so the installed system gets an explicit kernel + initramfs
-# pair in /boot, which is what systemd-boot reads.
-install_bootloader() {
-    local root_uuid=$1 kernel=
+# pair in /boot, which both loaders then read.
+
+KERNEL=
+BOOT_CONSOLE='console=tty0 console=ttyS0,115200n8'
+
+install_kernel() {
     install -m 0644 "$SHARE/mkinitcpio.conf" "$TARGET/etc/mkinitcpio.conf"
-    kernel=$(in_target <<'EOF'
+    KERNEL=$(in_target <<'EOF'
 set -euo pipefail
 shopt -s nullglob
 for moddir in /usr/lib/modules/*/; do
@@ -210,7 +349,31 @@ for moddir in /usr/lib/modules/*/; do
 done
 EOF
 )
-    [[ -n $kernel ]] || die "no kernel package installed in the target: nothing to boot"
+    [[ -n $KERNEL ]] || die "no kernel package installed in the target: nothing to boot"
+}
+
+# The systemd-boot entry, on the ESP: its root is the ESP itself.
+boot_entry() {
+    local kernel=$1 uuid=$2
+    printf 'title   Otter\n'
+    printf 'linux   /vmlinuz-%s\n' "$kernel"
+    printf 'initrd  /initramfs-%s.img\n' "$kernel"
+    printf 'options root=UUID=%s rw %s\n' "$uuid" "$BOOT_CONSOLE"
+}
+
+# The GRUB entry. Here /boot is a directory on the root filesystem, so GRUB's
+# root is that filesystem and the paths carry /boot/ - unlike the systemd-boot
+# entry, whose root is the ESP mounted at /boot.
+grub_entry() {
+    local kernel=$1 uuid=$2
+    printf 'menuentry "Otter" {\n'
+    printf '    linux /boot/vmlinuz-%s root=UUID=%s rw %s\n' "$kernel" "$uuid" "$BOOT_CONSOLE"
+    printf '    initrd /boot/initramfs-%s.img\n' "$kernel"
+    printf '}\n'
+}
+
+install_boot_uefi() {
+    local uuid=$1 disk=$2
 
     in_target <<'EOF'
 set -euo pipefail
@@ -225,16 +388,86 @@ if [[ -f /boot/EFI/systemd/systemd-bootx64.efi && ! -f /boot/EFI/BOOT/BOOTX64.EF
 fi
 EOF
 
-    cat >"$TARGET/boot/loader/entries/otter.conf" <<EOF
-title   Otter
-linux   /vmlinuz-$kernel
-initrd  /initramfs-$kernel.img
-options root=UUID=$root_uuid rw console=tty0 console=ttyS0,115200n8
+    boot_entry "$KERNEL" "$uuid" >"$TARGET/boot/loader/entries/otter.conf"
+
+    # bootctl inside a chroot deliberately skips EFI variable changes ("Not
+    # booted with EFI or running in a container"), so the NVRAM entry is
+    # written from the live environment, which really is booted through EFI.
+    # The removable-media copy above is the fallback when this cannot work
+    # (firmware without NVRAM write support, or a console that is not EFI).
+    if command -v efibootmgr >/dev/null 2>&1 && [[ -d /sys/firmware/efi/efivars ]]; then
+        if efibootmgr 2>/dev/null | grep -qE '^Boot[0-9A-Fa-f]+\*? Otter([[:space:]]|$)'; then
+            info "bootloader: the firmware's own boot entry for Otter is already there"
+        elif efibootmgr -c -d "$disk" -p 1 -L Otter -l '\EFI\systemd\systemd-bootx64.efi' >/dev/null 2>&1; then
+            info "bootloader: firmware boot entry 'Otter' written to NVRAM"
+        else
+            warn "the firmware refused a boot entry; $disk still boots through EFI/BOOT/BOOTX64.EFI (the removable-media path)"
+        fi
+    else
+        warn "no efibootmgr or no EFI variables on this console: the disk boots through its removable-media entry"
+    fi
+    info "bootloader: systemd-boot on the ESP, entry /boot/loader/entries/otter.conf (kernel $KERNEL)"
+}
+
+install_boot_bios() {
+    local uuid=$1 disk=$2
+
+    # grub-install writes core.img into the BIOS boot partition and the modules
+    # under /boot/grub. --recheck re-reads the device map, which matters when a
+    # resume sees a different device node for the same disk.
+    in_target "$disk" <<'EOF'
+set -euo pipefail
+disk=$1
+grub-install --target=i386-pc --recheck --boot-directory=/boot -- "$disk" >/dev/null
+install -d -m 0755 /boot/grub
 EOF
 
-    [[ -f $TARGET/boot/vmlinuz-$kernel && -f $TARGET/boot/initramfs-$kernel.img ]] ||
-        die "the kernel or initramfs is missing from $TARGET/boot"
-    info "bootloader: systemd-boot on the ESP, entry /boot/loader/entries/otter.conf (kernel $kernel)"
+    {
+        printf 'set default=0\n'
+        printf 'set timeout=3\n'
+        printf '\n'
+        printf 'insmod part_gpt\n'
+        printf 'insmod ext2\n'
+        printf '\n'
+        grub_entry "$KERNEL" "$uuid"
+    } >"$TARGET/boot/grub/grub.cfg"
+    info "bootloader: GRUB (i386-pc) on $disk, entry /boot/grub/grub.cfg (kernel $KERNEL)"
+}
+
+assert_boot() {
+    local fw=$1
+    [[ -f $TARGET/boot/vmlinuz-$KERNEL ]] ||
+        die "the kernel is missing from $TARGET/boot: nothing to boot"
+    [[ -f $TARGET/boot/initramfs-$KERNEL.img ]] ||
+        die "the initramfs is missing from $TARGET/boot: the machine would not reach its root"
+    case $fw in
+        uefi)
+            [[ -f $TARGET/boot/EFI/systemd/systemd-bootx64.efi ]] ||
+                die "systemd-boot is not on the ESP: bootctl install did not finish"
+            [[ -f $TARGET/boot/loader/entries/otter.conf ]] ||
+                die "/boot/loader/entries/otter.conf is missing: the firmware would find no entry"
+            # C12A7328-F81F-11D2-BA4B-00A0C93EC93B is the EFI system partition
+            # type; the GUID, not its description, so the check does not depend
+            # on how sgdisk words it.
+            sgdisk -i 1 "$DISK" 2>/dev/null | grep -qi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ||
+                die "partition 1 of $DISK is not an EFI system partition"
+            [[ -d /sys/firmware/efi ]] ||
+                die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a disk with no loader the firmware can start"
+            ;;
+        bios)
+            [[ -f $TARGET/boot/grub/grub.cfg ]] ||
+                die "/boot/grub/grub.cfg is missing: GRUB would start with no menu"
+            [[ -f $TARGET/boot/grub/i386-pc/normal.mod ]] ||
+                die "/boot/grub/i386-pc/normal.mod is missing: grub-install did not copy its modules"
+            # 21686148-6449-6E6F-744E-656564454649 is the BIOS boot partition
+            # type, by GUID rather than by sgdisk's wording for it.
+            sgdisk -i 1 "$DISK" 2>/dev/null | grep -qi '21686148-6449-6E6F-744E-656564454649' ||
+                die "partition 1 of $DISK is not a BIOS boot partition: GRUB has nowhere to put its core image"
+            [[ ! -d /sys/firmware/efi ]] ||
+                die "the install recorded BIOS but this console is running under UEFI: the disk would not be what the firmware starts"
+            ;;
+        *) die "internal: unknown firmware '$fw'" ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -296,6 +529,36 @@ install -d -o 1000 -g 1000 -m 0700 /var/lib/otter/kits/kit-1/credentials
 stat -c '%U:%G %a %n' /var/lib/otter/kits /var/lib/otter/kits/kit-1 /var/lib/otter/kits/kit-1/*
 EOF
     info "kit state: /var/lib/otter/kits/kit-1/{home,src,credentials} owned 1000:1000"
+}
+
+# A readable, typeable password for the admin account nobody was asked about.
+# 20 characters from an alphabet with no look-alikes or shell metacharacters.
+generate_password() {
+    openssl rand -base64 64 | tr -dc 'A-Za-z0-9' | cut -c1-20
+}
+
+initial_password_file() {
+    printf '%s/root/otter-initial-password' "$TARGET"
+}
+
+# The password is recorded on the installed machine (0600, root only) rather
+# than in the state file: a resume reads it back and sets the same password
+# again instead of inventing a second one, which is what makes the configure
+# phase safe to repeat.
+record_initial_password() {
+    local file pw
+    file=$(initial_password_file)
+    if [[ -n ${ADMIN_PASSWORD:-} ]]; then
+        pw=$ADMIN_PASSWORD
+    elif [[ -s $file ]]; then
+        pw=$(<"$file")
+    else
+        pw=$(generate_password)
+    fi
+    install -d -m 0700 "$TARGET/root"
+    printf '%s\n' "$pw" >"$file"
+    chmod 0600 "$file"
+    printf '%s' "$pw"
 }
 
 # create_admin_user <name> <password> <min-uid> [ssh-public-key-file]

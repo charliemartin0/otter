@@ -1,34 +1,93 @@
 # otter-installer
 
 The program the otter live ISO runs on its console. It installs otter onto one
-disk, joins the tailnet, applies the machine's role, and records the result in
-`/etc/otter/host.conf` on the installed system.
+disk, applies the machine's role, records the result in `/etc/otter/host.conf`
+on the installed system, and tells the person what the machine does next.
+
+The person-facing page is `docs/install.md`. This one is for whoever changes the
+installer.
 
 Design: `docs/design/server-role.md` (D1, D2, D6, D8 and "To #6"). The server
 steps are `pkg/otter-holt/README.md`'s ordered list, not a re-derivation.
 
+## The three questions
+
+The default path asks three things, and every one has a default Enter accepts:
+
+| Question | Default |
+| --- | --- |
+| Disk (the list, with the erase warning) | the first whole disk, `1` |
+| Role | `server` |
+| Host name | `otter` (server) / `otter-client` (client) |
+
+Everything else is derived: the admin account is `otter` with a generated
+password (`--admin-user`, `--admin-password`/`OTTER_ADMIN_PASSWORD` and
+`--ssh-key` override), the role's package set is fixed, and there is no tailnet
+key prompt and no pairing. `lib/state.sh` holds the phase bookkeeping;
+`otter-installer` holds the questions and the phase bodies.
+
+The disk question is the only destructive one and carries its own warning in
+place of a second "type ERASE" confirmation: the default is the first disk, and
+the plan screen names the disk again before `partition` runs.
+
 ## What it installs
 
-One GPT disk, **UEFI + systemd-boot only**:
+One GPT disk, in the layout the firmware booted under (lib/target.sh):
 
-| Partition | Filesystem | Mount |
+| | UEFI | BIOS / legacy |
 | --- | --- | --- |
-| 1 GiB | FAT32 (`OTTER_ESP`) | `/boot` — systemd-boot, kernel, initramfs |
-| rest | ext4 (`otter-root`) | `/` |
+| Partition 1 | 1 GiB FAT32 (`OTTER_ESP`), type `ef00` | 1 MiB BIOS boot partition, type `ef02` |
+| Partition 2 | ext4 root (`otter-root`), mounted at `/` | ext4 root (`otter-root`), mounted at `/` |
+| `/boot` | the ESP | a directory on the root filesystem |
+| Loader | systemd-boot, plus `EFI/BOOT/BOOTX64.EFI` for firmware that loses its NVRAM entry | GRUB `i386-pc` in the BIOS boot partition |
 
-The profile proves both boot modes (`bios.syslinux`, `uefi.systemd-boot`); v0.1
-installs the UEFI one because systemd-boot needs nothing but a FAT32 ESP with
-files in it, while a BIOS install would depend on syslinux's ext4 boot-sector
-support. An ISO booted in BIOS/legacy mode is told so and stops before touching
-anything. No dual-boot, no LVM, no btrfs subvolumes, no encryption (v0.1's
-stated risk, not its feature).
+The mode comes from `/sys/firmware/efi`, which the kernel exposes only when the
+firmware booted it through EFI. A UEFI machine booted through CSM is a BIOS
+install. `assert_boot` re-checks the evidence at the end, so an install cannot
+finish with a loader its firmware would not start. No dual-boot, no LVM, no
+btrfs subvolumes, no encryption.
 
 The base system is installed with `pacstrap` from the network mirrors the ISO
 carries, plus `[otter]` from the ISO itself: `scripts/build-iso.sh` bakes the
 repo into the image at `/usr/share/otter/repo`, the installer copies it onto
-the target, so `pacman -S otter-holt` works on the installed machine with no
-network and the installed `pacman.conf` is the same file the ISO was built
-with.
+the target in the `base` phase and installs it there in the same phase, so the
+`packages` phase resolves `otter-holt`/`otter-client`/`desktop.packages` from
+the target's own `pacman.conf` with no network.
+
+## Phases, the state file, and resume
+
+Six steps, recorded on the target disk at `/.otter-install-state` as each one
+finishes:
+
+    partition  base  packages  configure  bootloader  done
+
+`partition` writes the layout, the filesystems and the state file; `base` the
+base system and the target's pacman sources; `packages` the role's packages;
+`configure` fstab/host name/locale/network/accounts/sshd/kit image/host.conf;
+`bootloader` the kernel, the initramfs and the loader; `done` the summary, the
+password and the reboot. The file holds the plan (`disk`, `firmware`, `role`,
+`hostname`, `admin_user`) and `completed=`, `failed=`, timestamps — never a
+secret.
+
+The state file is the difference between a retry and a reinstall. A run against
+a disk that carries one reads the plan, mounts the existing filesystems, skips
+every recorded phase, and continues at the first one that is missing. That is
+`--resume`; a plain re-run does it by itself, and a finished install is reported
+rather than overwritten (`--force` overwrites). A failure before `partition`
+finished leaves nothing to resume, which is honest: there is nothing on the disk
+to keep.
+
+Every phase is written to be repeatable: `pacman --needed`, `pacstrap` into an
+existing root, whole-file writes in `configure_base` (fstab is not appended to),
+`getent`-guarded account creation, a kit image build skipped when
+`otter-holt:local` is already in the target's agent home, and loaders that can
+be installed again. `--phase <name>` re-runs one on purpose, which is how the
+tests below check it.
+
+`--auto` takes the same defaults on the same code path with no console reads and
+no reboot countdown; `--disk`, `--role`, `--hostname`, `--admin-user`,
+`--admin-password`, `--ssh-key`, `--no-reboot` are the rest of the interface
+(`--help`).
 
 ## Network
 
@@ -38,77 +97,51 @@ same one in both. The live ISO's bring-up is this file and two enabled units;
 before it, the live environment had no network stack at all.
 
 The **server** keeps that stack. The **client** switches its target to
-`NetworkManager` when the desktop is installed (lib/desktop.sh): a laptop's
+`NetworkManager` when the desktop is configured (lib/desktop.sh): a laptop's
 wifi, VPNs and the Plasma applet are all NetworkManager's, and a client left on
 systemd-networkd would boot with a network applet that can see nothing. DNS
 still goes through `systemd-resolved`, which both roles enable, via
 `/etc/NetworkManager/conf.d/10-otter.conf` (`dns=systemd-resolved`).
 
-Both roles therefore reach the network at first boot with no address configured
-anywhere, which is also what `tailscale up` and, on the server, the first kit
-image build need.
-
 ## Tailscale
 
-Installed in the target, `tailscaled.service` enabled, and joined **from the
-live environment** while the target is still a mount: `tailscaled` runs with
-`--state=/mnt/var/lib/tailscale/tailscaled.state`, so the installed machine
-boots already on the tailnet and `tailscale status` there is the same node.
+Installed in the target and `tailscaled.service` enabled, but **not joined
+here**. Pairing owns a server's first boot and `otter-client join <key>` owns a
+client's join, so the install asks nothing about the tailnet and `host.conf`
+records `OTTER_TAILSCALE_JOINED="no"`.
 
-Auth is one of two things, and neither is ever stored in a file:
-
-- an auth key pasted at the prompt (hidden input) or supplied in the
-  `TAILSCALE_AUTHKEY` environment variable. It reaches `tailscaled` as a command
-  argument, is never echoed, and key-shaped text in Tailscale's output is
-  redacted before it is printed: `tskey-…` tokens and the key identifier
-  Tailscale names in `backend error: invalid key: API key <id> not valid`;
-- no key: `tailscale up` prints a login URL, which the person at the console
-  opens on any device to approve this machine.
-
-`--advertise-tags=tag:raft-server` (server) or `tag:raft-client` (client) is
-attempted; tags are fixed when an auth key is created, so a key without them
-fails that specific request. The installer then joins untagged with
-`--reset` — the failed attempt has already set `--advertise-tags` on the
-backend, and `tailscale up` refuses to change any setting unless every
-non-default flag is mentioned again — says so, and records
-`OTTER_TAILSCALE_TAG_APPLIED=no` in `host.conf`, design D8's "auth key
-permitting".
+One path stays for automation: a `TAILSCALE_AUTHKEY` in the live environment is
+used once by `tailscaled` (never echoed, never written to a file), and a failed
+join is reported and does not stop the install. The join still goes through
+`lib/role.sh`'s proven machinery: `--advertise-tags` for the role, an untagged
+`--reset` retry when the key cannot grant the tag (recording
+`OTTER_TAILSCALE_TAG_APPLIED=no`), and a classifier that turns Tailscale's
+output into a sentence a person can act on. Key-shaped text in that output is
+redacted before it is printed.
 
 The tag a node ends up with comes from its auth key, not from the role: a
 server key used to install a client produces a node tagged `tag:raft-server`
 whatever the console says. When the node's actual tags do not contain the tag
-the role expects, the installer says so and names the fix — mint a key carrying
-the role's tag, or re-tag the node in the Tailscale admin console.
-
-Failures are classified into sentences a person can act on: the key was
-rejected (invalid, expired or used), a previous attempt left settings that
-`--reset` has to clear, Tailscale ran out of time waiting for approval, and the
-control plane cannot be reached. The classification reads Tailscale's error
-lines, never the suggested command line it prints with them, which carries
-`--auth-key` and `--timeout` and would otherwise read as a timeout. The installer then stops
-unless the person at the console explicitly chooses to continue without a
-tailnet; if they do, `host.conf` records `OTTER_TAILSCALE_JOINED=no` rather
-than letting the machine look joined.
+the role expects, the installer says so and names the fix.
 
 ## Roles
 
-**client** — the tailnet join (`tag:raft-client`), the `otter-client` package
-from `[otter]`, `/etc/otter/host.conf`, and the motd a person at the console
-reads. It checks that what it just installed is the thing that will boot: the
-CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf` exists,
-and the target's `/etc/ssh/ssh_config` actually includes `ssh_config.d` — the
-last one is what makes a plain `ssh <server>` bounded instead of hanging.
+**client** — the `otter-client` package from `[otter]`, the desktop from
+`files/desktop.packages`, `/etc/otter/host.conf`, and the motd a person at the
+console reads. It checks that what it just installed is the thing that will
+boot: the CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf`
+exists, and the target's `/etc/ssh/ssh_config` actually includes
+`ssh_config.d` — the last one is what makes a plain `ssh <server>` bounded
+instead of hanging.
 
-The client's desktop is the first client step, before the tailnet join:
-`lib/desktop.sh` installs `files/desktop.packages` into the target (KDE Plasma
-on Wayland, SDDM, PipeWire, Mesa, NetworkManager, and `otter-branding` for the
-Otter identity), enables `sddm.service`, sets
-`graphical.target`, and switches the target's network to NetworkManager. It
-then asserts the pieces a boot to the desktop needs —
-`startplasma-wayland`, `/usr/share/wayland-sessions/plasma.desktop`,
-`display-manager.service` → `sddm.service`, `graphical.target`,
-NetworkManager enabled — and stops with the missing piece named while the
-console is still root on the live ISO.
+`lib/desktop.sh` is split along the phase line: `install_client_desktop_packages`
+downloads and installs the set (in `packages`), and `configure_client_desktop`
+enables `sddm.service`, sets `graphical.target` and switches the target's
+network to NetworkManager (in `configure`). `assert_client_desktop` then checks
+the pieces a boot to the desktop needs — `startplasma-wayland`,
+`/usr/share/wayland-sessions/plasma.desktop`, `display-manager.service` →
+`sddm.service`, `graphical.target`, NetworkManager enabled — and stops with the
+missing piece named while the console is still root on the live ISO.
 
 The package list is data, not an array in the script, so
 `.github/scripts/check-pins.sh` resolves it against the same repos an install
@@ -123,34 +156,30 @@ or `kwin` is installed in its target.
 
 Design and the decisions behind it: `docs/design/client-role.md`.
 
-The server role's `tailscale up` carries `--ssh` so a client can use Tailscale's
-own identity-based SSH; the server's sshd stays (admin account only) for the
-tailnet whose policy does not grant it.
-
-**server** — `pkg/otter-holt/README.md` steps 1-7 in order:
+**server** — `pkg/otter-holt/README.md` steps 1-7 in order, in the phases the
+installer now prints:
 
 1. `otter-agent` at uid 1000, subuid/subgid `100000-165535`, linger on (the
    linger file directly: `loginctl` cannot be asked inside a chroot), then the
    admin account at uid ≥ 1001 — the constraint that the agent user exists
-   *first*;
-2. `/var/lib/otter/kits/kit-1/{home,src,credentials}`, `1000:1000`;
-3. `otter-holt`, `otter-raft` and `otter-first-boot` from `[otter]` (the
-   target's own copy of the baked repo);
-4. the kit image, built after the tailnet is up. The live environment builds it
-   as the same uid 1000 with the target's agent home and `/var/lib/otter`
-   bind-mounted at the paths the package uses, so the image storage and the
-   image land in the target owned `1000:1000`;
+   *first* (`configure`);
+2. `/var/lib/otter/kits/kit-1/{home,src,credentials}`, `1000:1000`
+   (`configure`);
+3. `otter-holt`, `otter-raft`, `otter-first-boot` and `otter-apps` from
+   `[otter]` (the target's own copy of the baked repo) (`packages`);
+4. the kit image, built as the same uid 1000 with the target's agent home and
+   `/var/lib/otter` bind-mounted at the paths the package uses, so the image
+   storage and the image land in the target owned `1000:1000` (`configure`;
+   skipped when the image is already there, which is what makes a repeated
+   `configure` cheap);
 5. `holt.service` enabled (not started: it starts at first boot), and
    `otter-first-boot.service` / `otter-first-boot-serial.service` enabled, so
-   the first boot of the installed machine is the wizard;
+   the first boot of the installed machine is the wizard (`configure`);
 6. **nothing.** Pairing used to be offered here; it is not any more. The
    installed machine pairs at its first boot (`otter-pair`: a QR, the link and
    the code, a fresh code on expiry, one line at the end), where the network is
-   up and a failed approval costs nothing. The install ends on a screen that
-   says that and stops. Whatever happens next - a skip, an approval that never
-   lands - leaves a machine that boots, answers ssh and parks `holt.service` at
-   `pairing-needed` with `sudo otter-pair` in the motd;
-7. `/etc/otter/host.conf`.
+   up and a failed approval costs nothing;
+7. `/etc/otter/host.conf` (`configure`).
 
 The installer never edits `pkg/otter-holt/`. If the seam is wrong, that is a
 change for #7.
@@ -171,37 +200,40 @@ valid systemd `EnvironmentFile`:
     OTTER_INSTALLED_AT=<UTC timestamp>
     OTTER_RAFT_SERVERS_TAG=tag:raft-server     # clients only
 
-The last line is a client's one discovery input, and it is a tag rather than an
-address: every tailnet member carrying it is a candidate server.
+`OTTER_TAILSCALE_NAME` is the machine's own host name until it joins the tailnet
+(it is the name it will carry there). The last line is a client's one discovery
+input, and it is a tag rather than an address: every tailnet member carrying it
+is a candidate server.
 
 No host name, address or tailnet name is compiled into the installer beyond the
-default host name `otter` it offers at the prompt.
+host name its role default offers.
+
+## Tests
+
+`tests/run.sh` covers what can be wrong before a disk is touched: the
+firmware-to-layout decision, both loader entry formats (systemd-boot paths are
+relative to the ESP, GRUB's to the root filesystem), the generated password, the
+default host names, and the state file/phases — including that marking a phase
+twice records it once and that the next phase after a partial run is the right
+one. It needs no root, no disk and no network, and `makepkg` runs it through
+`check()` on every build, so `scripts/build-repo.sh` (and the ISO job in CI)
+runs it.
 
 ## The console, and the escape hatch
 
-`/root/.bash_profile` on the live ISO runs `otter-installer` on tty1 and on the
-serial console, so a headless machine reaches it. Two consoles can both try:
-the second one says an installer is already running, gives its pid and tty, and
-stays a root shell. From there `otter-installer --takeover` takes over (refused
-once the other one has started writing a disk), and running `otter-installer`
-on its own starts again.
+`/root/.bash_profile` on the live ISO runs `otter-installer` on the console a
+person can see: tty1 when there is a display (`/sys/class/graphics/fb0`), the
+serial console when there is not, tty1 when there is neither. Both getty
+services autologin root, but only one console starts the installer, so a
+headless machine is not blocked by an installer sitting unanswered on an
+invisible tty1 - the race that used to make `--takeover` mandatory on serial.
+The other console is a root shell that names the installer's console. Two
+installers can still be started by hand: the second one says an installer is
+already running, gives its pid and tty, and stays a root shell. From there `otter-installer --takeover` takes over (refused
+once the other one has started a phase), and running `otter-installer` on its
+own starts again.
 
-Exiting the installer — Ctrl-D at any question, or a "q" answer where one is
-allowed — leaves a root shell on the live ISO: the documented way to look
-around, `ip a`, mount the disk, or read the tailscaled log.
-
-## Verification (on this host, never on the development machine)
-
-    scripts/build-iso.sh
-    # install: OVMF firmware, one empty target disk, user-mode networking
-    qemu-system-x86_64 -enable-kvm -m 4G \
-        -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
-        -drive if=pflash,format=raw,file=ovmf-vars.fd \
-        -drive file=target.qcow2,if=virtio \
-        -cdrom out/otter-*.iso -boot d -serial unix:serial.sock,server,nowait
-    # then boot the same disk with the same OVMF vars and no CD-ROM
-
-The run behind AGEN-11 (issue #6) did exactly this: install, reboot from the
-installed disk, `tailscale status`, `cat /etc/otter/host.conf`, and a
-deliberately rejected auth key to prove the failure message. Serial logs:
-`renders/AGEN-11/` in the captain drive.
+Exiting the installer — Ctrl-D at a question, Ctrl-C during the reboot
+countdown, or `--no-reboot` — leaves a root shell on the live ISO: the
+documented way to look around, `ip a`, mount the disk, or read
+`/run/otter/tailscaled.log`.

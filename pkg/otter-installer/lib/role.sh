@@ -1,11 +1,14 @@
 # shellcheck shell=bash
-# otter-installer: the role steps - Tailscale, the server's holt seam, the
-# client's stub - and /etc/otter/host.conf.
+# otter-installer: the role steps - the server's holt seam, the client's - and
+# /etc/otter/host.conf.
 #
-# Tailscale is joined once, from the live environment, writing its state into
-# the target's /var/lib/tailscale. The installed machine boots with that state,
-# so `tailscale status` on it is the same node: no second login, and the auth
-# key itself is never in a config file, a log or the repo.
+# The installer no longer asks for a tailnet key and no longer joins the tailnet
+# on the default path: pairing owns the server's first boot and
+# `otter-client join` owns the client's, so the install asks nothing about the
+# tailnet and records OTTER_TAILSCALE_JOINED=no. One path survives for
+# automation: when TAILSCALE_AUTHKEY is in the live environment it is used once
+# (never echoed, never written) and a failure is reported without stopping the
+# install, so a scripted install still reaches a joined machine.
 
 TS_SOCK=$RUN_DIR/tailscaled-installer.sock
 TS_LOG=$RUN_DIR/tailscaled.log
@@ -65,7 +68,7 @@ tailscale_up_url() {
     ts up "$@" 2>&1 | tee "$TS_UP_LOG"
     rc=${PIPESTATUS[0]}
     set -e
-    return $rc
+    return "$rc"
 }
 
 # Auth-key login: capture first, print afterwards with anything key-shaped
@@ -81,7 +84,7 @@ tailscale_up_key() {
     set -e
     sed -E -e 's/tskey-[A-Za-z0-9_.-]+/tskey-REDACTED/g' \
            -e 's/(API key )[A-Za-z0-9_.-]+/\1REDACTED/g' "$TS_UP_LOG" | sed 's/^/  /'
-    return $rc
+    return "$rc"
 }
 
 # Why the join failed, in words a person standing at the console can act on.
@@ -228,6 +231,30 @@ join_tailnet() {
     ts_stop
 }
 
+# join_if_scripted -> joins the tailnet only when a key was handed to the live
+# environment, and never asks. The default path skips the join entirely.
+join_if_scripted() {
+    TS_JOINED=no
+    TS_TAGGED=no
+    TS_NAME=$HOSTNAME
+    if [[ -z ${TAILSCALE_AUTHKEY:-} ]]; then
+        info "tailnet: not joined at install time (first boot owns pairing)"
+        return 0
+    fi
+    TS_AUTH_KEY=$TAILSCALE_AUTHKEY
+    info "tailnet: joining with the key from TAILSCALE_AUTHKEY (used once, never written)"
+    if join_tailnet "$ROLE" "$HOSTNAME"; then
+        TS_JOINED=yes
+        return 0
+    fi
+    # An unattended install must not die here: the machine is installed, the
+    # join is the one step a person can do later in one command.
+    warn "the tailnet join failed; the install continues and host.conf records OTTER_TAILSCALE_JOINED=no"
+    TS_TAGGED=no
+    TS_NAME=$HOSTNAME
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # The server role: steps 1-7 of pkg/otter-holt/README.md, in its order.
 
@@ -251,7 +278,7 @@ EOF
         die "otter-secret is not executable in the target: the machine would have no way to list or rotate its credentials"
     [[ -x $TARGET/usr/bin/otter-pair ]] ||
         die "otter-pair is not executable in the target: the machine would boot with no way to pair it"
-    info "step 3/7: otter-holt, otter-raft, otter-secret, otter-first-boot and otter-apps installed into the target from [otter]"
+    info "role packages: otter-holt, otter-raft, otter-secret, otter-first-boot and otter-apps, from [otter]"
 }
 
 # Step 4: build the kit image as the agent user, with the target's agent home
@@ -279,10 +306,16 @@ server_build_image() {
         [[ -S /run/user/1000/bus ]] && break
         sleep 0.2
     done
+    # The bus (and the TMPDIR below) are for this build only. Exporting them
+    # into the installer's environment leaks into every later `arch-chroot`:
+    # mkinitcpio in the bootloader phase inherited TMPDIR=/mnt/var/lib/...,
+    # a path that does not exist inside the chroot, and died with "Failed to
+    # create temporary working directory" (measured in a VM, 2026-12-07).
+    local -a build_env=()
     if [[ ! -S /run/user/1000/bus ]]; then
         warn "no systemd user manager for otter-agent in the live environment; the image build may fall back to cgroupfs"
     else
-        export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+        build_env+=(DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus)
     fi
 
     install -d -m 0755 /var/lib/otter /etc/otter
@@ -298,15 +331,27 @@ server_build_image() {
     # Point it at the target's ext4, inside the agent home, owned by the agent.
     TMPDIR_TARGET=$TARGET/var/lib/otter-agent/tmp
     install -d -o 1000 -g 1000 -m 0700 "$TMPDIR_TARGET"
-    export TMPDIR=$TMPDIR_TARGET
+
+    # A phase that is repeated (--resume after a later failure, --phase
+    # configure) must not spend five minutes rebuilding an image that is
+    # already in the target. The image store is inside the bind mounts above,
+    # so this reads the target's store, not the live environment's.
+    local existing
+    existing=$(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DIR=/run/user/1000 \
+        "${build_env[@]}" podman images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null |
+        grep -E '^(.*/)?otter-holt:local$' || true)
+    if [[ -n $existing ]]; then
+        info "kit image: $existing already in the target's agent home, kept"
+        return 0
+    fi
 
     # The live environment's copy of the package, so `rebuild` runs the same
     # code the installed machine has.
     pacman -S --noconfirm --needed otter-holt >/dev/null
-    info "step 4/7: building the kit image as otter-agent (pulls a Debian base; a few minutes)"
+    info "kit image: building as otter-agent (pulls a Debian base; a few minutes)"
     # From / : the installer's cwd is root's home, which otter-agent cannot
     # enter, and runuser keeps the caller's cwd ("cannot chdir to /root").
-    (cd / && otter-holt rebuild) ||
+    (cd / && env TMPDIR=$TMPDIR_TARGET "${build_env[@]}" otter-holt rebuild) ||
         die "the kit image build failed: holt has nothing to run, so it was not enabled"
 
     local image
@@ -314,11 +359,11 @@ server_build_image() {
     # and otter-agent cannot enter root's home. podman >= 4 names a short-tag
     # build "localhost/otter-holt:local" in `images`, so match its tail.
     image=$(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DIR=/run/user/1000 \
-        podman images --format '{{.Repository}}:{{.Tag}}' 2>&1 |
+        "${build_env[@]}" podman images --format '{{.Repository}}:{{.Tag}}' 2>&1 |
         grep -E '^(.*/)?otter-holt:local$' || true)
     [[ -n $image ]] ||
         die "the build finished but otter-holt:local is not in the agent's image store:
-$(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DIR=/run/user/1000 podman images 2>&1 | sed 's/^/    /')"
+$(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DIR=/run/user/1000 "${build_env[@]}" podman images 2>&1 | sed 's/^/    /')"
     info "image: $image present in the target's agent home"
 }
 
@@ -328,8 +373,8 @@ server_enable_holt() {
         die "holt.service is not enabled in the target (multi-user.target.wants is missing)"
     [[ -L $TARGET/etc/systemd/system/getty.target.wants/otter-first-boot.service ]] ||
         die "otter-first-boot.service is not enabled: nothing would offer pairing at the first boot"
-    info "step 5/7: holt.service enabled (it starts at boot and parks itself until the kit is paired)"
-    info "          otter-first-boot enabled: the first boot pairs at the console, then offers the apps"
+    info "holt.service enabled (it starts at boot and parks itself until the kit is paired)"
+    info "otter-first-boot enabled: the first boot pairs at the console, then offers the apps"
 }
 
 # Step 6 is no longer the installer's.
@@ -345,10 +390,11 @@ server_enable_holt() {
 server_motd() {
     install -d -m 0755 "$TARGET/etc"
     cat >"$TARGET/etc/motd" <<EOF
-Otter server - role: server, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
+Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
 
   pairing   sudo otter-pair        (the kit is parked at pairing-needed until then)
   wizard    sudo otter-first-boot --redo   (pairing, then the app picker)
+  tailnet   sudo tailscale up --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE") --ssh
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   secrets   sudo otter-secret list         (what this machine stores; never a value)
   health    sudo otter-holt doctor
@@ -370,16 +416,18 @@ cleanup_live_mounts() {
 # /etc/otter/host.conf records only that tag (this host's identity) plus this
 # machine's own tailnet name.
 
-client_install() {
+client_install_packages() {
     in_target <<'EOF'
 set -euo pipefail
 pacman -S --noconfirm --needed otter-client
 pacman -Q otter-client
 EOF
     info "otter-client installed into the target from [otter]"
+}
 
-    # Discovery and the SSH bound are only real if the two programs they need
-    # are the ones the installed machine will boot with.
+# Discovery and the SSH bound are only real if the two programs they need
+# are the ones the installed machine will boot with.
+client_assert_install() {
     in_target_sh 'test -x /usr/bin/otter-client' ||
         die "otter-client is not executable in the target"
     [[ -f $TARGET/etc/ssh/ssh_config.d/50-otter.conf ]] ||
@@ -399,10 +447,10 @@ ssh_config_timeout() {
 client_motd() {
     install -d -m 0755 "$TARGET/etc"
     cat >"$TARGET/etc/motd" <<EOF
-Otter client - role: client, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
+Otter client - role: client, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
 
   desktop   KDE Plasma on Wayland, started by SDDM (a console is Ctrl+Alt+F2)
-  join      sudo tailscale up --authkey=<key> --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE")
+  join      sudo otter-client join <key>   (the server prints the whole line)
   tailnet   sudo tailscale status
   servers   otter-client find          (members carrying $(role_tag server))
   connect   otter-client ssh [name]    bounded; /etc/ssh/ssh_config.d/50-otter.conf
@@ -413,27 +461,6 @@ Sessions run in Capy's cloud against the server's kit: open Capy in a browser
 on any machine. Nothing here pairs a kit or starts a session for you.
 EOF
 }
-
-client_next_steps() {
-    say ""
-    info "this machine is a client: KDE Plasma starts at boot, and from it the"
-    info "machine finds servers by tailnet identity and SSHes to them."
-    info "At the login screen, log in as $ADMIN_USER; Konsole is in the menu."
-    info "Then, in that terminal:"
-    info "  tailscale status      the tailnet, by name, never an address"
-    if [[ ${TS_JOINED:-no} == no ]]; then
-        info "  sudo tailscale up --authkey=<key> --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE")"
-        info "                        join now; this install skipped the tailnet"
-    fi
-    info "  otter-client find     servers carrying $(role_tag server)"
-    info "  otter-client ssh      a session on the first of them that is up"
-    info "  otter-client doctor   the workup, with a bounded SSH probe"
-    info "  ssh <server-name>     plain ssh works too, bounded by 50-otter.conf"
-    info "Sessions are Capy's, in its cloud, against the server's kit: open Capy in a"
-    info "browser on the machine. This installer cannot pair or start one."
-    info "What the session is, and the Hyprland option: docs/client-desktop.md."
-}
-
 
 # ---------------------------------------------------------------------------
 # Step 7: this host's record. Nothing else on the machine hard-codes a name or

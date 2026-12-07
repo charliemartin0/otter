@@ -1,9 +1,11 @@
 Otter live environment
 
-The console runs `otter-installer`: it installs otter on one disk (UEFI,
-systemd-boot), joins the tailnet, and applies the server or client role.
+The console runs `otter-installer`: it asks for the disk, the role and the
+host name, then installs otter on that one disk, under UEFI or BIOS.
 
   Exit the installer (Ctrl-D at a question) for a root shell on this ISO.
+  otter-installer --auto       unattended, same defaults (first disk, server)
+  otter-installer --resume     finish an interrupted install, no wipe
   otter-installer --takeover   if this console says another one is running
   ip -br address; ip route     the network is systemd-networkd on DHCP
   uname -a; cat /etc/os-release

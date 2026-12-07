@@ -18,7 +18,7 @@ desktop_packages() {
     sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$list"
 }
 
-install_client_desktop() {
+install_client_desktop_packages() {
     local -a pkgs=()
     mapfile -t pkgs < <(desktop_packages)
     ((${#pkgs[@]})) || die "the desktop package list $SHARE/desktop.packages is empty"
@@ -53,7 +53,12 @@ while :; do
 done
 pacman -Q ${pkgs[*]}
 EOF
+}
 
+# The desktop's service configuration, split from its packages so the phases
+# name what they do: `packages` downloads and installs, `configure` makes the
+# machine boot into it.
+configure_client_desktop() {
     in_target <<'EOF'
 set -euo pipefail
 

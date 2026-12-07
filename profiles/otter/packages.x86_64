@@ -10,6 +10,9 @@ mkinitcpio-archiso=73-1
 
 # syslinux provides the BIOS bootloader; systemd-boot comes from systemd (base).
 syslinux
+# efibootmgr writes the installed disk's NVRAM boot entry from the live
+# environment: bootctl refuses EFI variable changes inside a chroot.
+efibootmgr
 
 # CachyOS signing key; archlinux-keyring arrives with base.
 cachyos-keyring
