@@ -9,7 +9,7 @@ layer the installer creates. Design: `docs/design/server-role.md` (PR #20).
 | Path | What it is |
 | --- | --- |
 | `/usr/lib/systemd/system/holt.service` | System unit, `User=otter-agent`, `Restart=always`, `RestartSec=5` |
-| `/usr/bin/otter-holt` | `run`, `pair`, `rebuild`, `rollback`, `image`, `token`, `doctor` |
+| `/usr/bin/otter-holt` | `run`, `pair`, `pair-run`, `rebuild`, `rollback`, `image`, `token`, `doctor` |
 | `/etc/otter/holt.conf` | `EnvironmentFile` for the unit, `backup=` (so edits survive as `.pacnew`) |
 | `/usr/share/otter/holt/Containerfile` | Image build context for `capy-dock`-shaped kit image (Debian bookworm-slim, uid 1000 `capy`, Dock under `/opt/capy`) |
 | `/usr/share/otter/holt/otter-credentials` | Goes into the image at `/usr/local/bin/otter-credentials`: turns the mounted token into gh's config, and reports what the kit can see |
@@ -40,9 +40,11 @@ later is a real ADE swap (D2).
    `otter-holt rebuild`.
 5. `systemctl enable holt.service` in the target. Do not start it before either
    step 4 or the pairing step ran.
-6. Offer pairing — `otter-holt pair` in the installer's TTY — or print
-   `sudo otter-holt pair` and move on. Skipping is fine: the unit parks in
-   `pairing-needed` instead of crash-looping.
+6. Pairing. **Not in the installer**: the installed system pairs at its first
+   boot, where the network is up and a failed approval costs nothing (`otter-pair`,
+   from `otter-first-boot`). Skipping is fine: the unit parks in
+   `pairing-needed` instead of crash-looping, and `sudo otter-pair` is the
+   command for later.
 7. Record `role=server`, the Tailscale name and `tag:raft-server` in
    `/etc/otter/host.conf`.
 
@@ -65,13 +67,17 @@ image built before the unit is started; network up before step 4.
   `StartLimitIntervalSec=300` / `StartLimitBurst=12` itself — about a minute of
   continuous failure parks it, and the counter resets once it has been up
   longer than the interval.
-- `pair` must run as root and needs a real TTY; it drops to `otter-agent` with
-  `runuser`, so the account stays `nologin`. Nothing about the pairing code is
-  logged. Dock's approval is an **inline Yes/No select**: Left/Right moves the
-  choice and **Up+Enter** answers it. Plain Enter takes the preselected `No`,
-  and dock prints `Pairing declined; nothing was saved` — two approvals in the
-  #11 acceptance run were lost that way — so `pair` prints this before it hands
-  the terminal over.
+- `pair` runs `otter-pair`, which owns the whole interaction: the QR, the link
+  and the code, a fresh code when one expires, a confirmation whose default is
+  Yes, and the one-line success block. Both need root and a real TTY, and drop
+  to `otter-agent` with `runuser`, so the account stays `nologin`; nothing
+  about the pairing code is logged. `pair-run` is the container half (dock on
+  this terminal, through a sized pty) and `pair-run --stop` removes the pairing
+  container; neither is meant to be typed at, and `pair` is the documented
+  command. Dock's own confirmation is an **inline Yes/No whose default is No**:
+  plain Enter refuses, and dock prints `Pairing declined; nothing was saved` —
+  two approvals in the #11 acceptance run were lost that way. `otter-pair`
+  replaces it with `[Y/n]` and answers dock with the `y` key its prompt takes.
 - `rebuild` is pairing-neutral: the state lives in the bind directory, so an
   image rebuild and `systemctl restart holt` never re-pair.
 - `otter-status` (the `otter-status` package, pulled in as a dependency) is the

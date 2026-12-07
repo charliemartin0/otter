@@ -1,0 +1,33 @@
+[Unit]
+Description=Otter first boot: pair this machine with Capy, then choose its apps
+Documentation=file:///usr/share/doc/otter-first-boot/README.md
+After=network-online.target tailscaled.service holt.service
+Wants=network-online.target
+# Ordering, not Conflicts=: getty@tty1 waits for the wizard to finish, then
+# takes the console over, so the wizard's last screen stays above the prompt.
+# A wizard that had to take the tty from a running getty would have to give it
+# back by hand, and a getty stopped by Conflicts= is not restarted by its own
+# target afterwards.
+Before=getty@tty1.service
+# Not ordered after otter-first-boot-serial.service: a start job waits for a
+# oneshot to finish, and that would hold this tty's login prompt for the whole
+# of the serial wizard. The program decides instead: on a machine whose kernel
+# line names a serial console, this instance says where the wizard is and exits.
+# Nothing to do once the wizard has run to the end.
+ConditionPathExists=!/var/lib/otter/first-boot/done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/otter-first-boot --console tty1
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=no
+TTYVTDisallocate=no
+# A person may read the QR, walk to a phone, and answer a confirmation; the
+# default 90 s would kill the wizard in the middle of that.
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=getty.target

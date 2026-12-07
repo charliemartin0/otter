@@ -298,12 +298,26 @@ recovery story.
 
 **Re-pairing.** Wiped kit state or a device revoked in Capy's settings remove
 the pairing credential the same way, and the stored device id stops
-authenticating. The recovery is identical: run `sudo otter-holt pair`, approve
-a new code, and the kit becomes a *new* device — Capy pairs devices, not
-files. Worktrees from the wiped volume are gone: git history survives in the
+authenticating. The recovery is identical: run `sudo otter-pair`, approve a
+new code, and the kit becomes a *new* device — Capy pairs devices, not files.
+Worktrees from the wiped volume are gone: git history survives in the
 remotes, open thread state does not. The old device should be revoked in
 Capy's device settings; the doctor prints that reminder whenever it sees a
 dead device id.
+
+**Amended by v0.2 S2 (2026-12-07): pairing moves to first boot.** The
+recommendation above (pair inside the installer) was the wrong call, and the
+v0.1 acceptance run is the evidence: a pairing failure cost the install, and
+`capy dock` holds the tty in raw mode, so the installer could not take its
+console back — that run paired by hand afterwards. The installer now stops
+offering, and the installed machine pairs at its first boot, where the network
+is up and a failed approval costs nothing. `otter-pair` replaces what `otter-holt
+pair` did with a QR, the link and the code in text, a fresh code when one
+expires (rather than dying), and a confirmation whose default is Yes — Dock's
+own inline Yes/No defaults to No, which lost two approvals in that run. The
+success line is `paired as <host> (<device>) · kit <state> · reachable at
+<tailnet name>`. The park in D7 is unchanged, and it is what makes a skip
+harmless. Details: `docs/first-boot.md`.
 
 ### D7 — The run gate: park on "pairing needed", restart on crash, never loop
 
@@ -317,7 +331,7 @@ forbids.
 pairing state before `exec`'ing the podman run: if the pairing credential
 (`$OTTER_HOLT_STATE/dock/credential.json`) is absent, *or* dock just reported
 it unusable, it writes `pairing-needed` to `/run/otter/holt/status`, logs one
-line (`holt: waiting for pairing — run 'sudo otter-holt pair'`), and exits 0.
+line (`holt: waiting for pairing — run 'sudo otter-pair'`), and exits 0.
 Exit 0 parks the unit in `inactive` (distinct from `failed`, and distinct
 from admin-stopped, which the admin did on purpose and does not want a status
 marker for) — which takes `RestartPreventExitStatus=0`, because
@@ -502,7 +516,7 @@ bigger image label.
 ```mermaid
 flowchart TD
     B[boot: multi-user.target] --> G[otter-holt run gate]
-    G -->|"credential absent (wiped) or revoked\n(dock: is not a dock credential)"| P["write /run/otter/holt/status=pairing-needed\nexit 0, RestartPreventExitStatus=0\nunit inactive (parked), NRestarts=0\ndoctor: run 'sudo otter-holt pair'"]
+    G -->|"credential absent (wiped) or revoked\n(dock: is not a dock credential)"| P["write /run/otter/holt/status=pairing-needed\nexit 0, RestartPreventExitStatus=0\nunit inactive (parked), NRestarts=0\ndoctor: run 'sudo otter-pair'"]
     G -->|paired| R[podman run ... capy dock as uid 1000]
     R -->|exit 0 admin stop| S[unit inactive, no marker]
     R -->|crash, exit != 0| X[systemd restarts, RestartSec=5]
