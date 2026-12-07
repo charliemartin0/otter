@@ -155,10 +155,17 @@ aur_install() {
         FAIL_REASON="the AUR has no package named $package"
         return 1
     fi
-    [[ -r $src/.SRCINFO ]] || {
-        FAIL_REASON="$package cloned without a .SRCINFO, so its dependencies cannot be known"
+    # An AUR name that does not exist does not fail the clone: the AUR serves an
+    # empty repository and git says so on stderr. That is a typo in the catalog or
+    # a package the AUR dropped, and it should read that way.
+    if [[ ! -r $src/.SRCINFO ]]; then
+        if find "$src" -mindepth 1 -maxdepth 1 ! -name .git | grep -q .; then
+            FAIL_REASON="$package has files but no .SRCINFO, so its dependencies cannot be read"
+        else
+            FAIL_REASON="the AUR has no package named $package (its repository is empty)"
+        fi
         return 1
-    }
+    fi
 
     mapfile -t depends < <(aur_deps "$src/.SRCINFO" depends)
     mapfile -t makedepends < <(aur_deps "$src/.SRCINFO" makedepends)

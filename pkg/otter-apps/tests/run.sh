@@ -53,7 +53,7 @@ reset_machine() {
     : >"$STUB_DIR/installed.pacman"
     : >"$STUB_DIR/installed.flatpak"
     printf 'core\nextra\nmultilib\n' >"$STUB_DIR/repos"
-    rm -f -- "$STUB_DIR/last-pkg" "$STUB_DIR/broken.aur" "$STUB_DIR/missing.aur"
+    rm -f -- "$STUB_DIR/last-pkg" "$STUB_DIR/broken.aur" "$STUB_DIR/missing.aur" "$STUB_DIR/empty.aur"
 }
 reset_machine
 
@@ -136,6 +136,12 @@ printf 'git %s\n' "$*" >>"$STUB_CALLS"
 url=${*: -2:1}
 dir=${*: -1}
 pkg=$(basename -- "$url" .git)
+if grep -qxF -- "$pkg" "$STUB_DIR/empty.aur" 2>/dev/null; then
+    # The AUR serves an empty repository for a name it does not have.
+    mkdir -p -- "$dir/.git"
+    printf 'warning: You appear to have cloned an empty repository.\n' >&2
+    exit 0
+fi
 if grep -qxF -- "$pkg" "$STUB_DIR/missing.aur" 2>/dev/null; then
     printf "fatal: repository '%s' not found\n" "$url" >&2
     exit 128
@@ -334,6 +340,22 @@ ncheck "status exits non-zero after a failure" run_app status
 check "status names the most recent failure" contains "$work/last.out" "the AUR has no package named ghost-pkg"
 check "status names the item that failed" contains "$work/last.out" "ghost"
 check "status counts what is installed" contains "$work/last.out" "1 of 3"
+
+
+wipe_state
+printf 'empty-pkg\n' >"$STUB_DIR/empty.aur"
+empty=$(scratch empty)
+cat >"$empty/item.toml" <<'EOF'
+name = "item"
+title = "Item"
+summary = "A name the AUR does not have: its clone is an empty repository."
+bundles = ["scratch"]
+sources = ["aur"]
+aur_package = "empty-pkg"
+EOF
+CATALOG=$empty
+ncheck "an AUR name that does not exist fails" run_app install --bundle scratch --yes
+check "and says the AUR has no such package" contains "$work/last.out" "the AUR has no package named empty-pkg"
 
 printf '\n fallback and prerequisites\n'
 wipe_state
