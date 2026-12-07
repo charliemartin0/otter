@@ -22,6 +22,7 @@ BUNDLE_ORDER=(essentials dev comms media games)
 
 declare -A ITEM_TITLE=() ITEM_SUMMARY=() ITEM_BUNDLES=() ITEM_SOURCES=()
 declare -A ITEM_REPO=() ITEM_AUR=() ITEM_FLATPAK=()
+declare -A ITEM_CHANNEL=() ITEM_ASSET=()
 declare -A ITEM_ARCH=() ITEM_REQUIRES=() ITEM_DEFAULT=() ITEM_FILE=()
 declare -A BUNDLE_ITEMS=()
 ITEMS=()
@@ -160,6 +161,7 @@ toml_read() {
 declare -A KNOWN_FIELDS=(
     [name]=1 [title]=1 [summary]=1 [bundles]=1 [sources]=1
     [repo_packages]=1 [aur_package]=1 [flatpak_app]=1
+    [appimage_channel]=1 [appimage_asset]=1
     [arch]=1 [requires]=1 [default]=1
 )
 
@@ -192,8 +194,8 @@ catalog_commit() {
     ((${#sources[@]})) || catalog_error "$file" "" "'$name' needs at least one source"
     for kind in "${sources[@]}"; do
         case $kind in
-            repo | aur | flatpak) ;;
-            *) catalog_error "$file" "" "'$name' names the source '$kind'; sources are repo, aur, flatpak" ;;
+            repo | aur | flatpak | appimage) ;;
+            *) catalog_error "$file" "" "'$name' names the source '$kind'; sources are repo, aur, flatpak, appimage" ;;
         esac
         case $kind in
             repo)
@@ -208,6 +210,10 @@ catalog_commit() {
             flatpak)
                 [[ -n ${PARSED[flatpak_app]:-} ]] ||
                     catalog_error "$file" "" "'$name' is a flatpak item, so it needs flatpak_app"
+                ;;
+            appimage)
+                [[ -n ${PARSED[appimage_channel]:-} ]] ||
+                    catalog_error "$file" "" "'$name' is an appimage item, so it needs appimage_channel"
                 ;;
         esac
     done
@@ -237,6 +243,8 @@ catalog_commit() {
     ITEM_REPO[$name]=${PARSED[repo_packages]:-}
     ITEM_AUR[$name]=${PARSED[aur_package]:-}
     ITEM_FLATPAK[$name]=${PARSED[flatpak_app]:-}
+    ITEM_CHANNEL[$name]=${PARSED[appimage_channel]:-}
+    ITEM_ASSET[$name]=${PARSED[appimage_asset]:-}
     ITEM_ARCH[$name]=$(printf '%s\n' "${archs[@]}")
     ITEM_REQUIRES[$name]=$(printf '%s\n' "${requires[@]}")
     case ${PARSED[default]:-no} in
@@ -325,6 +333,7 @@ source_label() {
             ;;
         aur) printf 'aur: %s' "${ITEM_AUR[$name]}" ;;
         flatpak) printf 'flatpak: %s' "${ITEM_FLATPAK[$name]}" ;;
+        appimage) printf 'appimage: %s' "${ITEM_CHANNEL[$name]#*://}" ;;
     esac
 }
 
@@ -361,6 +370,17 @@ record_installed() {
     install -d -m 0755 -- "$STATE/installed" 2>/dev/null || return 0
     printf '%s\t%s\t%s\n' "$source" "$detail" "$(iso_now)" >"$(state_installed_file "$name")" 2>/dev/null || true
     rm -f -- "$(state_failed_file "$name")" 2>/dev/null || true
+}
+
+# record_skipped <name> <source>: a skip is no work, so the record an item
+# already has stands - rewriting it every run would turn "nothing happened" into
+# a state change, and lose the version the AppImage one carries. A stale failure
+# for an item the system now has is dropped, because it is no longer true.
+record_skipped() {
+    local name=$1 source=$2
+    rm -f -- "$(state_failed_file "$name")" 2>/dev/null || true
+    [[ -r $(state_installed_file "$name") ]] && return 0
+    record_installed "$name" "$source" "already present"
 }
 
 record_failed() {

@@ -1,0 +1,14 @@
+# Capy is an AppImage, and only from Capy's own releases: there is no AUR
+# package, and docs.capy.ai/desktop says so. The channel is the canonical
+# download endpoint, which redirects to
+# downloads.capy.ai/stable/capy-<version>-x86_64.AppImage - so the version comes
+# from the redirect, and checking for a newer release costs one HEAD request
+# instead of a 166 MB guess.
+name = "capy"
+title = "Capy"
+summary = "The agent desktop app: threads on this computer, from any browser."
+bundles = ["essentials"]
+sources = ["appimage"]
+appimage_channel = "https://capy.ai/download/linux/x64/appimage"
+arch = ["x86_64"]
+default = true
