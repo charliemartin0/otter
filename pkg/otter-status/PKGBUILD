@@ -1,0 +1,41 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-status
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter status: one command that says whether this machine works, on a server or a client'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# jq reads `tailscale status --json` and shapes --json output. pacman/vercmp
+# answer "is an update available"; systemd answers the kit's state. bash is the
+# implementation, as in otter-client and otter-holt.
+depends=('bash' 'jq' 'pacman' 'systemd')
+optdepends=('tailscale: the tailnet every check about the server path reads'
+            'openssh: the fallback transport a client probes with')
+
+# This package owns the shared resolver and the status command. otter-client
+# depends on it because `ssh` and `doctor` source /usr/lib/otter/resolve.sh;
+# otter-holt depends on it because a server has to be able to answer "am I
+# healthy?" without the client package. One library, so the three commands
+# cannot disagree about the path to the server (otter#35's bug class).
+
+# The test run is fixture-driven: a saved `tailscale status --json` document,
+# stubs for systemctl/podman/journalctl/pacman/df/ssh/tailscale, and no root,
+# no tailnet and no network. makepkg runs it through check() on every build,
+# including scripts/build-repo.sh in CI.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/files/otter-status" "$pkgdir/usr/bin/otter-status"
+    install -Dm0755 "$startdir/files/otter-resolve" "$pkgdir/usr/bin/otter-resolve"
+    install -Dm0644 "$startdir/files/resolve.sh" "$pkgdir/usr/lib/otter/resolve.sh"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-status/README.md"
+
+    bash -n "$pkgdir/usr/bin/otter-status"
+    bash -n "$pkgdir/usr/bin/otter-resolve"
+    bash -n "$pkgdir/usr/lib/otter/resolve.sh"
+}

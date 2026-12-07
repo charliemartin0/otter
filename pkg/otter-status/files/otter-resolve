@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# otter-resolve - ask the one resolver, from a shell or a script.
+#
+# This is a thin front end over /usr/lib/otter/resolve.sh: it answers "where is
+# the server, can I reach it by the path ssh uses, and as whom" in words or as
+# JSON. `otter-client ssh`, `otter-client doctor` and `otter-status` source the
+# same library, so a script that parses this command sees the same answer a
+# session gets.
+#
+# Exit codes: 0 the path answers, 1 the server is found but nothing answers,
+# 2 nothing in the tailnet matches (or the tailnet is unreadable).
+set -euo pipefail
+
+prog=otter-resolve
+version=0.1.0
+
+lib=${OTTER_RESOLVE_LIB:-/usr/lib/otter/resolve.sh}
+[[ -r $lib ]] || {
+    printf '%s: %s is missing: is otter-status installed?\n' "$prog" "$lib" >&2
+    exit 2
+}
+# shellcheck source=/dev/null
+. "$lib"
+
+usage() {
+    cat <<'EOF'
+usage: otter-resolve [options]
+
+Where is the server, can I reach it by the same path `otter-client ssh` uses,
+and what identity does the server see? One implementation, shared with
+`otter-client` and `otter-status`.
+
+  --name HOST        resolve this tailnet member instead of the tag
+  --tag TAG          discover by TAG (default: this host's
+                     OTTER_RAFT_SERVERS_TAG, or tag:raft-server)
+  --user, -l USER    ask for USER instead of the transport's default
+  --timeout SECONDS  the probe's connect timeout (default 10)
+  --no-probe         resolve only: do not dial
+  --json             one JSON object
+  --version | --help
+
+Exit: 0 the path answers, 1 the server is found but nothing answers,
+      2 nothing in the tailnet matches (or the tailnet is unreadable).
+EOF
+}
+
+# shellcheck disable=SC2154  # rp_* are otter_resolve_path's results, set by the library
+main() {
+    local json=0
+    local -a pass=()
+    while (($#)); do
+        case $1 in
+            --json) json=1; shift ;;
+            --name | --tag | --user | -l | --timeout) pass+=("$1" "${2:-}"); shift 2 || shift ;;
+            --name=* | --tag=* | --user=* | --timeout=*) pass+=("$1"); shift ;;
+            --no-probe) pass+=("$1"); shift ;;
+            --version) printf '%s %s\n' "$prog" "$version"; return 0 ;;
+            -h | --help | help) usage; return 0 ;;
+            *) printf '%s: unknown argument %s\n' "$prog" "$1" >&2; return 2 ;;
+        esac
+    done
+
+    local rc=0
+    otter_resolve_path "${pass[@]+"${pass[@]}"}" || rc=$?
+
+    if ((json)); then
+        otter_path_json
+        return "$rc"
+    fi
+
+    printf '%-10s %s\n' server "${rp_server:-<none>}"
+    printf '%-10s %s\n' node "${rp_node:-<none>}"
+    printf '%-10s %s\n' online "$rp_online"
+    if [[ $rp_found != yes ]]; then
+        printf '%-10s %s\n' cause "${rp_cause:-no member matches}"
+        return "$rc"
+    fi
+    if [[ $rp_online != yes ]]; then
+        printf '%-10s %s\n' cause "$rp_cause"
+        return "$rc"
+    fi
+    printf '%-10s %s\n' transport "${rp_transport:-unknown}"
+    printf '%-10s %s\n' account "${rp_account:-unknown}"
+    printf '%-10s %s\n' target "${rp_target:-unknown}"
+    printf '%-10s %s\n' reachable "$rp_reachable"
+    printf '%-10s %s\n' probe "${rp_probe:-not probed}"
+    if [[ -n $rp_identity_user ]]; then
+        printf '%-10s %s from %s\n' identity "$rp_identity_user" "${rp_identity_source:-unknown}"
+    elif [[ $rp_reachable == yes ]]; then
+        printf '%-10s %s\n' identity 'not reported by the server'
+    fi
+    [[ -n $rp_cause ]] && printf '%-10s %s\n' cause "$rp_cause"
+    if [[ -n $rp_identity_source && -n $rp_self_ip && $rp_identity_source != "$rp_self_ip" ]]; then
+        printf '%-10s %s\n' warning \
+            "the server saw $rp_identity_source, not this machine's tailnet address $rp_self_ip"
+    fi
+    return "$rc"
+}
+
+main "$@"
