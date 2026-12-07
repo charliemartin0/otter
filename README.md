@@ -41,3 +41,14 @@ On a server the kit image is rebuilt after the packages when something it is
 built from changed, and the kit moves to it only if the new image builds and
 starts; the image it replaced stays behind as `otter-holt:local-previous` for
 `otter-holt rollback`. See `docs/updates.md`.
+
+## Is this machine healthy?
+
+```sh
+sudo otter-status          # every check for this machine's role, with an exit code
+otter-status --json        # the same answer, for a script or a monitor
+otter-client ssh           # the client's path to the server, proven by the session
+```
+
+`docs/status.md` lists the checks, the exit codes (0 healthy, 1 something to fix,
+2 not installed as part of a raft) and the failures worth knowing about.

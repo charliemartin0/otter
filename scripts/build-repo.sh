@@ -34,16 +34,43 @@ pkgbuilds=("$repo_root"/pkg/*/PKGBUILD)
 
 install -d -- "$repo_dir" "$build_root"
 
+# Which packages this repo itself provides. A package that depends on one of
+# them cannot have that dependency installed at build time: `makepkg -s` asks
+# pacman, and [otter] only becomes a repository after this script runs. Such a
+# package builds with --nodeps and the dependency is resolved from the finished
+# repo at install time (the ISO build's pacstrap is the real check).
+declare -A repo_pkgnames=()
+declare -A srcinfo_of=()
+for pkgbuild in "${pkgbuilds[@]}"; do
+    pkg_dir=${pkgbuild%/PKGBUILD}
+    srcinfo_of[$pkg_dir]=$(cd -- "$pkg_dir" && makepkg --printsrcinfo)
+    while read -r name; do
+        [[ -n $name ]] && repo_pkgnames[$name]=1
+    done < <(sed -nE 's/^[[:space:]]*pkgname = //p' <<<"${srcinfo_of[$pkg_dir]}")
+done
+
 artifacts=()
 for pkgbuild in "${pkgbuilds[@]}"; do
     pkg_dir=${pkgbuild%/PKGBUILD}
-    pkgbase=$(cd -- "$pkg_dir" && makepkg --printsrcinfo | sed -n 's/^pkgbase = //p')
+    srcinfo=${srcinfo_of[$pkg_dir]}
+    pkgbase=$(sed -n 's/^pkgbase = //p' <<<"$srcinfo")
     export PKGDEST=$repo_dir BUILDDIR=$build_root/$pkgbase
     artifact=$(basename -- "$(cd -- "$pkg_dir" && makepkg --packagelist | head -n1)")
 
     if [[ $force == 1 || ! -f $repo_dir/$artifact ]]; then
-        printf 'build-repo: makepkg -s -f (%s)\n' "$pkgbase"
-        (cd -- "$pkg_dir" && makepkg -s -f --noconfirm)
+        args=(-s -f --noconfirm)
+        intra=()
+        while read -r dep; do
+            dep=${dep%%[<>=]*}
+            [[ -n ${repo_pkgnames[$dep]:-} ]] && intra+=("$dep")
+        done < <(sed -nE 's/^[[:space:]]*depends = //p' <<<"$srcinfo")
+        if ((${#intra[@]})); then
+            args+=(--nodeps)
+            printf 'build-repo: %s depends on %s from this repo; building with --nodeps\n' \
+                "$pkgbase" "${intra[*]}"
+        fi
+        printf 'build-repo: makepkg %s (%s)\n' "${args[*]}" "$pkgbase"
+        (cd -- "$pkg_dir" && makepkg "${args[@]}")
     else
         printf 'build-repo: up to date %s\n' "$artifact"
     fi

@@ -74,6 +74,11 @@ image built before the unit is started; network up before step 4.
   the terminal over.
 - `rebuild` is pairing-neutral: the state lives in the bind directory, so an
   image rebuild and `systemctl restart holt` never re-pair.
+- `otter-status` (the `otter-status` package, pulled in as a dependency) is the
+  one command to answer "is this server working?" with an exit code: kit state
+  and uptime, image build date, paired device, the last five journal errors,
+  disk, and whether an update is available. `doctor` below is the deeper workup
+  of the same machine, including the credentials seam.
 - `rebuild` is also the reason a kit is never left without a working image. It
   builds to `<image>-<otter-holt release>-<inputs hash>`, runs the new image
   before trusting it, keeps the image it replaces as `<image>-previous`, and
@@ -82,11 +87,6 @@ image built before the unit is started; network up before step 4.
   image already matches the packaged inputs (`--force` builds anyway).
   `rollback` swaps `<image>` and `<image>-previous`, so a worse image is
   undone without a build. Operator documentation: `docs/updates.md`.
-- `image` (and `image --json`) reports what the image *is*, from its own
-  labels: the otter-holt release it was built from, when, the hash of the build
-  context it was built from, which packaged inputs differ now, and whether that
-  means a rebuild. Read-only, no root. `otter-update` and `otter-status`
-  read the JSON instead of parsing labels themselves.
 - `doctor` is the local workup: config, agent user, unit state, status marker,
   pairing credential and its device id, the three kit directories, the kit's
   GitHub token (host file and, inside the running container, `gh auth status`),

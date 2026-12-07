@@ -8,6 +8,10 @@ set -uo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cli=$here/../otter-client
+# The client sources the shared resolver, which is otter-status's file. On a
+# build machine that package is not installed, so point at the source tree; the
+# installed path is /usr/lib/otter/resolve.sh.
+export OTTER_RESOLVE_LIB=${OTTER_RESOLVE_LIB:-$here/../../otter-status/files/resolve.sh}
 stub=$here/.stubs
 pass=0
 fail=0
@@ -49,13 +53,13 @@ printf 'tailscale %s\n' "$*"
 exit "${STUB_TAILSCALE_RC:-0}"
 EOF
 
-# Silent on success so `doctor`'s probe (which runs `ssh ... true` and must not
-# prompt) reads as a key-authenticated reachability, and loud about its
-# arguments for the transport tests.
+# Silent on success so `doctor`'s probe (a no-op that also asks the server who
+# it sees, so its command carries OTTER_USER=) reads as a key-authenticated
+# reachability, and loud about its arguments for the transport tests.
 cat >"$stub/ssh" <<'EOF'
 #!/usr/bin/env bash
 for arg in "$@"; do
-    if [[ $arg == "true" ]]; then
+    if [[ $arg == *"OTTER_USER="* ]]; then
         if [[ -n ${STUB_SSH_MESSAGE:-} ]]; then
             printf '%s\n' "$STUB_SSH_MESSAGE" >&2
         fi

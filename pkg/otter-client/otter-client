@@ -13,18 +13,21 @@ set -euo pipefail
 prog=otter-client
 version=0.1.0
 
-HOST_CONF=${OTTER_HOST_CONF:-/etc/otter/host.conf}
-FALLBACK_SERVERS_TAG=tag:raft-server
-FALLBACK_CLIENTS_TAG=tag:raft-client
-DEFAULT_CONNECT_TIMEOUT=10
-DEFAULT_JOIN_TIMEOUT=120
+# The one implementation of the path to the server: which tailnet member
+# carries the server tag, which transport a session uses, which account it
+# dials, and what identity the server sees. `otter-status` and `otter-resolve`
+# source the same file, so ssh, doctor and status cannot disagree about who
+# they dial - the defect otter#35 found, fixed once instead of once per command.
+OTTER_RESOLVE_LIB=${OTTER_RESOLVE_LIB:-/usr/lib/otter/resolve.sh}
+[[ -r $OTTER_RESOLVE_LIB ]] || {
+    printf '%s: %s is missing: is otter-status installed?\n' "$prog" "$OTTER_RESOLVE_LIB" >&2
+    exit 1
+}
+# shellcheck source=/dev/null
+. "$OTTER_RESOLVE_LIB"
 
-# The account a Tailscale SSH session opens as. The raft's `ssh` rule maps the
-# whole raft to root, so that is the documented path, and `ssh --user` asks for
-# another one. `ssh` and doctor's probe both resolve it here: the probe checks
-# the command that will actually run, so the two cannot disagree about who they
-# are - the defect #35 found.
-DEFAULT_SSH_USER=root
+# How long `join` waits for tailscaled before calling the enrolment failed.
+DEFAULT_JOIN_TIMEOUT=120
 
 die() {
     printf '%s: %s\n' "$prog" "$*" >&2
@@ -83,142 +86,11 @@ is the reachability you can test from a console.
 EOF
 }
 
-# This host's own record, as the installer wrote it. Missing is not fatal: the
-# defaults are the design's convention, and a hand-built client still works.
-host_conf() {
-    local key=$1 line
-    [[ -r $HOST_CONF ]] || return 0
-    line=$(sed -nE "s/^${key}=\"?([^\"]*)\"?[[:space:]]*$/\1/p" "$HOST_CONF" | tail -n1)
-    printf '%s' "$line"
-}
-
-servers_tag() {
-    local tag
-    tag=$(host_conf OTTER_RAFT_SERVERS_TAG)
-    printf '%s' "${tag:-$FALLBACK_SERVERS_TAG}"
-}
-
-# ssh_account <REQUESTED>: the account a tailscale ssh session opens as, and the
-# `user@host` target both `ssh` and doctor's probe dial. One resolver, so a
-# probe can never check a different account from the one the command uses.
-ssh_account() {
-    printf '%s' "${1:-$DEFAULT_SSH_USER}"
-}
-
-# The tag a join has to produce. It comes from this host's own record or the
-# environment, never from a fixed value in the command: a raft that names its
-# clients differently is a file edit, not a package rebuild.
-client_tag() {
-    local tag
-    tag=$(host_conf OTTER_RAFT_CLIENT_TAG)
-    printf '%s' "${tag:-${OTTER_RAFT_CLIENT_TAG:-$FALLBACK_CLIENTS_TAG}}"
-}
-
 # A key is a secret even after it is spent: Tailscale names its identifier in a
 # rejection. Mask both shapes before any of it reaches a terminal or a log.
 redact_key() {
     sed -E -e 's/tskey-[A-Za-z0-9_.-]+/tskey-REDACTED/g' \
         -e 's/(API key )[A-Za-z0-9_.-]+/\1REDACTED/g'
-}
-
-# The tailnet as tailscaled sees it. OTTER_CLIENT_STATUS points this at a saved
-# `tailscale status --json` document, which is how the parsing below is tested
-# without a tailnet; nothing else uses it.
-status_json() {
-    local out
-    if [[ -n ${OTTER_CLIENT_STATUS:-} ]]; then
-        [[ -r $OTTER_CLIENT_STATUS ]] || die "OTTER_CLIENT_STATUS=$OTTER_CLIENT_STATUS is not readable"
-        cat -- "$OTTER_CLIENT_STATUS"
-        return 0
-    fi
-    command -v tailscale >/dev/null 2>&1 ||
-        die "tailscale is not installed: this machine cannot see a tailnet"
-    if ! out=$(tailscale status --json 2>&1); then
-        case $out in
-            *"failed to connect to local tailscaled"* | *"connection refused"*)
-                die "tailscaled is not running (systemctl status tailscaled)"
-                ;;
-            *)
-                die "tailscale status failed: ${out//$'\n'/ }"
-                ;;
-        esac
-    fi
-    printf '%s' "$out"
-}
-
-# The peer list as tab-separated rows, sorted by name:
-#   fqdn <TAB> short name <TAB> online <TAB> tailscale-ssh <TAB> tags <TAB> last seen
-peers_tsv() {
-    status_json | jq -r '
-        [ (.Peer // {})[] ]
-        | map({
-            name: ((.DNSName // "") | sub("\\.$"; "")),
-            short: (.HostName // ""),
-            online: (.Online // false),
-            ssh: (((.SSH_HostKeys // .sshHostKeys // []) | length) > 0),
-            tags: ((.Tags // []) | join(",")),
-            seen: (.LastSeen // "")
-          })
-        | sort_by(.name)
-        | .[]
-        | [.name, .short, (.online | tostring), (.ssh | tostring), .tags, .seen]
-        | @tsv'
-}
-
-# filter_peers <name> <tag> on peers_tsv: a row matches when its short name,
-# its FQDN, or the FQDN's first label equals NAME (case-insensitively), and,
-# when TAG is set, when the row carries it.
-filter_peers() {
-    local name=${1,,} tag=${2,,}
-    name=${name%.}
-    awk -F'\t' -v n="$name" -v t="$tag" '
-        {
-            if (n != "") {
-                s = tolower($2); f = tolower($1)
-                if (s != n && f != n && index(f, n ".") != 1) next
-            }
-            if (t != "") {
-                k = split(tolower($5), tags, ","); found = 0
-                for (i = 1; i <= k; i++) if (tags[i] == t) found = 1
-                if (!found) next
-            }
-            print
-        }'
-}
-
-# The rows this invocation is about, or a failure that lists what the tailnet
-# does have, so a wrong tag is a one-line diagnosis instead of a mystery.
-resolve_rows() {
-    local name=$1 tag=$2 tsv rows
-    tsv=$(peers_tsv)
-    rows=
-    if [[ -n $tsv ]]; then
-        rows=$(printf '%s\n' "$tsv" | filter_peers "$name" "$tag")
-    fi
-    if [[ -z $rows ]]; then
-        local what=
-        if [[ -n $name ]]; then what="host '$name'"; fi
-        if [[ -n $tag ]]; then what="${what:+$what }tag $tag"; fi
-        printf '%s: nothing in the tailnet matches %s. Members this machine can see:\n' \
-            "$prog" "$what" >&2
-        if [[ -n $tsv ]]; then
-            printf '%s\n' "$tsv" |
-                awk -F'\t' '{ printf "  %-38s %s%s\n", $1, ($3 == "true" ? "online" : "offline"), ($5 == "" ? "" : "  [" $5 "]") }' >&2
-        else
-            printf '  (none: is any machine on the tailnet besides this one?)\n' >&2
-        fi
-        exit 2
-    fi
-    printf '%s\n' "$rows"
-}
-
-online_rows() {
-    awk -F'\t' '$3 == "true"'
-}
-
-row_field() {
-    local row=$1 n=$2
-    printf '%s' "$row" | cut -f"$n"
 }
 
 cmd_find() {
@@ -257,9 +129,12 @@ cmd_find() {
         awk -F'\t' '{ printf "%-38s %-8s %-10s %s\n", $1, ($3 == "true" ? "online" : "offline"), ($4 == "true" ? "tailscale" : "openssh"), ($5 == "" ? "-" : $5) }'
 }
 
+# rp_* are otter_resolve_path's results: the library sets them, so shellcheck
+# cannot see the assignment through the source.
+# shellcheck disable=SC2154
 cmd_ssh() {
     local name='' tag='' user='' transport=auto timeout=$DEFAULT_CONNECT_TIMEOUT
-    local batch=0 tty=0 rows row chosen online_flag ssh_flag log rc
+    local batch=0 tty=0 log rc
     local -a remote=()
 
     while (($#)); do
@@ -287,54 +162,41 @@ cmd_ssh() {
         auto | openssh | tailscale) ;;
         *) die "ssh: --transport must be auto, openssh or tailscale" ;;
     esac
-    [[ -n $name || -n $tag ]] || tag=$(servers_tag)
-
-    rows=$(resolve_rows "$name" "$tag")
-    # Prefer a server that is up. A single tagged server is the v0.1 case; with
-    # several, the first online one by name is used and said out loud.
-    if online_flag=$(printf '%s\n' "$rows" | online_rows); [[ -n $online_flag ]]; then
-        chosen=$(printf '%s\n' "$online_flag" | head -n1)
-        if [[ $(printf '%s\n' "$rows" | wc -l) -gt 1 ]]; then
-            warn "the tailnet carries $(printf '%s\n' "$rows" | wc -l) members matching; using $(row_field "$chosen" 1)"
-        fi
-    else
-        chosen=$(printf '%s\n' "$rows" | head -n1)
+    # Discovery, transport, account and target come from the one resolver that
+    # `doctor` and `otter-status` use; the session below is the proof, so the
+    # probe is skipped (`--no-probe`) rather than paid for twice.
+    local rr=0
+    otter_resolve_path --name "$name" --tag "$tag" --user "$user" \
+        --transport "$transport" --no-probe || rr=$?
+    if ((rr == 2)); then
+        exit 2
+    fi
+    if [[ $rp_online != yes ]]; then
         printf '%s: %s is offline in the tailnet, so nothing was dialled.\n' \
-            "$prog" "$(row_field "$chosen" 1)" >&2
-        if [[ -n $(row_field "$chosen" 6) ]]; then
-            printf '  last seen %s\n' "$(row_field "$chosen" 6)" >&2
+            "$prog" "${rp_server:-$rp_node}" >&2
+        if [[ -n $rp_last_seen ]]; then
+            printf '  last seen %s\n' "$rp_last_seen" >&2
         fi
         printf '  Bring the server up and try again, or discover what else is there: %s find\n' "$prog" >&2
         exit 255
     fi
-
-    local fqdn short
-    fqdn=$(row_field "$chosen" 1)
-    short=$(row_field "$chosen" 2)
-    ssh_flag=$(row_field "$chosen" 4)
-
-    if [[ $transport == auto ]]; then
-        if [[ $ssh_flag == true ]]; then
-            transport=tailscale
-        else
-            transport=openssh
-        fi
+    if ((rp_matches > 1)); then
+        warn "the tailnet carries $rp_matches members matching; using $rp_server"
     fi
 
-    if [[ $transport == tailscale ]]; then
+    if [[ $rp_transport == tailscale ]]; then
         # The one path v0.1 documents: Tailscale's own SSH as the account the
-        # raft's ssh rule maps to (ssh_account). `--user` overrides it, and
-        # OpenSSH below keeps ssh's own default so the two cannot be confused.
-        local -a ts_target=("$(ssh_account "$user")@${fqdn:-$short}")
+        # raft's ssh rule maps to (the resolver's rp_target). `--user` asks for
+        # another account, and OpenSSH below keeps ssh's own default so the two
+        # cannot be confused.
         log=$(mktemp)
         set +e
-        tailscale ssh "${ts_target[@]}" "${remote[@]}" 2>"$log"
+        tailscale ssh "$rp_target" "${remote[@]}" 2>"$log"
         rc=$?
         set -e
         cat "$log" >&2
         if ((rc != 0)) && grep -qiE 'policy|permit|host key|not support|unsupported' "$log"; then
             warn "Tailscale SSH cannot be used here; falling back to OpenSSH over the tailnet"
-            transport=openssh
         elif ((rc != 0)); then
             rm -f -- "$log"
             exit "$rc"
@@ -355,55 +217,7 @@ cmd_ssh() {
     if ((tty)); then opts+=(-t); fi
     if [[ -n $user ]]; then opts+=(-l "$user"); fi
 
-    exec ssh "${opts[@]}" "${fqdn:-$short}" "${remote[@]}"
-}
-
-# A probe that never prompts and always ends: successful means the raft account
-# takes this machine in over the transport `ssh` would use, "Permission denied"
-# means the host is there and wants a password, anything else is classified as
-# unreachable. It dials the same account `ssh` emits, for the same reason.
-probe_ssh() {
-    local host=$1 tailscale_ssh=$2 target out rc line
-    # The transport `ssh` would use: Tailscale's own SSH when the peer
-    # advertises it, OpenSSH otherwise. A policy refusal is not a failure - it
-    # is the fallback, and doctor says what that fallback found.
-    if [[ $tailscale_ssh == true ]]; then
-        target="$(ssh_account)@$host"
-        set +e
-        out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) tailscale ssh "$target" true 2>&1)
-        rc=$?
-        set -e
-        line=${out%%$'\n'*}
-        if ((rc == 0)); then
-            printf 'reachable, tailscale ssh'
-            return 0
-        fi
-        if [[ $out != *policy* && $out != *permit* ]]; then
-            printf 'unreachable over tailscale ssh: %s' "${line:-exit $rc}"
-            return 0
-        fi
-    fi
-    set +e
-    out=$(timeout $((DEFAULT_CONNECT_TIMEOUT + 10)) \
-        ssh -o BatchMode=yes -o ConnectTimeout="$DEFAULT_CONNECT_TIMEOUT" \
-        -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR "$host" true 2>&1)
-    rc=$?
-    set -e
-    line=${out%%$'\n'*}
-    # Always returns 0: doctor reports the classification, it does not fail on
-    # an unreachable server (that is what the line is for).
-    if ((rc == 0)); then
-        printf 'reachable, key authentication'
-    elif [[ $out == *"Permission denied"* || $out == *"publickey,password"* ]]; then
-        printf 'reachable, wants a password (or a key)'
-    elif [[ $out == *"Connection refused"* ]]; then
-        printf 'reachable, but sshd refused the connection'
-    elif ((rc == 124)); then
-        printf 'unreachable: no answer within %ds' "$DEFAULT_CONNECT_TIMEOUT"
-    else
-        printf 'unreachable: %s' "${line:-no answer}"
-    fi
-    return 0
+    exec ssh "${opts[@]}" "$rp_server" "${remote[@]}"
 }
 
 # The failure classifier for `tailscale up`: the point of the command is that a
@@ -421,7 +235,7 @@ join_up_failure() {
         *"not valid"* | *"invalid key"* | *"key revoked"*)
             die "Tailscale rejected the key as not valid. A single-use key is consumed by the first join, and a revoked key looks the same; mint a new one on the server: 'sudo otter-raft add-client'. ($first)"
             ;;
-        *"tags"* | *"not permitted"* | *"requested tags"*)
+        *"tags"* | *"not permitted"*)
             die "the key cannot apply the client tag. Tags come from the auth key, not from this command; on the server run 'sudo otter-raft add-client', which mints a $tag key. ($first)"
             ;;
         *"non-default flags"*)
@@ -617,10 +431,11 @@ cmd_join() {
     join_ssh_failure "$ssh_out" "$ssh_rc" "$ts_out" "$ts_rc" "$fqdn"
 }
 
+# shellcheck disable=SC2154  # rp_* come from otter_resolve_path in the library
 cmd_doctor() {
-    local json state self rows chosen fqdn probe tag
-    tag=$(servers_tag)
+    local tag state self err rr=0
 
+    tag=$(servers_tag)
     info "otter client on $(hostname 2>/dev/null || uname -n)"
     info ""
     info "host.conf     $HOST_CONF"
@@ -638,60 +453,74 @@ cmd_doctor() {
     fi
 
     info ""
-    json=$(status_json)
-    state=$(printf '%s' "$json" | jq -r '.BackendState // "unknown"')
-    self=$(printf '%s' "$json" | jq -r '(.Self.DNSName // "") | sub("\\.$"; "")')
-    printf '  %-22s %s\n' tailscale "$state${self:+ ($self)}"
+    if ! otter_status_load; then
+        printf '  %-22s %s\n' tailscale "not readable"
+        info ""
+        info "  ${OTTER_STATUS_ERROR:-tailscale status failed}"
+        return 1
+    fi
+    state=$(otter_self_field '.BackendState')
+    self=$(otter_self_field '(.Self.DNSName // "") | sub("\\.$"; "")')
+    printf '  %-22s %s\n' tailscale "${state:-unknown}${self:+ ($self)}"
     if [[ $state != Running ]]; then
         info ""
         info "Not on a tailnet: nothing below can be resolved. Join it with:  sudo tailscale up"
         return 1
     fi
 
-    local tsv
-    tsv=$(peers_tsv)
-    if [[ -z $tsv ]]; then
-        info "  tailnet members        none besides this machine"
-        return 1
-    fi
+    # Discovery, transport, account and the probe all come from the one
+    # resolver. Its stderr carries the list of members when nothing matches, so
+    # a wrong tag is a one-line diagnosis here too.
+    err=$(mktemp 2>/dev/null || printf '/dev/null')
+    set +e
+    otter_resolve_path --tag "$tag" 2>"$err"
+    rr=$?
+    set -e
     info ""
     info "servers: $tag"
-    if rows=$(printf '%s\n' "$tsv" | filter_peers "" "$tag"); [[ -z ${rows:-} ]]; then
-        info "  none. The tailnet has:"
-        printf '%s\n' "$tsv" |
-            awk -F'\t' '{ printf "    %-38s %s%s\n", $1, ($3 == "true" ? "online" : "offline"), ($5 == "" ? "" : "  [" $5 "]") }'
+    if [[ $rp_found != yes ]]; then
+        sed 's/^/  /' "$err" 2>/dev/null || true
+        rm -f "$err"
         return 1
     fi
-    printf '%s\n' "$rows" |
+    rm -f "$err"
+    printf '%s\n' "$rp_rows" |
         awk -F'\t' '{ printf "  %-38s %-8s %s\n", $1, ($3 == "true" ? "online" : "offline"), ($4 == "true" ? "tailscale-ssh" : "openssh") }'
 
     info ""
-    chosen=$(printf '%s\n' "$rows" | online_rows | head -n1)
-    if [[ -z $chosen ]]; then
+    if [[ $rp_online != yes ]]; then
         info "SSH            every member carrying $tag is offline in the tailnet; nothing dialled"
         return 1
     fi
-    fqdn=$(row_field "$chosen" 1)
-    info "SSH            $fqdn"
-    probe=$(probe_ssh "$fqdn" "$(row_field "$chosen" 4)")
-    printf '  %-12s %s\n' "" "$probe"
-    case $probe in
+    info "SSH            $rp_server"
+    printf '  %-12s %s\n' "" "$rp_probe"
+    case $rp_probe in
         *"wants a password"*)
-            printf '  %-12s %s\n' "" "run: $prog ssh $fqdn   (it will ask for the admin password)"
+            printf '  %-12s %s\n' "" "run: $prog ssh $rp_server   (it will ask for the admin password)"
             ;;
         *"key authentication"*)
-            printf '  %-12s %s\n' "" "run: $prog ssh $fqdn"
+            printf '  %-12s %s\n' "" "run: $prog ssh $rp_server"
             ;;
         *"tailscale ssh"*)
-            printf '  %-12s %s\n' "" "run: $prog ssh $fqdn   (Tailscale SSH, no key)"
+            printf '  %-12s %s\n' "" "run: $prog ssh $rp_server   (Tailscale SSH, no key)"
             ;;
     esac
+    if [[ -n $rp_identity_user ]]; then
+        printf '  %-12s %s\n' "" "the server sees: $rp_identity_user from ${rp_identity_source:-unknown} (SSH_CLIENT)"
+        if [[ -n $rp_self_ip && $rp_identity_source != "$rp_self_ip" ]]; then
+            printf '  %-12s %s\n' "" "warning: that is not this machine's tailnet address ($rp_self_ip)"
+        fi
+    elif [[ $rp_reachable == yes ]]; then
+        printf '  %-12s %s\n' "" "the server did not report an identity (a password prompt is the usual reason)"
+    fi
 
     info ""
     info "sessions: Capy sessions run in Capy's cloud against the server's kit, not on"
     info "          this machine and not over the tailnet. From any machine with a"
     info "          browser, open Capy and pick that device. This console's job is the"
     info "          reachability above; pairing it is a human's (#7, credentials #8)."
+    ((rr == 0)) && return 0
+    return 1
 }
 
 main() {
