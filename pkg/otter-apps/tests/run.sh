@@ -210,6 +210,12 @@ if ((want_format)); then
         */releases/latest)
             printf '%s\n' "${url%/releases/latest}/releases/tag/2.0.0"
             ;;
+        */one)
+            printf '%s\n' "https://downloads.example/stable/one-1.0.0-x86_64.AppImage"
+            ;;
+        */two)
+            printf '%s\n' "https://downloads.example/stable/two-2.0.0-x86_64.AppImage"
+            ;;
         *)
             printf '%s\n' "${STUB_FINAL_URL:-https://downloads.example/stable/capy-1.2.3-x86_64.AppImage}"
             ;;
@@ -510,6 +516,34 @@ check "a newer release replaces the file" run_app install --bundle essentials --
 unset STUB_FINAL_URL
 check "the new version is installed" bash -c "[[ \$(cat '$work/prefix/opt/capy/version') == 1.3.0 ]]"
 check "and the run says so" contains "$work/last.out" "installed (appimage 1.3.0"
+
+wipe_state
+pair=$(scratch two-channels)
+cat >"$pair/one.toml" <<'EOF'
+name = "one"
+title = "One"
+summary = "First channel."
+bundles = ["scratch"]
+sources = ["appimage"]
+appimage_channel = "https://downloads.example/one"
+arch = ["x86_64"]
+EOF
+cat >"$pair/two.toml" <<'EOF'
+name = "two"
+title = "Two"
+summary = "Second channel, a different version."
+bundles = ["scratch"]
+sources = ["appimage"]
+appimage_channel = "https://downloads.example/two"
+arch = ["x86_64"]
+EOF
+CATALOG=$pair
+check "two channels install" run_app install --bundle scratch --yes
+printf '0.9.0\n' >"$work/prefix/opt/one/version"
+printf '1.9.0\n' >"$work/prefix/opt/two/version"
+check "status runs" run_app status
+check "each item keeps its own new version" contains "$work/last.out" "one            0.9.0 installed, 1.0.0 on the channel"
+check "and the second its own" contains "$work/last.out" "two            1.9.0 installed, 2.0.0 on the channel"
 
 wipe_state
 dead=$(scratch deadchannel)
