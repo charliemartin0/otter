@@ -1,0 +1,10 @@
+# Slack is in no distribution repository: the AUR repackages Slack's own .deb.
+# Remembering that is the tax this picker exists to remove, so the source is
+# data and the person never sees it unless the build breaks.
+name = "slack"
+title = "Slack"
+summary = "Team chat. AUR-only on Arch; the build repackages Slack's own .deb."
+bundles = ["essentials"]
+sources = ["aur"]
+aur_package = "slack-desktop"
+default = true
