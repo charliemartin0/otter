@@ -220,11 +220,7 @@ picker() {
         ask "Bundle (number, i, q)" i
         pick=$REPLY
         case $pick in
-            q | Q)
-                say ""
-                say "Nothing was installed."
-                return 0
-                ;;
+            q | Q) return 0 ;;
             i | I | '')
                 if (($(selected_count) == 0)); then
                     warn "nothing is selected: open a bundle and toggle an item"
