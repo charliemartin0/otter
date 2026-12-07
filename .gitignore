@@ -9,3 +9,5 @@ pkg/*/src/
 pkg/*/tests/.stubs/
 pkg/*/tests/.run/
 pkg/*/tests/.state/
+__pycache__/
+*.pyc
