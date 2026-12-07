@@ -264,11 +264,13 @@ server_install_holt() {
     # paired, and a machine without it would have nothing to offer. It is not a
     # dependency of otter-first-boot's PKGBUILD because scripts/build-repo.sh
     # builds packages in name order against a host pacman with no [otter] repo,
-    # and an [otter] dependency there fails the build.
+    # and an [otter] dependency there fails the build. otter-update is the
+    # machine's maintenance command (docs/updates.md) and owns the kit image
+    # rebuild, so the server role is exactly where it belongs.
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-holt otter-raft otter-secret otter-first-boot otter-apps
-pacman -Q otter-holt otter-raft otter-secret otter-first-boot otter-apps
+pacman -S --noconfirm --needed otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
+pacman -Q otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
 EOF
     [[ -x $TARGET/usr/bin/otter-apps ]] ||
         die "otter-apps is not executable in the target: the first boot would have no picker to offer"
@@ -278,7 +280,9 @@ EOF
         die "otter-secret is not executable in the target: the machine would have no way to list or rotate its credentials"
     [[ -x $TARGET/usr/bin/otter-pair ]] ||
         die "otter-pair is not executable in the target: the machine would boot with no way to pair it"
-    info "role packages: otter-holt, otter-raft, otter-secret, otter-first-boot and otter-apps, from [otter]"
+    [[ -x $TARGET/usr/bin/otter-update ]] ||
+        die "otter-update is not executable in the target: the machine could not check for or apply updates"
+    info "role packages: otter-holt, otter-raft, otter-secret, otter-first-boot, otter-apps and otter-update, from [otter]"
 }
 
 # Step 4: build the kit image as the agent user, with the target's agent home
@@ -397,6 +401,7 @@ Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   tailnet   sudo tailscale up --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE") --ssh
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   secrets   sudo otter-secret list         (what this machine stores; never a value)
+  updates   sudo otter-update apply        (packages first, then the kit image)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf
 EOF
@@ -417,12 +422,16 @@ cleanup_live_mounts() {
 # machine's own tailnet name.
 
 client_install_packages() {
+    # otter-apps is the picker the client's docs point a person at (and the same
+    # catalog a server's first boot offers); otter-update is the maintenance
+    # command both roles own. They are role tools, so they sit on the role's
+    # package line rather than in the desktop session's package list.
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-client
-pacman -Q otter-client
+pacman -S --noconfirm --needed otter-client otter-apps otter-update
+pacman -Q otter-client otter-apps otter-update
 EOF
-    info "otter-client installed into the target from [otter]"
+    info "otter-client, otter-apps and otter-update installed into the target from [otter]"
 }
 
 # Discovery and the SSH bound are only real if the two programs they need
@@ -430,6 +439,10 @@ EOF
 client_assert_install() {
     in_target_sh 'test -x /usr/bin/otter-client' ||
         die "otter-client is not executable in the target"
+    in_target_sh 'test -x /usr/bin/otter-apps' ||
+        die "otter-apps is not executable in the target: the machine would have no app picker"
+    in_target_sh 'test -x /usr/bin/otter-update' ||
+        die "otter-update is not executable in the target: the machine could not check for or apply updates"
     [[ -f $TARGET/etc/ssh/ssh_config.d/50-otter.conf ]] ||
         die "the target has no /etc/ssh/ssh_config.d/50-otter.conf: ssh would not be bounded"
     grep -q '^Include /etc/ssh/ssh_config.d/\*.conf' "$TARGET/etc/ssh/ssh_config" ||
@@ -454,6 +467,8 @@ Otter client - role: client, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   tailnet   sudo tailscale status
   servers   otter-client find          (members carrying $(role_tag server))
   connect   otter-client ssh [name]    bounded; /etc/ssh/ssh_config.d/50-otter.conf
+  apps      sudo otter-apps        (browsers, chat clients, the Capy app)
+  updates   sudo otter-update apply
   health    otter-client doctor
   config    /etc/otter/host.conf
 

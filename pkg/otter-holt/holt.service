@@ -24,7 +24,13 @@ Environment=XDG_RUNTIME_DIR=/run/user/1000
 
 # The status marker lives under /run for the life of the boot and must outlive
 # the service, so the service (not RuntimeDirectory=) creates its directory,
-# as root, then hands it to the agent user.
+# as root, then hands it to the agent user. The parent is the stack's shared
+# runtime directory, not this unit's - otter-pair and the first-boot wizard keep
+# their lock files there too - so it stays 0755 root and this unit owns only the
+# leaf. A 0700 parent makes the unit die on its own status file (otter#68); the
+# explicit parent line also repairs a /run/otter the wizard left 0700 on a
+# machine upgrading before its next boot.
+ExecStartPre=+/usr/bin/install -d -m 0755 /run/otter
 ExecStartPre=+/usr/bin/install -d -o otter-agent -g otter-agent -m 0755 /run/otter/holt
 ExecStartPre=-/usr/bin/podman rm -f kit
 ExecStart=/usr/bin/otter-holt run
