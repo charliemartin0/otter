@@ -202,13 +202,19 @@ sudo otter-raft clients
 `clients` lists every tailnet device carrying `tag:raft-client`:
 
 ```text
-HOSTNAME                     TAILNET IP       STATE    LAST SEEN
-desk.tail5d9112.ts.net       100.64.0.6       offline  2026-12-05T10:00:00Z
-laptop.tail5d9112.ts.net     100.102.1.61     online   2026-12-06T20:00:00Z
+HOSTNAME                     TAILNET IP       STATE    JOINED               LAST SEEN
+desk.tail5d9112.ts.net       100.64.0.6       offline  2026-12-04T09:00:00Z 2026-12-05T10:00:00Z
+laptop.tail5d9112.ts.net     100.102.1.61     online   2026-12-06T19:00:00Z 2026-12-06T20:00:00Z
 ```
 
-`STATE` is the control plane's `connectedToControl`, and `LAST SEEN` is what
-Tailscale last recorded; an offline client is still a member of the raft.
+`STATE` is the control plane's `connectedToControl`, `JOINED` is the node's
+creation time (how old its enrolment is) and `LAST SEEN` is what Tailscale last
+recorded; an offline client is still a member of the raft.
+
+On the client side, `otter-client servers` lists the servers that carry the
+tag with reachability, latency and last seen, `otter-client prefer` records a
+default server by name, and `otter-client ssh --to NAME` reaches one. Revoking
+one client leaves the others working; docs/multi-client.md is the shape.
 
 ## Revoking a client
 

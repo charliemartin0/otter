@@ -28,7 +28,9 @@ laptop$ sudo otter-client join tskey-auth-…
 ```
 
 See `docs/raft.md` for creating the credential, listing and revoking clients,
-and what to do when it is rotated.
+and what to do when it is rotated. `docs/multi-client.md` is the many-client
+shape: listing servers from a client, choosing one, and what a client holds
+(no credentials).
 
 ## Keep a machine current
 

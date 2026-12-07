@@ -364,6 +364,21 @@ expect_eq "client --json: the server object is the resolver's answer" \
 expect_eq "client --json: the identity is this node's own" true \
     "$(printf '%s' "$json" | jq -r '.server.identity.own_node')"
 
+# --- a recorded preference chooses the server the status checks -----------
+client_ok
+jq '.Peer.nServer2 = {"ID":"nServer2","HostName":"raft-server-2",
+    "DNSName":"raft-server-2.tailnet-abc.ts.net.","OS":"linux","Online":true,
+    "TailscaleIPs":["100.126.3.62"],"Tags":["tag:raft-server"],
+    "SSH_HostKeys":["ssh-ed25519 AAAA"],"LastSeen":"2026-12-07T09:40:00Z"}' \
+    "$here/status-client.json" >"$state/status-many.json"
+cp "$here/host-client.conf" "$state/pref.conf"
+printf 'OTTER_RAFT_PREFERRED_SERVER="raft-server-2.tailnet-abc.ts.net"\n' >>"$state/pref.conf"
+out=$(OTTER_HOST_CONF=$state/pref.conf OTTER_CLIENT_STATUS=$state/status-many.json \
+    "$status" --json 2>&1)
+expect_eq "client: a preference picks among several servers" \
+    "raft-server-2.tailnet-abc.ts.net" \
+    "$(printf '%s' "$out" | jq -r '.server.server')"
+
 # --- a connection the server saw from another address is broken ----------
 client_ok
 out=$(STUB_IDENTITY='100.81.90.45 40000 22' "$status" --check identity 2>&1)

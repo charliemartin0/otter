@@ -44,6 +44,24 @@ case ${1:-} in
         printf 'Success.\n'
         exit 0
         ;;
+    ping)
+        # The last argument is the host; the flags come before it.
+        host=''
+        for a in "$@"; do host=$a; done
+        if [[ -n ${STUB_PING_MAP:-} ]]; then
+            while read -r name ms route; do
+                if [[ $host == "$name" ]]; then
+                    if [[ $route == derp ]]; then
+                        printf 'pong from %s (100.64.0.1) via DERP(lhr) in %sms\n' "$name" "$ms"
+                    else
+                        printf 'pong from %s (100.64.0.1) via 100.64.0.1:41641 in %sms\n' "$name" "$ms"
+                    fi
+                    exit 0
+                fi
+            done <"$STUB_PING_MAP"
+        fi
+        exit 1
+        ;;
 esac
 if [[ -n ${STUB_TAILSCALE_MESSAGE:-} ]]; then
     printf '%s\n' "$STUB_TAILSCALE_MESSAGE" >&2
@@ -189,12 +207,141 @@ out=$("$cli" ssh --tag tag:raft-server --transport openssh -- uptime 2>&1)
 expect_in "ssh <tag>: resolves the online member" "otter.tailnet-abc.ts.net uptime" "$out"
 expect_missing "ssh <tag>: not the offline member" "otter-2" "$out"
 
+# --- servers: every tagged server, with the tailnet's latency --------------
+printf 'otter.tailnet-abc.ts.net 12 direct\n' >"$stub/ping.map"
+export STUB_PING_MAP=$stub/ping.map
+out=$("$cli" servers 2>&1)
+rc=$?
+expect_eq "servers: one answered, so exit 0" 0 "$rc"
+expect_eq "servers: header plus both servers" 3 "$(printf '%s\n' "$out" | wc -l)"
+expect_in "servers: the online server is listed" "otter.tailnet-abc.ts.net" "$out"
+expect_in "servers: latency and route come from tailscale ping" "12 ms direct" "$out"
+expect_in "servers: an online server was just seen" "now" "$out"
+expect_in "servers: an offline one keeps its last-seen stamp" "2026-12-06T17:04:11Z" "$out"
+expect_in "servers: the preference column exists" "PREFERRED" "$out"
+
+json=$("$cli" servers --json 2>&1)
+expect_eq "servers --json: two servers" 2 "$(printf '%s' "$json" | jq 'length')"
+expect_eq "servers --json: latency_ms is a number" 12 \
+    "$(printf '%s' "$json" | jq -r '.[] | select(.host == "otter") | .latency_ms')"
+expect_eq "servers --json: the route is named" "direct" \
+    "$(printf '%s' "$json" | jq -r '.[] | select(.host == "otter") | .route')"
+expect_eq "servers --json: an offline server was not dialled" "false" \
+    "$(printf '%s' "$json" | jq -r '.[] | select(.host == "otter-2") | .reachable')"
+expect_eq "servers --json: last_seen is the tailnet's" "2026-12-06T17:04:11Z" \
+    "$(printf '%s' "$json" | jq -r '.[] | select(.host == "otter-2") | .last_seen')"
+expect_eq "servers --json: an online server has no stale last_seen" "null" \
+    "$(printf '%s' "$json" | jq -r '.[] | select(.host == "otter") | (.last_seen | tostring)')"
+
+log=$stub/ping.log
+: >"$log"
+STUB_TAILSCALE_LOG=$log "$cli" servers --no-ping >/dev/null 2>&1
+expect_eq "servers --no-ping: no ping was sent" 0 "$(grep -c '^ping' "$log" || true)"
+
+: >"$stub/ping.map"
+out=$("$cli" servers 2>&1)
+rc=$?
+expect_eq "servers: known servers, none answering, exit 1" 1 "$rc"
+expect_in "servers: an online server that does not answer says so" "no answer" "$out"
+printf 'otter.tailnet-abc.ts.net 12 direct\n' >"$stub/ping.map"
+
+out=$("$cli" servers --tag tag:no-such-thing 2>&1)
+rc=$?
+expect_eq "servers --tag <none>: exit 2" 2 "$rc"
+expect_in "servers --tag <none>: lists what the tailnet does have" "nas.tailnet-abc.ts.net" "$out"
+unset STUB_PING_MAP
+
+# --- prefer: the default server is a name, never an address ----------------
+cp "$here/host.conf" "$stub/pref.conf"
+out=$(OTTER_HOST_CONF=$stub/pref.conf "$cli" prefer otter 2>&1)
+rc=$?
+expect_eq "prefer: exit 0" 0 "$rc"
+expect_in "prefer: records the canonical MagicDNS name" "preferred server: otter.tailnet-abc.ts.net" "$out"
+expect_in "prefer: host.conf gets a name" \
+    'OTTER_RAFT_PREFERRED_SERVER="otter.tailnet-abc.ts.net"' "$(cat "$stub/pref.conf")"
+out=$(OTTER_HOST_CONF=$stub/pref.conf "$cli" servers 2>&1)
+expect_in "servers: the preferred server is marked" \
+    "*" "$(printf '%s\n' "$out" | grep '^otter.tailnet-abc.ts.net')"
+expect_in "prefer (no name): shows the current default" "preferred server: otter.tailnet-abc.ts.net" \
+    "$(OTTER_HOST_CONF=$stub/pref.conf "$cli" prefer 2>&1)"
+
+out=$(OTTER_HOST_CONF=$stub/pref.conf "$cli" prefer 100.64.0.1 2>&1)
+rc=$?
+expect_eq "prefer: an address is refused" 1 "$rc"
+expect_in "prefer: says a server is recorded by name" "never by address" "$out"
+expect_missing "prefer: the refused address is not written" "100.64.0.1" "$(cat "$stub/pref.conf")"
+
+out=$(OTTER_HOST_CONF=$stub/pref.conf "$cli" prefer nas 2>&1)
+rc=$?
+expect_eq "prefer: an untagged host is refused" 1 "$rc"
+expect_in "prefer: says no server carries the tag" "no server carrying tag:raft-server" "$out"
+
+cp "$stub/pref.conf" "$stub/pref-bad.conf"
+printf 'OTTER_RAFT_PREFERRED_SERVER="100.64.0.1"\n' >>"$stub/pref-bad.conf"
+out=$(OTTER_HOST_CONF=$stub/pref-bad.conf "$cli" servers 2>&1)
+rc=$?
+expect_eq "servers: an address in host.conf is a refusal" 1 "$rc"
+expect_in "servers: names the contract" "not a tailnet name" "$out"
+
+OTTER_HOST_CONF=$stub/pref.conf "$cli" prefer --clear >/dev/null 2>&1
+expect_missing "prefer --clear: removes the line" "OTTER_RAFT_PREFERRED_SERVER" "$(cat "$stub/pref.conf")"
+
+# --- ssh with several servers: ask, refuse, or use the preference ----------
+cat >"$stub/status-many.json" <<'EOF'
+{
+  "Version": "1.86.2",
+  "BackendState": "Running",
+  "Self": {"ID": "nSELF", "HostName": "laptop", "DNSName": "laptop.tailnet-abc.ts.net.",
+           "Tags": ["tag:raft-client"], "Online": true, "TailscaleIPs": ["100.64.0.2"]},
+  "Peer": {
+    "nSERVER1": {"ID": "nSERVER1", "HostName": "otter", "DNSName": "otter.tailnet-abc.ts.net.",
+                 "Tags": ["tag:raft-server"], "Online": true, "TailscaleIPs": ["100.64.0.1"],
+                 "sshHostKeys": ["ssh-ed25519 fixture"]},
+    "nSERVER2": {"ID": "nSERVER2", "HostName": "otter-2", "DNSName": "otter-2.tailnet-abc.ts.net.",
+                 "Tags": ["tag:raft-server"], "Online": true, "TailscaleIPs": ["100.64.0.3"]},
+    "nNAS": {"ID": "nNAS", "HostName": "nas", "DNSName": "nas.tailnet-abc.ts.net.",
+             "Online": true, "TailscaleIPs": ["100.64.0.4"]}
+  }
+}
+EOF
+out=$(OTTER_CLIENT_STATUS=$stub/status-many.json "$cli" ssh --transport openssh -- uptime 2>&1)
+rc=$?
+expect_eq "ssh: several online, no preference, no terminal: exit 2" 2 "$rc"
+expect_in "ssh: names how many servers carry the tag" "2 servers carry tag:raft-server" "$out"
+expect_in "ssh: offers --to" "--to NAME" "$out"
+expect_in "ssh: offers a recorded preference" "prefer NAME" "$out"
+
+out=$(OTTER_CLIENT_STATUS=$stub/status-many.json OTTER_HOST_CONF=$stub/pref.conf "$cli" ssh --transport openssh -- uptime 2>&1)
+expect_in "ssh: with no preference left, still refuses rather than choosing" "2 servers carry" "$out"
+
+OTTER_HOST_CONF=$stub/pref.conf "$cli" prefer otter-2 >/dev/null 2>&1
+out=$(OTTER_CLIENT_STATUS=$stub/status-many.json OTTER_HOST_CONF=$stub/pref.conf "$cli" ssh --transport openssh -- uptime 2>&1)
+expect_in "ssh: the preference picks among several" "otter-2.tailnet-abc.ts.net uptime" "$out"
+
+out=$("$cli" ssh --to otter --transport openssh -- uptime 2>&1)
+expect_in "ssh --to: dials the named server" "otter.tailnet-abc.ts.net uptime" "$out"
+out=$("$cli" ssh --to 100.64.0.1 2>&1)
+rc=$?
+expect_eq "ssh --to: an address is refused" 1 "$rc"
+expect_in "ssh --to: says a name is required" "never an address" "$out"
+out=$("$cli" ssh --to nas 2>&1)
+rc=$?
+expect_eq "ssh --to: a host without the server tag exits 2" 2 "$rc"
+expect_in "ssh --to: the diagnosis lists the tag" "tag:raft-server" "$out"
+
 # --- doctor: bounded, non-interactive, honest about sessions ---------------
 out=$("$cli" doctor 2>&1)
 expect_in "doctor: the role from host.conf" "client" "$out"
 expect_in "doctor: the discovery tag" "tag:raft-server" "$out"
 expect_in "doctor: an sshHostKeys peer is probed over Tailscale SSH" "reachable, tailscale ssh" "$out"
+expect_in "doctor: states the discovery contract" "tag plus optional name; never an address" "$out"
+expect_in "doctor: no preference is none" "none" "$out"
 expect_in "doctor: says sessions are not this machine's" "Capy sessions run in Capy's cloud" "$out"
+
+out=$(OTTER_HOST_CONF=$stub/pref-bad.conf "$cli" doctor 2>&1)
+rc=$?
+expect_eq "doctor: an address in host.conf is a failed contract" 1 "$rc"
+expect_in "doctor: names the contract violation" "violates the discovery contract" "$out"
 
 # --- doctor's probe classifies what came back, and never exits non-zero ----
 out=$(STUB_TAILSCALE_RC=255 STUB_TAILSCALE_MESSAGE="tailscale ssh: tailnet policy does not permit you to SSH to this node" STUB_SSH_RC=255 STUB_SSH_MESSAGE="ssh: connect to host otter port 22: Connection timed out" "$cli" doctor 2>&1)
