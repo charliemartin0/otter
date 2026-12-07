@@ -2,7 +2,7 @@
 
 pkgname=otter-installer
 pkgver=0.1.0
-pkgrel=6
+pkgrel=7
 pkgdesc='Otter installer: role, Tailscale and per-host config, run from the live ISO'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -38,18 +38,22 @@ package() {
     install -Dm0644 "$startdir/lib/common.sh" "$pkgdir/usr/lib/otter-installer/common.sh"
     install -Dm0644 "$startdir/lib/target.sh" "$pkgdir/usr/lib/otter-installer/target.sh"
     install -Dm0644 "$startdir/lib/role.sh" "$pkgdir/usr/lib/otter-installer/role.sh"
+    install -Dm0644 "$startdir/lib/desktop.sh" "$pkgdir/usr/lib/otter-installer/desktop.sh"
 
     # Files the installer copies into the installed system, verbatim.
     install -Dm0644 "$startdir/files/20-wired.network" "$pkgdir/usr/share/otter/installer/20-wired.network"
     install -Dm0644 "$startdir/files/mkinitcpio.conf" "$pkgdir/usr/share/otter/installer/mkinitcpio.conf"
     install -Dm0644 "$startdir/files/sshd-otter.conf" "$pkgdir/usr/share/otter/installer/sshd-otter.conf"
+    # The client role's desktop is data, not code: the CI preflight resolves the
+    # same file against the repos the install will use.
+    install -Dm0644 "$startdir/files/desktop.packages" "$pkgdir/usr/share/otter/installer/desktop.packages"
 
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-installer/README.md"
 
     # The installer is a program, and `sh -n` catches the one class of bug a
     # serial-console install cannot: a syntax error after the disk is wiped.
     bash -n "$pkgdir/usr/bin/otter-installer"
-    for helper in common target role; do
+    for helper in common target role desktop; do
         bash -n "$pkgdir/usr/lib/otter-installer/$helper.sh"
     done
 }

@@ -95,7 +95,7 @@ jobs:
             exit 1
           fi
 
-      - name: Check package pins against the repos
+      - name: Check package pins and the client desktop set against the repos
         run: .github/scripts/check-pins.sh
 
       - name: Prepare the package build user
