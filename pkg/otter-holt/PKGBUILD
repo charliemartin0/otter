@@ -2,12 +2,14 @@
 
 pkgname=otter-holt
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Otter holt: the Capy dock server role (systemd unit, image build context, CLI)'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
 license=('custom')
-depends=('podman')
+# otter-status is the server's own health command; the installer pulls it in
+# through this dependency, so no installer step has to change.
+depends=('podman' 'otter-status')
 
 # holt.conf is machine configuration, not package data: an upgrade that changes
 # a default leaves holt.conf.pacnew next to the host's values.

@@ -1,0 +1,741 @@
+#!/usr/bin/env bash
+# otter-status - one command that says whether this machine works.
+#
+# Role-detected: on a server it reports the kit, the image, the paired device,
+# the journal, the disk and whether an update is available; on a client it
+# reports whether a server is visible, whether the path `otter-client ssh` uses
+# reaches it, and what identity the server sees.
+#
+# Exit codes are the interface for monitoring:
+#   0  healthy
+#   1  degraded: it works, but something wants attention (an update, a stale
+#      package, a tag that disagrees with the tailnet, a check it could not run)
+#   2  broken: the kit is down, no server is visible, or the path is unreachable
+#
+# Every check is also available alone with --check NAME, and the whole report
+# is available as JSON.
+#
+# Design: docs/status.md. The path to the server is resolved by
+# /usr/lib/otter/resolve.sh - the same library `otter-client ssh` and
+# `otter-client doctor` use, so they cannot disagree (otter#35).
+set -euo pipefail
+
+prog=otter-status
+version=0.1.0
+
+lib=${OTTER_RESOLVE_LIB:-/usr/lib/otter/resolve.sh}
+[[ -r $lib ]] || {
+    printf '%s: %s is missing: is otter-status installed correctly?\n' "$prog" "$lib" >&2
+    exit 2
+}
+# shellcheck source=/dev/null
+. "$lib"
+
+HOLT_CONF=${OTTER_HOLT_CONF:-/etc/otter/holt.conf}
+PARK_FILE=${OTTER_STATUS_PARK_FILE:-/run/otter/holt/status}
+# The [otter] sync database `update` compares against; a test points this at a
+# fixture rather than the machine's own pacman state.
+SYNC_DB=${OTTER_SYNC_DB:-/var/lib/pacman/sync/otter.db}
+
+# holt.conf holds per-host paths. Read the values status needs, without
+# sourcing it: an environment variable set by the caller (a test, a wrapper)
+# stays authoritative, and a config file cannot run code inside a health check.
+conf_value() {
+    local key=$1 value=''
+    [[ -r $HOLT_CONF ]] && value=$(sed -nE "s/^${key}=(.*)$/\1/p" "$HOLT_CONF" | tail -n1)
+    value=${value%\"}
+    value=${value#\"}
+    printf '%s' "$value"
+}
+
+OTTER_AGENT_USER=${OTTER_AGENT_USER:-$(conf_value OTTER_AGENT_USER)}
+: "${OTTER_AGENT_USER:=otter-agent}"
+OTTER_HOLT_IMAGE=${OTTER_HOLT_IMAGE:-$(conf_value OTTER_HOLT_IMAGE)}
+: "${OTTER_HOLT_IMAGE:=otter-holt:local}"
+OTTER_HOLT_STATE=${OTTER_HOLT_STATE:-$(conf_value OTTER_HOLT_STATE)}
+: "${OTTER_HOLT_STATE:=/var/lib/otter/kits/kit-1/home}"
+
+usage() {
+    cat <<'EOF'
+usage: otter-status [--json] [--check NAME]
+
+One command that says whether this machine works. The role is detected: a
+server runs a kit, a client finds and reaches one.
+
+  (no options)     every check for this role, in words
+  --json           the same as one JSON object, for machines
+  --check NAME     one check only: its line, and its exit code
+
+  --version | --help
+
+server checks   role, tailnet, tag, kit, image, device, journal, disk, update
+client checks   role, tailnet, tag, server, path, identity, package
+
+exit 0  healthy
+exit 1  degraded: it works, but something wants attention (an update, a stale
+        package, a tag that disagrees with the tailnet, or a check that could
+        not run)
+exit 2  broken: the kit is down, no server is visible, or the path the client
+        would use does not answer
+
+The server picture is complete only as root: the kit's container, image and
+pairing credential live in the otter-agent user's store. Run `sudo otter-status`
+there. On a client, the invoking user is enough when it can read the tailnet.
+EOF
+}
+
+# --- checks ----------------------------------------------------------------
+# Each check appends one row. status is ok|warn|bad|unknown; unknown means the
+# check could not be run (no root, no journal access, no sync database) and
+# counts as degraded, never as healthy.
+CK_NAMES=()
+CK_STATUS=()
+CK_SUMMARY=()
+CK_HINT=()
+CK_DETAIL=()
+
+ck() {
+    CK_NAMES+=("$1")
+    CK_STATUS+=("$2")
+    CK_SUMMARY+=("$3")
+    CK_HINT+=("${4:-}")
+    CK_DETAIL+=("${5:-}")
+}
+
+human_age() {
+    local secs=$1 d h m
+    ((secs < 0)) && secs=0
+    d=$((secs / 86400))
+    h=$(((secs % 86400) / 3600))
+    m=$(((secs % 3600) / 60))
+    if ((d > 0)); then
+        printf '%dd%dh' "$d" "$h"
+    elif ((h > 0)); then
+        printf '%dh%dm' "$h" "$m"
+    else
+        printf '%dm' "$m"
+    fi
+}
+
+epoch_of() {
+    local e
+    e=$(date -d "$1" +%s 2>/dev/null) || e=0
+    printf '%s' "$e"
+}
+
+human_bytes() {
+    awk -v b="$1" 'BEGIN {
+        split("B KiB MiB GiB TiB", unit, " ")
+        i = 1
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        printf (i == 1 ? "%.0f%s" : "%.1f%s"), b, unit[i]
+    }'
+}
+
+# This host's own identity field, from the one tailnet document the resolver
+# loaded. Empty when the document could not be read.
+self_field() {
+    otter_self_field "$1" 2>/dev/null || true
+}
+
+podman_readable=0
+prepare_podman() {
+    if ((EUID == 0)); then
+        podman_readable=1
+    elif [[ $(id -un 2>/dev/null) == "$OTTER_AGENT_USER" ]]; then
+        podman_readable=1
+    fi
+}
+
+agent_uid() { id -u "$OTTER_AGENT_USER" 2>/dev/null || printf '1000'; }
+
+# Run podman in the agent user's store, which is where the kit and its image
+# live. Root drops to the account the way holt's unit does; nobody else can
+# read that store, which the callers below say out loud.
+as_agent() {
+    if ((EUID == 0)); then
+        local uid home
+        uid=$(agent_uid)
+        home=$(getent passwd "$OTTER_AGENT_USER" | cut -d: -f6)
+        (
+            cd /
+            exec runuser -u "$OTTER_AGENT_USER" -- env \
+                HOME="${home:-/var/lib/otter-agent}" USER="$OTTER_AGENT_USER" \
+                LOGNAME="$OTTER_AGENT_USER" XDG_RUNTIME_DIR="/run/user/$uid" "$@"
+        )
+    else
+        "$@"
+    fi
+}
+
+check_role() {
+    local hostname conf_role installed
+    hostname=$(host_conf OTTER_HOSTNAME)
+    hostname=${hostname:-$(hostname 2>/dev/null || uname -n)}
+    conf_role=$(host_conf OTTER_ROLE)
+    case $role in
+        server)
+            installed=$(pacman -Q otter-holt 2>/dev/null | awk '{print $2}') || installed=''
+            if [[ -n $conf_role && $conf_role != server ]]; then
+                ck role warn "server ($hostname), but $HOST_CONF says $conf_role" "the record is what the motd and the docs read: fix $HOST_CONF"
+            else
+                ck role ok "server ($hostname)${installed:+, otter-holt $installed}"
+            fi
+            ;;
+        client)
+            installed=$(pacman -Q otter-client 2>/dev/null | awk '{print $2}') || installed=''
+            if [[ -e /usr/bin/otter-holt ]]; then
+                ck role warn "client ($hostname), but otter-holt is installed" "this machine is both; the installer writes one role - check $HOST_CONF"
+            elif [[ ! -r $HOST_CONF ]]; then
+                ck role warn "client ($hostname), no $HOST_CONF" "the tag falls back to $FALLBACK_SERVERS_TAG and this machine's identity is unrecorded; re-run the installer"
+            else
+                ck role ok "client ($hostname)${installed:+, otter-client $installed}"
+            fi
+            ;;
+        *)
+            ck role bad "neither a server nor a client" "no readable $HOST_CONF, no otter-holt and no otter-client: this machine was not installed as part of a raft"
+            ;;
+    esac
+}
+
+net_ok=0
+tailnet_state=''
+self_name=''
+self_ip=''
+self_tags=''
+
+load_tailnet() {
+    if otter_status_load; then
+        net_ok=1
+        tailnet_state=$(self_field '.BackendState')
+        self_name=$(self_field '(.Self.DNSName // "") | sub("\\.$"; "")')
+        self_ip=$(self_field '(.Self.TailscaleIPs // []) | map(select(startswith("100."))) | .[0]')
+        self_tags=$(self_field '(.Self.Tags // []) | join(",")')
+    else
+        net_ok=0
+    fi
+}
+
+check_tailnet() {
+    if ((net_ok == 0)); then
+        ck tailnet bad "this machine cannot read its tailnet" "${OTTER_STATUS_ERROR:-tailscale status failed}"
+        return
+    fi
+    case $tailnet_state in
+        Running)
+            ck tailnet ok "Running: ${self_name:-?}${self_ip:+ ($self_ip)}"
+            ;;
+        NeedsLogin | NeedsMachineAuth | Stopped)
+            ck tailnet bad "$tailnet_state: this node is not on a tailnet (logged out, or its key was revoked)" \
+                "the server mints a key: 'sudo otter-raft add-client' on it, then 'sudo otter-client join <key>' here"
+            ;;
+        *)
+            ck tailnet bad "${tailnet_state:-unknown}: this machine is not on a tailnet" "sudo tailscale up; then: sudo tailscale status"
+            ;;
+    esac
+}
+
+check_tag() {
+    local want comma
+    want=$(host_conf OTTER_TAILSCALE_TAG)
+    if ((net_ok == 0)); then
+        ck tag unknown "not checkable without the tailnet" ''
+        return
+    fi
+    comma=",$self_tags,"
+    if [[ -z $self_tags ]]; then
+        ck tag warn "the node carries no tag" "tags come from the join key: join with a key that carries ${want:-the role tag}, or tag the node in the Tailscale admin console"
+    elif [[ -z $want ]]; then
+        ck tag unknown "no tag recorded in $HOST_CONF; the tailnet says $self_tags" "re-run the installer to record this machine's identity"
+    elif [[ $comma != *",$want,"* ]]; then
+        ck tag warn "$HOST_CONF says $want, the tailnet says $self_tags" "the ACLs act on the tailnet's tags, not the record: re-join with a key carrying $want"
+    else
+        ck tag ok "$want (the record and the tailnet agree)"
+    fi
+}
+
+check_kit() {
+    local active park since restarts container age
+    if ! systemctl cat holt.service >/dev/null 2>&1; then
+        ck kit bad "holt.service is not installed" "pacman -Q otter-holt; the installer installs and enables it"
+        return
+    fi
+    active=$(systemctl is-active holt 2>/dev/null || true)
+    park=''
+    [[ -r $PARK_FILE ]] && park=$(head -n1 "$PARK_FILE" 2>/dev/null || true)
+    case $active in
+        active)
+            since=$(systemctl show holt -p ActiveEnterTimestamp --value 2>/dev/null || true)
+            restarts=$(systemctl show holt -p NRestarts --value 2>/dev/null || true)
+            : "${restarts:=0}"
+            if [[ -n $since ]]; then
+                age=$(human_age $(($(date +%s) - $(epoch_of "$since"))))
+            else
+                age=unknown
+            fi
+            if ((podman_readable == 0)); then
+                ck kit warn "active${since:+, since $since} (up $age); the kit container needs root to inspect" "sudo otter-status"
+                return
+            fi
+            container=$(as_agent podman ps --filter 'name=^kit$' --format '{{.Status}}' 2>/dev/null || true)
+            if [[ -z $container ]]; then
+                ck kit bad "holt is active but no kit container is running" "journalctl -u holt -n 50 --no-pager"
+            elif ((restarts > 0)); then
+                ck kit warn "active ${age} (since ${since:-?}), restarted ${restarts}x this boot; kit: $container" \
+                    "a restart loop is what the journal is for: journalctl -u holt -n 50 --no-pager"
+            else
+                ck kit ok "active ${age} (since ${since:-?}); kit: $container"
+            fi
+            ;;
+        inactive)
+            if [[ -n $park ]]; then
+                ck kit bad "parked at '$park': the kit is not running" "sudo otter-holt pair"
+            else
+                ck kit bad "holt is inactive: the kit is not running" "sudo systemctl start holt; if it does not stay up: journalctl -u holt -n 50"
+            fi
+            ;;
+        failed)
+            ck kit bad "holt.service failed" "journalctl -u holt -n 50 --no-pager; then sudo otter-holt doctor"
+            ;;
+        *)
+            ck kit bad "holt.service is ${active:-unknown}" "systemctl status holt"
+            ;;
+    esac
+}
+
+check_image() {
+    local created id dock age
+    if ((podman_readable == 0)); then
+        ck image unknown "the image lives in $OTTER_AGENT_USER's store: run as root" "sudo otter-status"
+        return
+    fi
+    if ! read -r created id < <(as_agent podman image inspect --format '{{.Created.Unix}} {{.Id}}' "$OTTER_HOLT_IMAGE" 2>/dev/null); then
+        : # handled by the empty check below
+    fi
+    if [[ -z ${created:-} ]]; then
+        ck image bad "$OTTER_HOLT_IMAGE is not in the agent's image store" "sudo otter-holt rebuild"
+        return
+    fi
+    dock=$(as_agent timeout 30 podman run --rm --network=none --entrypoint /bin/cat "$OTTER_HOLT_IMAGE" /opt/capy/dock-version 2>/dev/null | head -n1) || true
+    age=$((( $(date +%s) - created) / 86400))
+    if ((age > 30)); then
+        ck image warn "$OTTER_HOLT_IMAGE ${id:0:12}, Dock ${dock:-unknown}, built $(date -u -d "@$created" '+%Y-%m-%d %H:%M UTC') (${age}d old)" \
+            "it is older than 30 days: sudo otter-holt rebuild, then sudo systemctl restart holt"
+    else
+        ck image ok "$OTTER_HOLT_IMAGE ${id:0:12}, Dock ${dock:-unknown}, built $(date -u -d "@$created" '+%Y-%m-%d %H:%M UTC') (${age}d old)"
+    fi
+}
+
+credential_file() { printf '%s/dock/credential.json' "$OTTER_HOLT_STATE"; }
+
+check_device() {
+    local cred id
+    cred=$(credential_file)
+    id=''
+    if [[ -r $cred ]]; then
+        id=$(grep -Eo '"device_?[iI]d"[[:space:]]*:[[:space:]]*"[^"]+"' "$cred" 2>/dev/null |
+            head -n1 | sed -E 's/.*"([^"]+)"$/\1/' || true)
+    fi
+    if [[ -n $id ]]; then
+        ck device ok "$id"
+    elif [[ -e $cred ]]; then
+        ck device unknown "the pairing credential exists but is not readable as $(id -un)" "sudo otter-status"
+    else
+        ck device unknown "not paired: $cred is missing" "sudo otter-holt pair"
+    fi
+}
+
+check_journal() {
+    local out started since recent=0 line ts
+    if ! command -v journalctl >/dev/null 2>&1; then
+        ck journal unknown "journalctl is not installed" ''
+        return
+    fi
+    if ! out=$(journalctl -u holt -p err -n 5 --no-pager -o short-unix 2>/dev/null); then
+        ck journal unknown "the journal is not readable as $(id -un)" "run it with sudo, or as a member of systemd-journal"
+        return
+    fi
+    out=$(printf '%s\n' "$out" | sed '/^-- /d' | sed '/^$/d')
+    if [[ -z $out ]]; then
+        ck journal ok "no errors from holt in the journal"
+        return
+    fi
+    started=$(systemctl show holt -p ActiveEnterTimestamp --value 2>/dev/null || true)
+    if [[ -n $started ]]; then since=$(epoch_of "$started"); else since=0; fi
+    while IFS= read -r line; do
+        ts=${line%% *}
+        ts=${ts%%.*}
+        [[ $ts =~ ^[0-9]+$ ]] || continue
+        ((ts >= since)) && recent=$((recent + 1))
+    done <<<"$out"
+    # Informational, not a health criterion: the journal carries warnings the
+    # design accepts (a kit with no GitHub token logs one every start), and a
+    # monitor that flips to degraded on history is a monitor people turn off.
+    # The kit's own state is the criterion, above.
+    if ((recent > 0)); then
+        ck journal ok "$recent error line(s) since holt started${started:+ ($started)}; the last five are below" '' "$out"
+    else
+        ck journal ok "no errors from holt since it started${started:+ ($started)}" '' "$out"
+    fi
+}
+
+check_disk() {
+    local total used avail pct mount state_mount='' state_pct=''
+    if ! read -r total used avail pct mount < <(df -P -B1 / 2>/dev/null | awk 'NR == 2 { print $2, $3, $4, $5, $6 }'); then
+        ck disk unknown "df could not read /" ''
+        return
+    fi
+    [[ -n ${pct:-} ]] || {
+        ck disk unknown "df returned nothing for /" ''
+        return
+    }
+    pct=${pct%\%}
+    if [[ -d $OTTER_HOLT_STATE ]]; then
+        read -r _ _ _ state_pct state_mount < <(df -P -B1 "$OTTER_HOLT_STATE" 2>/dev/null | awk 'NR == 2 { print $2, $3, $4, $5, $6 }') || true
+        state_pct=${state_pct%\%}
+        [[ $state_mount == / ]] && state_mount=''
+    fi
+    local summary
+    summary="$pct% of $(human_bytes "$total") used on /, $(human_bytes "$avail") free"
+    local detail=''
+    [[ -n $state_mount ]] && detail="the kit state is on $state_mount: ${state_pct}% used"
+    if ((pct >= 97)) || ((avail < 1073741824)); then
+        ck disk bad "$summary" "free space now: pacman -Sc; an image rebuild needs several GB" "$detail"
+    elif ((pct >= 90)) || ((avail < 2147483648)); then
+        ck disk warn "$summary" "an update or an image rebuild will fill this: pacman -Sc" "$detail"
+    else
+        ck disk ok "$summary" '' "$detail"
+    fi
+}
+
+otter_installed() {
+    pacman -Q 2>/dev/null | awk '$1 ~ /^otter-/ { print $1 " " $2 }'
+}
+
+# The update path's own answer when it exists. Contract, so the otter-update
+# unit can land without a change here: `otter-update check --json` prints an
+# object with an `updates` array of {package, installed, available} and exits 0
+# (no updates) or 1 (updates). Anything else falls back to the sync databases.
+otter_update_json() {
+    command -v otter-update >/dev/null 2>&1 || return 1
+    local out rc=0
+    out=$(otter-update check --json 2>/dev/null) || rc=$?
+    ((rc == 0 || rc == 1)) || return 1
+    printf '%s' "$out" | jq -e 'type == "object" and (.updates | type == "array")' >/dev/null 2>&1 || return 1
+    printf '%s' "$out"
+}
+
+repo_updates() {
+    local name installed available
+    while read -r name installed; do
+        [[ -n $name ]] || continue
+        available=$(pacman -Si "$name" 2>/dev/null | sed -n 's/^Version[[:space:]]*:[[:space:]]*//p' | head -n1)
+        [[ -n $available ]] || continue
+        if [[ $(vercmp "$available" "$installed" 2>/dev/null || echo 0) -gt 0 ]]; then
+            printf '%s %s -> %s\n' "$name" "$installed" "$available"
+        fi
+    done < <(otter_installed)
+}
+
+sync_db_age() {
+    local db=$SYNC_DB
+    [[ -e $db ]] || db=$SYNC_DB.tar.gz
+    if [[ -e $db ]]; then
+        date -u -r "$db" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || printf 'unknown'
+    else
+        printf 'missing'
+    fi
+}
+
+check_update() {
+    local seam rows db
+    db=$(sync_db_age)
+    if seam=$(otter_update_json); then
+        rows=$(printf '%s' "$seam" | jq -r '.updates[] | "\(.package) \(.installed) -> \(.available)"')
+        if [[ -z $rows ]]; then
+            ck update ok "none (otter-update)" ''
+        else
+            ck update warn "otter-update reports $(printf '%s\n' "$rows" | grep -c .) update(s)" "sudo otter-update apply" "$rows"
+        fi
+        return
+    fi
+    rows=$(repo_updates)
+    if [[ -n $rows ]]; then
+        ck update warn "$(printf '%s\n' "$rows" | grep -c .) otter package(s) have a newer version in the sync databases" \
+            "sudo pacman -Syu (the [otter] repository is the source)" "$rows"
+        return
+    fi
+    if [[ $db == missing ]]; then
+        ck update unknown "no [otter] sync database: nothing can be compared" "sudo pacman -Sy (or check /etc/pacman.conf for the [otter] section)"
+        return
+    fi
+    ck update ok "none (sync databases as of $db)"
+}
+
+check_package() {
+    local installed available
+    installed=$(pacman -Q otter-client 2>/dev/null | awk '{print $2}') || installed=''
+    if [[ -z $installed ]]; then
+        ck package unknown "otter-client is not installed" "the client role installs it: pacman -S otter-client"
+        return
+    fi
+    available=$(pacman -Si otter-client 2>/dev/null | sed -n 's/^Version[[:space:]]*:[[:space:]]*//p' | head -n1)
+    if [[ -z $available ]]; then
+        ck package ok "otter-client $installed (no newer version in the sync databases)"
+    elif [[ $(vercmp "$available" "$installed" 2>/dev/null || echo 0) -gt 0 ]]; then
+        ck package warn "otter-client $installed -> $available" "sudo pacman -Syu otter-client"
+    elif [[ $(vercmp "$available" "$installed" 2>/dev/null || echo 0) -lt 0 ]]; then
+        ck package ok "otter-client $installed (newer than the sync database's $available)"
+    else
+        ck package ok "otter-client $installed (current)"
+    fi
+}
+
+server_checks() {
+    prepare_podman
+    check_role
+    check_tailnet
+    check_tag
+    check_kit
+    check_image
+    check_device
+    check_journal
+    check_disk
+    check_update
+}
+
+client_checks() {
+    local tag errfile
+    check_role
+    check_tailnet
+    check_tag
+
+    if ((net_ok == 0)); then
+        ck server bad "not resolvable: this machine cannot read the tailnet" "${OTTER_STATUS_ERROR:-tailscale status failed}"
+        ck path bad "not dialled: no tailnet to resolve with" ""
+        ck identity unknown "not reported: nothing was dialled" ''
+        check_package
+        return
+    fi
+    if [[ $tailnet_state != Running ]]; then
+        # The map still holds the last netmap, so "the server is online" would
+        # be the tailnet's memory, not a path this machine can use. Nothing is
+        # resolved or dialled until this node is back on the tailnet.
+        ck server unknown "not resolved: this node is not on a tailnet" ''
+        ck path unknown "not dialled: this node is not on a tailnet" ''
+        ck identity unknown "not reported: this node is not on a tailnet" ''
+        check_package
+        return
+    fi
+
+    tag=$(servers_tag)
+    errfile=$(mktemp 2>/dev/null || printf '/dev/null')
+    otter_resolve_path --tag "$tag" 2>"$errfile" || true
+    local listing
+    listing=$(cat "$errfile" 2>/dev/null || true)
+    rm -f "$errfile"
+
+    if [[ $rp_found != yes ]]; then
+        ck server bad "no member carries $tag" "is the server on this tailnet? otter-client find lists what is there" "$listing"
+    elif [[ $rp_online != yes ]]; then
+        ck server bad "${rp_server:-$rp_node} is offline in the tailnet${rp_last_seen:+ (last seen $rp_last_seen)}" \
+            "power the server on; 'otter-client find' lists what else the tailnet has" ''
+    elif [[ $(printf '%s\n' "$rp_rows" | online_rows | grep -c .) -gt 1 ]]; then
+        ck server warn "${rp_server} is online, and $rp_matches members carry $tag" \
+            "more than one server is up: this client uses the first online one by name (otter-client find)" ''
+    elif ((rp_matches > 1)); then
+        ck server ok "$rp_server (online, $tag; $rp_matches carry the tag, the others are offline)"
+    else
+        ck server ok "$rp_server (online, $tag)"
+    fi
+
+    case $rp_reachable in
+        yes)
+            ck path ok "${rp_transport}: ${rp_target} - ${rp_probe}"
+            ;;
+        no)
+            ck path bad "${rp_probe:-unreachable}" "${rp_cause:-the path did not answer}; try: otter-client ssh ${rp_server:-$rp_node}" ''
+            ;;
+        *)
+            ck path unknown "not probed" ''
+            ;;
+    esac
+
+    if [[ $rp_reachable != yes ]]; then
+        ck identity unknown "not reported: the path did not answer" ''
+    elif [[ -n $rp_identity_user && -n $rp_identity_source ]]; then
+        if [[ -n $rp_self_ip && $rp_identity_source != "$rp_self_ip" ]]; then
+            ck identity bad "the server saw $rp_identity_user from $rp_identity_source, not this machine's tailnet address $rp_self_ip" \
+                "something else on the path answered (a host's NAT, an exit node). Check: tailscale status; tailscale ip -4"
+        else
+            ck identity ok "$rp_identity_user from $rp_identity_source (the server's SSH_CLIENT)"
+        fi
+    else
+        ck identity warn "the path answers, but the server did not report an identity" \
+            "reachability above still holds; a password prompt is the usual reason"
+    fi
+
+    check_package
+}
+
+# --- output ----------------------------------------------------------------
+
+status_rank() {
+    case $1 in
+        ok) printf 0 ;;
+        unknown) printf 1 ;;
+        warn) printf 2 ;;
+        bad) printf 3 ;;
+        *) printf 3 ;;
+    esac
+}
+
+exit_code() {
+    local i worst=0 rank
+    for i in "${!CK_STATUS[@]}"; do
+        rank=$(status_rank "${CK_STATUS[$i]}")
+        ((rank > worst)) && worst=$rank
+    done
+    if ((worst >= 3)); then
+        printf 2
+    elif ((worst >= 1)); then
+        printf 1
+    else
+        printf 0
+    fi
+}
+
+code_word() {
+    case $1 in
+        0) printf 'healthy' ;;
+        1) printf 'degraded: it works, but something above wants attention' ;;
+        2) printf 'broken: something above stops this machine doing its job' ;;
+    esac
+}
+
+print_report() {
+    local i code
+    printf 'otter-status %s · %s · %s\n\n' "$version" "$role" "$(hostname 2>/dev/null || uname -n)"
+    for i in "${!CK_NAMES[@]}"; do
+        printf '  %-9s %-7s %s\n' "${CK_NAMES[$i]}" "${CK_STATUS[$i]}" "${CK_SUMMARY[$i]}"
+        [[ -n ${CK_HINT[$i]} ]] && printf '  %-9s %-7s %s\n' '' '' "${CK_HINT[$i]}"
+        if [[ -n ${CK_DETAIL[$i]} ]]; then
+            printf '%s\n' "${CK_DETAIL[$i]}" | sed 's/^/            /'
+        fi
+    done
+    code=$(exit_code)
+    printf '\nexit %d: %s\n' "$code" "$(code_word "$code")"
+}
+
+print_json() {
+    local i checks='[]' code
+    for i in "${!CK_NAMES[@]}"; do
+        checks=$(printf '%s' "$checks" | jq -c \
+            --arg name "${CK_NAMES[$i]}" \
+            --arg status "${CK_STATUS[$i]}" \
+            --arg summary "${CK_SUMMARY[$i]}" \
+            --arg hint "${CK_HINT[$i]}" \
+            --arg detail "${CK_DETAIL[$i]}" \
+            '. + [{name: $name, status: $status, summary: $summary,
+                   hint: (if $hint == "" then null else $hint end),
+                   detail: (if $detail == "" then null else $detail end)}]')
+    done
+    code=$(exit_code)
+    local path_json=null
+    if [[ $role == client ]]; then
+        path_json=$(otter_path_json 2>/dev/null || printf null)
+    fi
+    jq -n \
+        --arg version "$version" \
+        --arg role "$role" \
+        --arg hostname "$(hostname 2>/dev/null || uname -n)" \
+        --arg generated "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        --argjson code "$code" \
+        --argjson checks "$checks" \
+        --argjson path "$path_json" \
+        '{version: $version, role: $role, hostname: $hostname,
+          generated: $generated, exit: $code, healthy: ($code == 0),
+          checks: $checks, server: $path}'
+}
+
+print_one() {
+    local want=$1 i found=-1 code
+    for i in "${!CK_NAMES[@]}"; do
+        [[ ${CK_NAMES[$i]} == "$want" ]] && found=$i
+    done
+    if ((found < 0)); then
+        printf '%s: no check named %s for a %s. Checks here: %s\n' \
+            "$prog" "$want" "$role" "$(printf '%s ' "${CK_NAMES[@]}" | sed 's/ $//')" >&2
+        return 2
+    fi
+    CK_NAMES=("${CK_NAMES[$found]}")
+    CK_STATUS=("${CK_STATUS[$found]}")
+    CK_SUMMARY=("${CK_SUMMARY[$found]}")
+    CK_HINT=("${CK_HINT[$found]}")
+    CK_DETAIL=("${CK_DETAIL[$found]}")
+    code=$(exit_code)
+    if ((json)); then
+        printf '%s\n' "$(print_json)"
+        return "$code"
+    fi
+    printf '%s: %s  %s\n' "${CK_NAMES[0]}" "${CK_STATUS[0]}" "${CK_SUMMARY[0]}"
+    [[ -n ${CK_HINT[0]} ]] && printf '%s\n' "  ${CK_HINT[0]}"
+    [[ -n ${CK_DETAIL[0]} ]] && printf '%s\n' "${CK_DETAIL[0]}" | sed 's/^/  /'
+    return "$code"
+}
+
+# --- main ------------------------------------------------------------------
+
+json=0
+check=''
+while (($#)); do
+    case $1 in
+        --json) json=1; shift ;;
+        --check) check=${2:-}; shift 2 || shift ;;
+        --check=*) check=${1#*=}; shift ;;
+        --version) printf '%s %s\n' "$prog" "$version"; exit 0 ;;
+        -h | --help | help) usage; exit 0 ;;
+        *) printf '%s: unknown argument %s (try: %s --help)\n' "$prog" "$1" "$prog" >&2; exit 2 ;;
+    esac
+done
+
+# The resolver's result, so a role that never resolves still has a defined
+# answer (an unset variable under `set -u` is not a status).
+# shellcheck disable=SC2034  # the resolver's documented results, used by the checks
+rp_found=no rp_rows='' rp_matches=0 rp_server='' rp_node='' rp_online=unknown
+rp_last_seen='' rp_transport='' rp_user='' rp_account='' rp_target=''
+rp_reachable=unknown rp_probe='' rp_identity_user='' rp_identity_source=''
+rp_identity_port='' rp_self_ip='' rp_cause=''
+
+role=$(otter_role)
+load_tailnet
+
+case $role in
+    server) server_checks ;;
+    client) client_checks ;;
+    *)
+        check_role
+        if [[ $role == unknown ]]; then
+            ck tailnet unknown "not checked: the role is unknown" ''
+            ck tag unknown "not checked: the role is unknown" ''
+        fi
+        ;;
+esac
+
+code=$(exit_code)
+if [[ -n $check ]]; then
+    # A check mode returns that check's own code, so a monitor can watch one
+    # probe without the rest of the machine's state.
+    set +e
+    print_one "$check"
+    rc=$?
+    set -e
+    exit "$rc"
+fi
+
+if ((json)); then
+    print_json
+else
+    print_report
+fi
+exit "$code"

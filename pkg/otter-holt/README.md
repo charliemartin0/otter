@@ -74,6 +74,11 @@ image built before the unit is started; network up before step 4.
   the terminal over.
 - `rebuild` is pairing-neutral: the state lives in the bind directory, so an
   image rebuild and `systemctl restart holt` never re-pair.
+- `otter-status` (the `otter-status` package, pulled in as a dependency) is the
+  one command to answer "is this server working?" with an exit code: kit state
+  and uptime, image build date, paired device, the last five journal errors,
+  disk, and whether an update is available. `doctor` below is the deeper workup
+  of the same machine, including the credentials seam.
 - `doctor` is the local workup: config, agent user, unit state, status marker,
   pairing credential and its device id, the three kit directories, the kit's
   GitHub token (host file and, inside the running container, `gh auth status`),

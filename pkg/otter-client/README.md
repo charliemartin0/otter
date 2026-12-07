@@ -9,6 +9,7 @@ is not there. Design: `docs/design/client-role.md`.
 | Path | What it is |
 | --- | --- |
 | `/usr/bin/otter-client` | `find`, `ssh`, `doctor`, `version` |
+| `/usr/lib/otter/resolve.sh` | **not owned here** — the shared resolver from `otter-status`; `ssh` and `doctor` source it, so the probe and the session cannot disagree |
 | `/etc/ssh/ssh_config.d/50-otter.conf` | The SSH bound for every connection this machine makes: `ConnectTimeout 10`, `ConnectionAttempts 1`, `ServerAliveInterval 15`, `ServerAliveCountMax 3` |
 | `/usr/share/doc/otter-client/README.md` | This file |
 
@@ -24,6 +25,8 @@ server is whatever carries `tag:raft-server` on the tailnet right now.
     otter-client ssh otter -- uptime
     otter-client ssh otter --tty -- sudo otter-holt doctor
     otter-client doctor       # host.conf, the tailnet, the servers, a bounded probe
+    otter-status              # the whole machine, with an exit code for monitoring
+    otter-resolve             # the resolver's answer alone: server, path, identity
 
 `ssh otter` (plain OpenSSH, MagicDNS name) works too, and is bounded by
 `50-otter.conf`.
@@ -70,6 +73,18 @@ password on a machine nobody is watching.
   the tailnet (a v0.1 non-goal).
 - No `otter-holt`, no podman, no agent user, no enabled `sshd`.
 - No discovery service of its own: the tailnet is the inventory.
+
+## The resolver
+
+`find`, `ssh` and `doctor` resolve "where is the server, can I reach it, and as
+whom" through `/usr/lib/otter/resolve.sh`, which `otter-status` ships and which
+`otter-status` and `otter-resolve` use too. There is no second implementation:
+otter#35 was `doctor` probing a different account from the one `ssh` dialled, and
+the class of bug that creates is why the wizard exists in one file.
+
+The probe and the session therefore dial the same transport, the same account and
+the same target. `doctor` also prints the identity the server saw
+(`SSH_CLIENT`), which is the only honest proof of *which* node connected.
 
 `OTTER_CLIENT_STATUS=<file>` makes the CLI read a saved `tailscale status --json`
 document instead of asking tailscaled. It exists so the resolution rules can be
