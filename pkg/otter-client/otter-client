@@ -53,16 +53,31 @@ An otter client finds its server by tailnet identity, never by address.
         OTTER_RAFT_SERVERS_TAG, or tag:raft-server), or the one HOST names.
         No options: the servers, by tag.
 
+  servers [--tag TAG] [--json] [--timeout SECONDS] [--no-ping]
+        List every server the tailnet advertises with that tag: reachable or
+        not, tailnet latency and route, and when an offline one was last seen.
+        Latency is one `tailscale ping` per online server (--no-ping skips it).
+        Exit 0 when one answered, 1 when servers exist and none answered, 2
+        when nothing carries the tag.
+
+  prefer [NAME] [--clear]
+        Show or set this machine's default server: a tag (OTTER_RAFT_SERVERS_TAG)
+        plus this optional name in host.conf. It is a tailnet name, never an
+        address; --clear removes it. No preference plus several online servers
+        makes `ssh` ask (or refuse when it cannot).
+
   join <key> [--name HOST] [--tag TAG] [--timeout SECONDS]
         Consume the single-use key 'otter-raft add-client' printed on the
         server: join the tailnet, assert the node actually carries the client
         tag the key asked for, resolve the server by MagicDNS, and prove the
         path with a no-op SSH. Runs as root. The key is never persisted.
 
-  ssh [HOST] [options] [-- COMMAND...]
-        Open a session on HOST, or on the server that carries the tag when
-        HOST is omitted. COMMAND runs there instead of a shell.
-        --tag TAG             discover by tag instead of by name
+  ssh [--to NAME] [HOST] [options] [-- COMMAND...]
+        Open a session on the server NAME (`--to`), on the server this machine
+        prefers, or on the only server carrying the tag. When several are
+        online and none is preferred, asks which one (a terminal) or refuses
+        with the list (a script). HOST names any tailnet member.
+        --tag TAG             discover by tag instead of the preferred server
         --user, -l USER       ask for USER (Tailscale SSH defaults to root, the account
                               the raft's ssh rule maps to; OpenSSH defaults to ssh's own)
         --transport MODE      auto (default), openssh, or tailscale
@@ -129,18 +144,223 @@ cmd_find() {
         awk -F'\t' '{ printf "%-38s %-8s %-10s %s\n", $1, ($3 == "true" ? "online" : "offline"), ($4 == "true" ? "tailscale" : "openssh"), ($5 == "" ? "-" : $5) }'
 }
 
+# Every server the tailnet advertises, by tag, with the latency this machine
+# measures and when the control plane last saw an offline one. The rows and the
+# ping both come from the shared resolver; this command only formats them, so a
+# health check and this listing cannot disagree about which servers exist.
+cmd_servers() {
+    local tag='' json=0 secs=3 ping=1 pref='' rows reachable rc=0
+    local -a list_args=()
+    while (($#)); do
+        case $1 in
+            --tag) tag=${2:-}; shift 2 || shift ;;
+            --tag=*) tag=${1#*=}; shift ;;
+            --json) json=1; shift ;;
+            --timeout) secs=${2:-}; shift 2 || shift ;;
+            --timeout=*) secs=${1#*=}; shift ;;
+            --no-ping) ping=0; shift ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "servers: unknown argument '$1'" ;;
+        esac
+    done
+    [[ $secs =~ ^[0-9]+$ ]] || die "servers: --timeout wants a number of seconds"
+    # A preference that is not a name is a refusal, not a silent fallback.
+    if pref=$(preferred_server); then :; else pref=''; fi
+
+    ((ping)) || list_args+=(--no-ping)
+    list_args+=(--timeout "$secs")
+    [[ -n $tag ]] && list_args+=(--tag "$tag")
+    rows=$(otter_list_servers "${list_args[@]}") || exit 2
+
+    if ((json)); then
+        printf '%s\n' "$rows" | jq -R -s --arg pref "$pref" '
+            ($pref | sub("\\.$"; "")) as $p
+            | split("\n") | map(select(length > 0)) | map(split("\t"))
+            | map({
+                name: .[0],
+                host: .[1],
+                online: (.[2] == "true"),
+                reachable: (if .[2] != "true" then false elif .[6] != "" then true else false end),
+                latency_ms: (if .[6] == "" then null else (.[6] | tonumber) end),
+                route: (if .[7] == "" then null else .[7] end),
+                last_seen: (if .[5] == "" or (.[5] | startswith("0001-")) then null else (.[5] | sub("\\.[0-9]+Z$"; "Z")) end),
+                tags: ((.[4] // "") | split(",") | map(select(length > 0))),
+                tailscale_ssh: (.[3] == "true"),
+                preferred: ((.[0] == $p) or (.[1] == $p))
+              })'
+    else
+        printf '%-38s %-8s %-11s %-12s %-22s %s\n' HOST STATE SSH LATENCY 'LAST SEEN' PREFERRED
+        printf '%s\n' "$rows" |
+            awk -F'\t' -v p="$pref" '
+                {
+                    if ($3 != "true") lat = "-"
+                    else if ($7 == "") lat = "no answer"
+                    else {
+                        lat = $7 " ms"
+                        if ($8 != "") lat = lat " " $8
+                    }
+                    if ($3 == "true") seen = "now"
+                    else if ($6 == "" || $6 ~ /^0001-/) seen = "-"
+                    else { seen = $6; sub(/\.[0-9]+Z$/, "Z", seen) }
+                    mark = ($1 == p || $2 == p) ? "*" : "-"
+                    printf "%-38s %-8s %-11s %-12s %-22s %s\n", $1, ($3 == "true" ? "online" : "offline"), ($4 == "true" ? "tailscale" : "openssh"), lat, seen, mark
+                }'
+    fi
+
+    # A listing is a health answer too: 1 means the servers exist but none of
+    # them answered, 2 means nothing in the tailnet carries the tag.
+    if ((ping)); then
+        reachable=$(printf '%s\n' "$rows" | awk -F'\t' '$3 == "true" && $7 != ""' | grep -c . || true)
+    else
+        reachable=$(printf '%s\n' "$rows" | awk -F'\t' '$3 == "true"' | grep -c . || true)
+    fi
+    ((reachable > 0)) || rc=1
+    return "$rc"
+}
+
+# Replace or add OTTER_RAFT_PREFERRED_SERVER in the installer-owned record.
+# The edit is atomic and keeps the file's mode and owner: host.conf is policy,
+# and a preference is the one line a person is meant to change.
+write_preference() {
+    local file=$HOST_CONF value=$1 tmp dir
+    [[ -n $file && -e $file ]] ||
+        die "prefer: $HOST_CONF does not exist (this machine was not installed as an otter client)"
+    [[ -w $file ]] ||
+        die "prefer: cannot write $HOST_CONF; run 'sudo $prog prefer ${value:-<name>}'"
+    dir=$(dirname -- "$file")
+    tmp=$(mktemp -p "$dir" .host.conf.XXXXXX) || die "prefer: cannot write beside $file"
+    if [[ -n $value ]]; then
+        if grep -q '^OTTER_RAFT_PREFERRED_SERVER=' "$file"; then
+            sed -E "s|^OTTER_RAFT_PREFERRED_SERVER=.*|OTTER_RAFT_PREFERRED_SERVER=\"$value\"|" \
+                "$file" >"$tmp"
+        else
+            { cat -- "$file"; printf 'OTTER_RAFT_PREFERRED_SERVER="%s"\n' "$value"; } >"$tmp"
+        fi
+    else
+        grep -v '^OTTER_RAFT_PREFERRED_SERVER=' "$file" >"$tmp" || true
+    fi
+    chmod --reference="$file" -- "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+    chown --reference="$file" -- "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$file"
+}
+
+# otter-client prefer [NAME|--clear]: the default server, as a name.
+cmd_prefer() {
+    local name='' clear=0 pref rows row fqdn
+    while (($#)); do
+        case $1 in
+            --clear) clear=1; shift ;;
+            -h | --help) usage; exit 0 ;;
+            -*) die "prefer: unknown option '$1'" ;;
+            *)
+                [[ -z $name ]] || die "prefer takes one name"
+                name=$1
+                shift
+                ;;
+        esac
+    done
+
+    if ((clear)) && [[ -n $name ]]; then
+        die "prefer: --clear takes no name"
+    fi
+    if ((clear)); then
+        write_preference ''
+        info "cleared the preferred server; $(servers_tag) members are chosen by the tailnet again"
+        return 0
+    fi
+    if [[ -z $name ]]; then
+        if pref=$(preferred_server); then
+            info "preferred server: $pref  (tag $(servers_tag))"
+        else
+            info "no preferred server  (tag $(servers_tag))"
+            info "with several servers online, 'otter-client ssh' asks or refuses; use --to <name> for one session"
+        fi
+        return 0
+    fi
+
+    valid_tailnet_name "$name" ||
+        die "prefer: '$name' is not a tailnet name. A server is recorded by MagicDNS name, never by address (the discovery contract)"
+    rows=$(resolve_rows "$name" "$(servers_tag)") ||
+        die "prefer: no server carrying $(servers_tag) matches '$name'. Run '$prog servers' for the list"
+    row=$(printf '%s\n' "$rows" | head -n1)
+    fqdn=$(row_field "$row" 1)
+    [[ -n $fqdn ]] || fqdn=$(row_field "$row" 2)
+    write_preference "$fqdn"
+    info "preferred server: $fqdn  (tag $(servers_tag), a name, never an address)"
+}
+
+# Pick the server `ssh` dials when no name was given. Preference wins, then the
+# only online member, then - with several online - a question at a terminal or a
+# refusal a script can act on. Echoes the chosen row.
+select_server() {
+    local tag=$1 rows=$2 pref chosen online count i answer name
+    pref=$(preferred_server || true)
+    if [[ -n $pref ]]; then
+        chosen=$(printf '%s\n' "$rows" | awk -F'\t' -v p="$pref" '$1 == p || $2 == p { print; exit }')
+        if [[ -n $chosen ]]; then
+            printf '%s' "$chosen"
+            return 0
+        fi
+        [[ $tag != "$(servers_tag)" ]] ||
+            warn "preferred server $pref does not carry $tag; ignoring the preference"
+    fi
+    online=$(printf '%s\n' "$rows" | online_rows || true)
+    count=$(printf '%s\n' "$online" | grep -c . || true)
+    if ((count == 0)); then
+        printf '%s\n' "$rows" | head -n1
+        return 0
+    fi
+    if ((count == 1)); then
+        printf '%s\n' "$online" | head -n1
+        return 0
+    fi
+
+    if [[ ! -t 0 ]]; then
+        printf '%s: %d servers carry %s and none is preferred. Choose one with --to NAME, or record a default: %s prefer NAME\n' \
+            "$prog" "$count" "$tag" "$prog" >&2
+        printf '  Servers: ' >&2
+        printf '%s\n' "$rows" | awk -F'\t' '{ printf "%s%s", (NR > 1 ? ", " : ""), $1 }' >&2
+        printf '\n' >&2
+        exit 2
+    fi
+
+    printf '%d servers carry %s:\n' "$count" "$tag" >&2
+    i=0
+    while IFS=$'\t' read -r name _; do
+        i=$((i + 1))
+        printf '  %d) %s\n' "$i" "$name" >&2
+    done <<<"$online"
+    printf 'Which one? [1-%d or name, default 1]: ' "$count" >&2
+    IFS= read -r answer || answer=''
+    if [[ -z $answer ]]; then
+        printf '%s\n' "$online" | head -n1
+        return 0
+    fi
+    if [[ $answer =~ ^[0-9]+$ ]]; then
+        chosen=$(printf '%s\n' "$online" | sed -n "${answer}p")
+        [[ -n $chosen ]] || die "ssh: no server number $answer"
+        printf '%s' "$chosen"
+        return 0
+    fi
+    chosen=$(printf '%s\n' "$online" | awk -F'\t' -v p="$answer" '$1 == p || $2 == p { print; exit }')
+    [[ -n $chosen ]] || die "ssh: no server named '$answer' carries $tag"
+    printf '%s' "$chosen"
+}
+
 # rp_* are otter_resolve_path's results: the library sets them, so shellcheck
 # cannot see the assignment through the source.
 # shellcheck disable=SC2154
 cmd_ssh() {
-    local name='' tag='' user='' transport=auto timeout=$DEFAULT_CONNECT_TIMEOUT
-    local batch=0 tty=0 log rc
+    local name='' to='' tag='' user='' transport=auto timeout=$DEFAULT_CONNECT_TIMEOUT
+    local batch=0 tty=0 log rc rows chosen
     local -a remote=()
 
     while (($#)); do
         case $1 in
             --name) name=${2:-}; shift 2 || shift ;;
             --name=*) name=${1#*=}; shift ;;
+            --to) to=${2:-}; shift 2 || shift ;;
+            --to=*) to=${1#*=}; shift ;;
             --tag) tag=${2:-}; shift 2 || shift ;;
             --tag=*) tag=${1#*=}; shift ;;
             --user | -l) user=${2:-}; shift 2 || shift ;;
@@ -157,6 +377,29 @@ cmd_ssh() {
             *) name=$1; shift ;;
         esac
     done
+
+    if [[ -n $to ]]; then
+        [[ -z $name ]] || die "ssh: use --to NAME or a host argument, not both"
+        valid_tailnet_name "$to" ||
+            die "ssh: --to wants a tailnet name (MagicDNS or short), never an address"
+        name=$to
+        # --to means "one of the servers", so the tag filter applies; a host
+        # argument stays the old escape hatch to any tailnet member.
+        [[ -n $tag ]] || tag=$(servers_tag)
+    elif [[ -z $name ]]; then
+        # No server named: the preference, the only online member, or a
+        # question when several exist. History here is the v0.1 single-server
+        # path, kept for a one-server raft.
+        if [[ -n $tag ]]; then
+            rows=$(otter_list_servers --tag "$tag" --no-ping) || exit 2
+        else
+            rows=$(otter_list_servers --no-ping) || exit 2
+        fi
+        chosen=$(select_server "${tag:-$(servers_tag)}" "$rows")
+        name=$(row_field "$chosen" 1)
+        [[ -n $name ]] || name=$(row_field "$chosen" 2)
+        tag=''
+    fi
 
     case $transport in
         auto | openssh | tailscale) ;;
@@ -377,20 +620,26 @@ cmd_join() {
     fi
     info "joined $node${ip:+ ($ip)}  tags: $tags"
 
-    local stag rows fqdn short online resolved
+    local stag rows fqdn short online resolved pref chosen
     stag=$(servers_tag)
-    rows=$(printf '%s' "$json" | jq -r --arg t "$stag" '
-        [ (.Peer // {})[] | select((.Tags // []) | index($t)) ]
-        | sort_by([ (if (.Online // false) then 0 else 1 end), (.DNSName // "") ])
-        | .[] | [(.DNSName // "" | sub("\\.$"; "")), (.HostName // ""), ((.Online // false) | tostring)]
-        | @tsv' 2>/dev/null || true)
+    # The same discovery the rest of the client uses: resolve_rows reads the
+    # tailnet this join just produced, so there is no second implementation of
+    # "which members are servers".
+    if ! rows=$(resolve_rows '' "$stag" 2>/dev/null); then rows=''; fi
     [[ -n $rows ]] ||
         die "joined the tailnet, but no machine carries $stag: the server has not joined yet, or its own key lacked that tag (docs/raft.md)"
-    fqdn=$(printf '%s\n' "$rows" | sed -n '1p' | cut -f1)
-    short=$(printf '%s\n' "$rows" | sed -n '1p' | cut -f2)
-    online=$(printf '%s\n' "$rows" | sed -n '1p' | cut -f3)
+    rows=$(printf '%s\n' "$rows" | awk -F'\t' '{ print ($3 == "true" ? 0 : 1) "\t" $0 }' | sort -k1,1n | cut -f2-)
+    pref=$(preferred_server || true)
+    chosen=''
+    if [[ -n $pref ]]; then
+        chosen=$(printf '%s\n' "$rows" | awk -F'\t' -v p="$pref" '$1 == p || $2 == p { print; exit }')
+    fi
+    [[ -n $chosen ]] || chosen=$(printf '%s\n' "$rows" | head -n1)
+    fqdn=$(row_field "$chosen" 1)
+    short=$(row_field "$chosen" 2)
+    online=$(row_field "$chosen" 3)
     [[ $online == true ]] ||
-        die "the only server carrying $stag is offline ($fqdn): the client is on the tailnet; start the server, then 'otter-client find'"
+        die "the server carrying $stag is offline ($fqdn): the client is on the tailnet; start the server, then 'otter-client find'"
 
     resolved=$(getent ahostsv4 "$fqdn" 2>/dev/null | awk 'NR==1 { print $1 }' || true)
     [[ -n $resolved ]] ||
@@ -433,9 +682,18 @@ cmd_join() {
 
 # shellcheck disable=SC2154  # rp_* come from otter_resolve_path in the library
 cmd_doctor() {
-    local tag state self err rr=0
+    local tag state self err rr=0 contract_bad=0 pref raw
 
     tag=$(servers_tag)
+    raw=$(host_conf OTTER_RAFT_PREFERRED_SERVER)
+    if [[ -z $raw ]]; then
+        pref='none'
+    elif valid_tailnet_name "$raw"; then
+        pref=$raw
+    else
+        pref="invalid ($raw is an address, not a name)"
+        contract_bad=1
+    fi
     info "otter client on $(hostname 2>/dev/null || uname -n)"
     info ""
     info "host.conf     $HOST_CONF"
@@ -448,6 +706,8 @@ cmd_doctor() {
         printf '  %-22s %s\n' tailnet-name "${tname:-?}"
         printf '  %-22s %s\n' joined "${joined:-?}"
         printf '  %-22s %s\n' servers-tag "$tag"
+        printf '  %-22s %s\n' preferred "$pref"
+        printf '  %-22s %s\n' discovery "tag plus optional name; never an address"
     else
         printf '  %s\n' "missing (this machine was not installed as an otter client)"
     fi
@@ -519,6 +779,12 @@ cmd_doctor() {
     info "          this machine and not over the tailnet. From any machine with a"
     info "          browser, open Capy and pick that device. This console's job is the"
     info "          reachability above; pairing it is a human's (#7, credentials #8)."
+    if ((contract_bad)); then
+        info ""
+        info "host.conf violates the discovery contract: a server is a tag plus an"
+        info "optional name, never an address. Fix it with '$prog prefer <name>'."
+        return 1
+    fi
     ((rr == 0)) && return 0
     return 1
 }
@@ -528,6 +794,8 @@ main() {
     (($#)) && shift
     case $cmd in
         find) cmd_find "$@" ;;
+        servers) cmd_servers "$@" ;;
+        prefer) cmd_prefer "$@" ;;
         join) cmd_join "$@" ;;
         ssh) cmd_ssh "$@" ;;
         doctor) cmd_doctor ;;
