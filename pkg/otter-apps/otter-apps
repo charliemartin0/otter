@@ -151,14 +151,21 @@ cmd_status() {
     # and silence when the channel cannot be reached: a laptop offline is not a
     # problem to report.
     local -a updates=()
+    local -A available=()
     for item in "${ITEMS[@]}"; do
-        item_update_pending "$item" && updates+=("$item")
+        if item_update_pending "$item"; then
+            updates+=("$item")
+            # RESOLVED_VERSION is one global per resolution; the next item's
+            # channel would overwrite it before this line printed (found on the
+            # client VM: Capy reported Helium's version).
+            available[$item]=$RESOLVED_VERSION
+        fi
     done
     if ((${#updates[@]})); then
         step "Newer releases"
         for item in "${updates[@]}"; do
             printf '  %-14s %s installed, %s on the channel\n' \
-                "$item" "$(cat -- "$(appimage_version_file "$item")" 2>/dev/null)" "$RESOLVED_VERSION"
+                "$item" "$(cat -- "$(appimage_version_file "$item")" 2>/dev/null)" "${available[$item]}"
         done
         say ""
         say "  The app updates itself; '$prog install ${updates[*]}' replaces the file here."
