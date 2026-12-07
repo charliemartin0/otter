@@ -1,0 +1,55 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-first-boot
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter first boot: pair this machine with Capy, then install the essentials'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# bash and jq are what the two scripts are made of. qrencode draws the pairing
+# link as a QR: the code has to be reachable with a phone, and a URL in text
+# alone means typing 55 characters at a console. util-linux is `flock` and
+# `mkfifo`.
+#
+# otter-holt and otter-apps are optdepends, not depends. otter-holt owns the
+# container run otter-pair drives (uid mapping, kit state paths, image name),
+# and otter-apps is the picker step; both are installed by the installer on the
+# same machine and neither can be a build dependency, because scripts/build-repo.sh
+# builds packages in name order against the host's pacman, which has no [otter]
+# repo. Each command says in words what is missing instead.
+depends=('bash' 'jq' 'qrencode' 'util-linux')
+optdepends=(
+    'otter-holt: the container run otter-pair drives (sudo otter-holt pair-run)'
+    'otter-apps: the app picker step (sudo otter-apps install --bundle essentials --yes)'
+)
+
+# No backup=(): the wizard keeps its stamps under /var/lib/otter/first-boot and
+# owns nothing else; /etc/otter/holt.conf belongs to otter-holt.
+
+# The wizard's UI is proven against stub commands in a temporary PATH: the
+# transcript parse, the QR and text block, a fresh code after an expiry, the
+# confirmation keystroke, a refusal, and the idempotence of both steps. The real
+# pairing is proven in a VM (reports/AGEN-S2.md); it needs a human approval in
+# the Capy app and cannot be a build step.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-pair" "$pkgdir/usr/bin/otter-pair"
+    install -Dm0755 "$startdir/otter-first-boot" "$pkgdir/usr/bin/otter-first-boot"
+
+    install -Dm0644 "$startdir/files/otter-first-boot.service" \
+        "$pkgdir/usr/lib/systemd/system/otter-first-boot.service"
+    install -Dm0644 "$startdir/files/otter-first-boot-serial.service" \
+        "$pkgdir/usr/lib/systemd/system/otter-first-boot-serial.service"
+
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-first-boot/README.md"
+
+    # The one class of bug a first boot cannot show you: a syntax error after
+    # the machine is installed and the person is standing at the console.
+    bash -n "$pkgdir/usr/bin/otter-pair"
+    bash -n "$pkgdir/usr/bin/otter-first-boot"
+}

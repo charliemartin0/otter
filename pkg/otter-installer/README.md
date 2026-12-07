@@ -104,15 +104,22 @@ tailnet whose policy does not grant it.
    admin account at uid ≥ 1001 — the constraint that the agent user exists
    *first*;
 2. `/var/lib/otter/kits/kit-1/{home,src,credentials}`, `1000:1000`;
-3. `otter-holt` from `[otter]` (the target's own copy of the baked repo);
+3. `otter-holt`, `otter-raft` and `otter-first-boot` from `[otter]` (the
+   target's own copy of the baked repo);
 4. the kit image, built after the tailnet is up. The live environment builds it
    as the same uid 1000 with the target's agent home and `/var/lib/otter`
    bind-mounted at the paths the package uses, so the image storage and the
    image land in the target owned `1000:1000`;
-5. `holt.service` enabled (not started: it starts at first boot);
-6. pairing offered in the console TTY — `otter-holt pair`, with a human and a
-   browser. Declining prints the one command to run later and holt parks itself
-   (`pairing-needed`) instead of crash-looping;
+5. `holt.service` enabled (not started: it starts at first boot), and
+   `otter-first-boot.service` / `otter-first-boot-serial.service` enabled, so
+   the first boot of the installed machine is the wizard;
+6. **nothing.** Pairing used to be offered here; it is not any more. The
+   installed machine pairs at its first boot (`otter-pair`: a QR, the link and
+   the code, a fresh code on expiry, one line at the end), where the network is
+   up and a failed approval costs nothing. The install ends on a screen that
+   says that and stops. Whatever happens next - a skip, an approval that never
+   lands - leaves a machine that boots, answers ssh and parks `holt.service` at
+   `pairing-needed` with `sudo otter-pair` in the motd;
 7. `/etc/otter/host.conf`.
 
 The installer never edits `pkg/otter-holt/`. If the seam is wrong, that is a

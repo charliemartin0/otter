@@ -1,0 +1,29 @@
+[Unit]
+Description=Otter first boot on the serial console
+Documentation=file:///usr/share/doc/otter-first-boot/README.md
+After=network-online.target tailscaled.service holt.service
+Wants=network-online.target
+Before=serial-getty@ttyS0.service
+ConditionPathExists=!/var/lib/otter/first-boot/done
+ConditionPathExists=/dev/ttyS0
+
+[Service]
+Type=oneshot
+# Only when the kernel was told this machine logs on a serial line. Without it,
+# a machine that has a ttyS0 device and no cable would hold the wizard on a
+# console nobody is watching (a read on that port never returns), and the wizard
+# on tty1 would step aside for it. The installer's boot entry carries
+# `console=ttyS0,115200n8`, which is what this matches. ExecCondition is a
+# [Service] directive, not a [Unit] one.
+ExecCondition=/bin/sh -c "grep -q 'console=ttyS0' /proc/cmdline"
+ExecStart=/usr/bin/otter-first-boot --console ttyS0
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/ttyS0
+TTYReset=yes
+TTYVHangup=no
+TTYVTDisallocate=no
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=getty.target

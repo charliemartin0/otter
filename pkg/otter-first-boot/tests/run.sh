@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# otter-first-boot: the offline tests.
+#
+# No root, no podman, no network and no Capy: `otter-holt`, `systemctl`,
+# `tailscale`, `otter-apps` and `otter-pair` are stubs in a temporary PATH, and
+# the pairing transcripts are canned files. What that proves is the part a VM
+# run cannot repeat on every build:
+#
+#   - the panel parse, the QR and the text block (URL and code, once);
+#   - a fresh code after an expiry, and the same code never offered twice;
+#   - dock's inline Yes/No replaced by a prompt whose default is Yes, and the
+#     one keystroke that answers dock;
+#   - a refusal saving nothing;
+#   - an already-paired machine doing nothing;
+#   - the wizard's order, its stamps, and a second run doing nothing.
+#
+# The real pairing needs a human approval in the Capy app; that is a VM run and
+# the evidence is in reports/AGEN-S2.md. PKGBUILD's check() runs this, so a
+# transcript the parser cannot read fails the ISO build.
+set -uo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+pair=$here/otter-pair
+wizard=$here/otter-first-boot
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+pass=0
+fail=0
+
+ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$*"; }
+no() {
+    fail=$((fail + 1))
+    printf '  FAIL %s\n' "$*"
+    if [[ -r $work/last.out ]]; then sed 's/^/       | /' "$work/last.out"; fi
+}
+
+check() {
+    local what=$1
+    shift
+    if "$@"; then ok "$what"; else no "$what"; fi
+}
+
+ncheck() {
+    local what=$1
+    shift
+    if "$@"; then no "$what (it succeeded)"; else ok "$what"; fi
+}
+
+contains() { grep -qF -- "$2" "$1" 2>/dev/null; }
+bare_pair() { grep -qE '^otter-pair( --yes)?$' "$1" 2>/dev/null; }
+not_contains() { ! grep -qF -- "$2" "$1" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------
+# The machine the stubs believe in
+
+export STUB_DIR=$work/stub
+export STUB_CALLS=$work/calls
+mkdir -p "$STUB_DIR" "$work/bin"
+
+reset_machine() {
+    rm -rf -- "$STUB_DIR" "$work/run" "$work/kit" "$work/state"
+    mkdir -p "$STUB_DIR" "$work/bin"
+    : >"$STUB_CALLS"
+    printf 'active\n' >"$STUB_DIR/kit"
+    printf '{"Self":{"DNSName":"otter-1.tail9fa2.ts.net."}}\n' >"$STUB_DIR/ts.json"
+    : >"$STUB_DIR/keys"
+    printf '0\n' >"$STUB_DIR/attempt"
+}
+
+# The pair container: replays $STUB_DIR/scenario.<n> line by line.
+#
+#   sleep:SEC   wait
+#   read:       wait for one byte on stdin (the answer to dock's Yes/No) and
+#               record it
+#   writecred:  what dock does when the pairing is saved
+#   anything    printed with \033-style escapes interpreted
+cat >"$work/bin/otter-holt" <<'STUB'
+#!/usr/bin/env bash
+case ${1:-} in
+    --help)
+        printf 'usage: otter-holt <verb>\n\n  run       unit ExecStart\n  pair-run  the pair container\n'
+        exit 0
+        ;;
+    pair-run)
+        if [[ ${2:-} == --stop ]]; then printf 'stop\n' >>"$STUB_CALLS"; exit 0; fi
+        printf 'pair-run\n' >>"$STUB_CALLS"
+        n=$(cat "$STUB_DIR/attempt"); n=$((n + 1)); printf '%s\n' "$n" >"$STUB_DIR/attempt"
+        scenario=$STUB_DIR/scenario.$n
+        [[ -r $scenario ]] || { printf 'stub: no scenario.%s\n' "$n" >&2; exit 1; }
+        # The scenario on fd 3, so `read:` can read the keystroke from stdin,
+        # which is the pipe pair-run was started on.
+        exec 3<"$scenario"
+        while IFS= read -r line <&3; do
+            case $line in
+                sleep:*) sleep "${line#sleep:}" ;;
+                read:*)
+                    IFS= read -rn1 -t 15 c || c=timeout
+                    printf 'key=%s\n' "$c" >>"$STUB_DIR/keys"
+                    ;;
+                writecred:*)
+                    install -d -m 0700 -- "$OTTER_HOLT_STATE/dock"
+                    printf '{"version":1,"deviceId":"device_01TESTCARD","orgId":"org_test","token":"tok"}\n' \
+                        >"$OTTER_HOLT_STATE/dock/credential.json"
+                    ;;
+                *) printf '%b\n' "$line" ;;
+            esac
+        done
+        exec 3<&-
+        exit "${STUB_EXIT:-0}"
+        ;;
+    *) exit 2 ;;
+esac
+STUB
+
+cat >"$work/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"$STUB_CALLS"
+case ${1:-} in
+    is-active) cat "$STUB_DIR/kit" ;;
+    start) : ;;
+    *) : ;;
+esac
+exit 0
+STUB
+
+cat >"$work/bin/tailscale" <<'STUB'
+#!/usr/bin/env bash
+case ${1:-} in
+    status) cat "$STUB_DIR/ts.json" ;;
+    *) : ;;
+esac
+exit 0
+STUB
+
+cat >"$work/bin/otter-apps" <<'STUB'
+#!/usr/bin/env bash
+printf 'otter-apps %s\n' "$*" >>"$STUB_CALLS"
+printf 'stub otter-apps: %s\n' "$*"
+exit "${APPS_EXIT:-0}"
+STUB
+
+cat >"$work/bin/otter-pair" <<'STUB'
+#!/usr/bin/env bash
+printf 'otter-pair %s\n' "$*" >>"$STUB_CALLS"
+case ${1:-} in
+    --status) printf 'paired as otter-1 (device_01TESTCARD) · kit running · reachable at otter-1.tail9fa2.ts.net\n' ;;
+    *)
+        if [[ ${PAIR_EXIT:-0} == 0 ]]; then
+            install -d -m 0700 -- "$OTTER_HOLT_STATE/dock"
+            printf '{"version":1,"deviceId":"device_01TESTCARD"}\n' >"$OTTER_HOLT_STATE/dock/credential.json"
+        fi
+        exit "${PAIR_EXIT:-0}"
+        ;;
+esac
+STUB
+
+chmod +x "$work/bin/"*
+
+export PATH=$work/bin:$PATH
+export OTTER_PAIR_ASSUME_ROOT=1
+export OTTER_FIRST_BOOT_ASSUME_ROOT=1
+export OTTER_PAIR_RUN_DIR=$work/run
+export OTTER_FIRST_BOOT_STATE=$work/state
+export OTTER_HOLT_STATE=$work/kit
+export OTTER_PAIR_CONF=$work/no-such-holt.conf
+export OTTER_FIRST_BOOT_CONF=$work/no-such-holt.conf
+
+run_pair() { OTTER_PAIR_ATTEMPTS=${1:-3} "$pair" "${@:2}" >"$work/last.out" 2>&1; }
+run_wizard() { "$wizard" "$@" >"$work/last.out" 2>&1; }
+# Interactive: a pty for /dev/tty, so the prompt otter-pair asks is the real one.
+run_tty() {
+    local input=$1
+    shift
+    # script -e: the exit status is the child's, not script's own.
+    printf '%s' "$input" | script -q -e -c "$(printf '%q ' "$@")" /dev/null >"$work/last.out" 2>&1
+}
+
+# ---------------------------------------------------------------------------
+# A transcript shaped like dock's: the panel, then the confirmation, then the
+# save. QBLH-TWVF is a real code from a probe run (2026-12-07), escapes and all.
+panel() {
+    local code=$1
+    cat <<EOF
+\\033[90m│\\033[39m  \\033[2mScan the code, or open\\033[22m                                \\033[90m│\\033[39m
+\\033[90m│\\033[39m  \\033[1m\\033[36mhttps://capy.ai/settings/devices/link#code=${code}\\033[39m\\033[22m  \\033[90m│\\033[39m
+\\033[90m│\\033[39m  \\033[2mCode\\033[22m  \\033[1m\\033[36m${code}\\033[39m\\033[22m
+\\033[35m◒\\033[39m  Waiting for approval
+EOF
+}
+
+reset_machine
+panel AAAA-BBBB >"$STUB_DIR/scenario.1"
+cat >>"$STUB_DIR/scenario.1" <<EOF
+\\033[2mDevice device_01TESTCARD. Continue only if you approved this code yourself.\\033[22m
+\\033[36m│\\033[39m  \\033[2m○\\033[22m \\033[2mYes\\033[22m \\033[2m/\\033[22m \\033[32m●\\033[39m No
+read:
+writecred:
+\\033[32m◇\\033[39m  Paired \\033[2m· token saved in ~/.capy/dock, readable only by you\\033[22m
+sleep:1
+EOF
+check "a code is drawn: URL and code in text" run_pair 1 --yes
+check "the QR is drawn too (block glyphs)" contains "$work/last.out" "█"
+check "the URL reaches the terminal" contains "$work/last.out" "https://capy.ai/settings/devices/link#code=AAAA-BBBB"
+check "the code is printed on its own line" contains "$work/last.out" "Code  AAAA-BBBB"
+check "one keystroke answered dock, and it was y" grep -qx 'key=y' "$STUB_DIR/keys"
+check "the kit was started" contains "$STUB_CALLS" "systemctl start holt.service"
+check "the pair container was stopped" contains "$STUB_CALLS" "stop"
+check "the success line carries id, kit state and tailnet name" \
+    grep -qE '^  paired as [a-z0-9.-]+ \(device_01TESTCARD\) · kit running · reachable at otter-1\.tail9fa2\.ts\.net$' "$work/last.out"
+
+# ---------------------------------------------------------------------------
+# An expired code is replaced by a fresh one, and only then paired.
+reset_machine
+panel AAAA-AAAA >"$STUB_DIR/scenario.1"
+printf '\\033[31m■\\033[39m  Pairing expired. Run capy dock again for a fresh code.\n' >>"$STUB_DIR/scenario.1"
+panel CCCC-DDDD >"$STUB_DIR/scenario.2"
+cat >>"$STUB_DIR/scenario.2" <<EOF
+Continue only if you approved this code yourself.
+read:
+writecred:
+Paired · token saved in ~/.capy/dock
+sleep:1
+EOF
+check "an expiry retries and pairs on the second code" run_pair 3 --yes
+check "the first code was printed" contains "$work/last.out" "AAAA-AAAA"
+check "the second code is a different one" contains "$work/last.out" "CCCC-DDDD"
+check "it says it is asking again" contains "$work/last.out" "fresh code (attempt 2 of 3)"
+
+# ---------------------------------------------------------------------------
+# Every attempt expiring is a failure with the one command to run later.
+reset_machine
+for i in 1 2 3; do
+    panel "E0E0-000$i" >"$STUB_DIR/scenario.$i"
+    printf 'Pairing expired. Run capy dock again for a fresh code.\n' >>"$STUB_DIR/scenario.$i"
+done
+ncheck "three expired codes is a failure" run_pair 3 --yes
+check "the failure names the number of codes" contains "$work/last.out" "3 codes expired without an approval"
+check "the failure names the command" contains "$work/last.out" "sudo otter-pair"
+ncheck "nothing was paired" test -e "$OTTER_HOLT_STATE/dock/credential.json"
+
+# ---------------------------------------------------------------------------
+# A refusal at the prompt saves nothing and says so.
+reset_machine
+panel GGGG-HHHH >"$STUB_DIR/scenario.1"
+cat >>"$STUB_DIR/scenario.1" <<EOF
+Continue only if you approved this code yourself.
+read:
+Pairing declined; nothing was saved. Device device_01TESTCARD stays listed.
+EOF
+if run_tty $'n\n' "$pair"; then
+    no "an answered No is a failure"
+else
+    ok "an answered No is a failure"
+fi
+check "the prompt has Yes as its default" contains "$work/last.out" "Accept it here and save the pairing? [Y/n]"
+check "the refusal reached dock as n" grep -qx 'key=n' "$STUB_DIR/keys"
+check "the refusal is reported in words" contains "$work/last.out" "nothing was saved"
+ncheck "a refusal wrote no credential" test -e "$OTTER_HOLT_STATE/dock/credential.json"
+
+# ---------------------------------------------------------------------------
+# An already-paired machine does nothing at all.
+reset_machine
+install -d -m 0700 -- "$OTTER_HOLT_STATE/dock"
+printf '{"version":1,"deviceId":"device_01ALREADY"}\n' >"$OTTER_HOLT_STATE/dock/credential.json"
+check "a paired machine exits 0" run_pair 1
+check "it says so" contains "$work/last.out" "already paired"
+check "it never started a pair container" not_contains "$STUB_CALLS" "pair-run"
+check "--status prints the one line" run_pair 1 --status
+check "--status names the stored device" contains "$work/last.out" "device_01ALREADY"
+
+# ---------------------------------------------------------------------------
+# The wizard: pairing, then the picker, then stamps.
+reset_machine
+check "the wizard runs both steps" run_wizard --yes
+check "pairing ran" bare_pair "$STUB_CALLS"
+check "the picker got the documented one line" \
+    contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+check "the pairing step is stamped" test -e "$work/state/steps/pairing"
+check "the apps step is stamped" test -e "$work/state/steps/apps"
+check "the wizard is done" test -e "$work/state/done"
+check "pairing came before the picker" \
+    test "$(grep -nE '^otter-pair( --yes)?$' "$STUB_CALLS" | cut -d: -f1)" -lt "$(grep -n 'otter-apps install' "$STUB_CALLS" | cut -d: -f1)"
+
+: >"$STUB_CALLS"
+check "a second run is a no-op" run_wizard --yes
+ncheck "and does not pair again" bare_pair "$STUB_CALLS"
+check "and does not install again" not_contains "$STUB_CALLS" "otter-apps install"
+
+# --redo offers a finished step again, and only that step.
+: >"$STUB_CALLS"
+check "--redo offers the picker again" run_wizard --yes --redo --step apps
+check "which installs again" contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+ncheck "--redo on the picker alone does not pair" bare_pair "$STUB_CALLS"
+
+# ---------------------------------------------------------------------------
+# A failed pairing leaves the machine usable, offered again next boot.
+reset_machine
+PAIR_EXIT=1 run_wizard --yes >"$work/last.out" 2>&1
+ncheck "a failed pairing fails the wizard" test $? -eq 0
+check "the recovery line is printed" contains "$work/last.out" "sudo otter-pair"
+check "the picker still ran" contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+ncheck "the pairing step is not stamped" test -e "$work/state/steps/pairing"
+ncheck "so the wizard runs again next boot" test -e "$work/state/done"
+
+# ---------------------------------------------------------------------------
+# An explicit skip is a decision: no nagging, and the picker still runs.
+reset_machine
+mkdir -p "$work/state/steps"
+: >"$work/state/steps/pairing.skipped"
+check "a skipped pairing does not stop the wizard" run_wizard --yes
+check "the picker ran" contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+check "and the wizard finished" test -e "$work/state/done"
+check "the skip is mentioned" contains "$work/last.out" "skipped earlier"
+
+# ---------------------------------------------------------------------------
+# otter-apps missing is a clean skip, not a broken boot.
+reset_machine
+mv "$work/bin/otter-apps" "$work/otter-apps.off"
+check "a machine without otter-apps still finishes" run_wizard --yes --step apps
+check "which is said out loud" contains "$work/last.out" "otter-apps is not installed"
+check "and stamped so it is not offered every boot" test -e "$work/state/steps/apps"
+mv "$work/otter-apps.off" "$work/bin/otter-apps"
+
+# ---------------------------------------------------------------------------
+printf '\n%s passed, %s failed\n' "$pass" "$fail"
+((fail == 0))

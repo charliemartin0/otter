@@ -232,14 +232,24 @@ join_tailnet() {
 # The server role: steps 1-7 of pkg/otter-holt/README.md, in its order.
 
 server_install_holt() {
+    # otter-apps is here for the first-boot wizard's second step, not as a
+    # role tool: the picker is what otter-first-boot calls once the kit is
+    # paired, and a machine without it would have nothing to offer. It is not a
+    # dependency of otter-first-boot's PKGBUILD because scripts/build-repo.sh
+    # builds packages in name order against a host pacman with no [otter] repo,
+    # and an [otter] dependency there fails the build.
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-holt otter-raft
-pacman -Q otter-holt otter-raft
+pacman -S --noconfirm --needed otter-holt otter-raft otter-first-boot otter-apps
+pacman -Q otter-holt otter-raft otter-first-boot otter-apps
 EOF
+    [[ -x $TARGET/usr/bin/otter-apps ]] ||
+        die "otter-apps is not executable in the target: the first boot would have no picker to offer"
     [[ -x $TARGET/usr/bin/otter-raft ]] ||
         die "otter-raft is not executable in the target: the server could not mint a client's join key"
-    info "step 3/7: otter-holt and otter-raft installed into the target from [otter]"
+    [[ -x $TARGET/usr/bin/otter-pair ]] ||
+        die "otter-pair is not executable in the target: the machine would boot with no way to pair it"
+    info "step 3/7: otter-holt, otter-raft, otter-first-boot and otter-apps installed into the target from [otter]"
 }
 
 # Step 4: build the kit image as the agent user, with the target's agent home
@@ -311,36 +321,32 @@ $(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DI
 }
 
 server_enable_holt() {
-    in_target_sh 'systemctl enable holt.service'
+    in_target_sh 'systemctl enable holt.service otter-first-boot.service otter-first-boot-serial.service'
     [[ -L $TARGET/etc/systemd/system/multi-user.target.wants/holt.service ]] ||
         die "holt.service is not enabled in the target (multi-user.target.wants is missing)"
+    [[ -L $TARGET/etc/systemd/system/getty.target.wants/otter-first-boot.service ]] ||
+        die "otter-first-boot.service is not enabled: nothing would offer pairing at the first boot"
     info "step 5/7: holt.service enabled (it starts at boot and parks itself until the kit is paired)"
+    info "          otter-first-boot enabled: the first boot pairs at the console, then offers the apps"
 }
 
-server_offer_pair() {
-    SERVER_PAIRED=no
-    if ask_yn "Pair this server's kit with Capy now? It needs a browser and a person to approve the code" n; then
-        if (cd / && otter-holt pair); then
-            info "step 6/7: kit paired; holt takes over at first boot"
-            SERVER_PAIRED=yes
-        else
-            warn "pairing did not finish; the kit stays unpaired"
-        fi
-    fi
-    if [[ $SERVER_PAIRED != yes ]]; then
-        say ""
-        info "step 6/7: not paired. On this machine, once you are logged in:"
-        info "    sudo otter-holt pair"
-        info "holt parks itself (systemctl status holt: inactive) until then and consumes no restart budget."
-    fi
-}
-
+# Step 6 is no longer the installer's.
+#
+# Pairing used to be offered at the end of the install. The v0.1 acceptance run
+# proved that is the worst place for it: a failure costs the install, and
+# `capy dock` holds the tty in raw mode, so the installer could not take its
+# console back afterwards - that run had to pair by hand. The installed machine
+# now pairs at its first boot, where the network is up, the machine already
+# boots, and a failed approval costs nothing: otter-first-boot runs otter-pair
+# (QR, link and code, a fresh code on expiry, one success line) and then the app
+# picker. Nothing is offered here, and nothing here can fail.
 server_motd() {
     install -d -m 0755 "$TARGET/etc"
     cat >"$TARGET/etc/motd" <<EOF
 Otter server - role: server, tailnet name: $TS_NAME, tag: $(role_tag "$ROLE")
 
-  pairing   $( [[ $SERVER_PAIRED == yes ]] && echo "done; the kit starts with holt.service" || echo "sudo otter-holt pair" )
+  pairing   sudo otter-pair        (the kit is parked at pairing-needed until then)
+  wizard    sudo otter-first-boot --redo   (pairing, then the app picker)
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf
