@@ -20,10 +20,27 @@ mkdir -p "$stub"
 cat >"$stub/tailscale" <<'EOF'
 #!/usr/bin/env bash
 # What it was asked to dial, for the one check that compares the probe with the
-# command. The policy test needs it whether the call succeeds or is refused.
+# command. Every call is logged, including `up`: the join test asserts that the
+# key reaches tailscaled as a file, never in argv.
 if [[ -n ${STUB_TAILSCALE_LOG:-} ]]; then
     printf '%s\n' "$*" >>"$STUB_TAILSCALE_LOG"
 fi
+case ${1:-} in
+    status)
+        if [[ ${2:-} == --json && -n ${STUB_JOIN_STATUS:-} ]]; then
+            cat "$STUB_JOIN_STATUS"
+            exit 0
+        fi
+        ;;
+    up)
+        if [[ -n ${STUB_UP_MESSAGE:-} ]]; then
+            printf '%s\n' "$STUB_UP_MESSAGE" >&2
+            exit "${STUB_UP_RC:-1}"
+        fi
+        printf 'Success.\n'
+        exit 0
+        ;;
+esac
 if [[ -n ${STUB_TAILSCALE_MESSAGE:-} ]]; then
     printf '%s\n' "$STUB_TAILSCALE_MESSAGE" >&2
     exit "${STUB_TAILSCALE_RC:-1}"
@@ -48,7 +65,21 @@ done
 printf 'ssh %s\n' "$*"
 exit "${STUB_SSH_RC:-0}"
 EOF
-chmod 0755 "$stub/tailscale" "$stub/ssh"
+# MagicDNS, without a resolver: the join test maps one name to one address.
+cat >"$stub/getent" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${1:-} == ahostsv4 && -n ${STUB_GETENT_MAP:-} ]]; then
+    while read -r name ip; do
+        if [[ $2 == "$name" ]]; then
+            printf '%s STREAM %s\n' "$ip" "$name"
+            exit 0
+        fi
+    done <"$STUB_GETENT_MAP"
+    exit 2
+fi
+exec /usr/bin/getent "$@"
+EOF
+chmod 0755 "$stub/tailscale" "$stub/ssh" "$stub/getent"
 
 export PATH=$stub:$PATH
 export OTTER_CLIENT_STATUS=$here/status.json
@@ -196,6 +227,166 @@ out=$(OTTER_CLIENT_STATUS=/dev/null "$cli" find 2>&1)
 rc=$?
 expect_eq "find on an empty tailnet: exit 2" 2 "$rc"
 expect_in "find on an empty tailnet: says so" "none: is any machine on the tailnet" "$out"
+
+
+# --- join: consume a server-minted key, assert the tag, prove the path -----
+# The join asks tailscaled directly, so these tests stop using the saved
+# document above and let the stub answer `tailscale status --json`.
+unset OTTER_CLIENT_STATUS
+
+cat >"$stub/join-status.json" <<'EOF'
+{
+  "BackendState": "Running",
+  "Self": {
+    "DNSName": "otter-client.tailnet-abc.ts.net.",
+    "TailscaleIPs": ["100.102.1.61"],
+    "Tags": ["tag:raft-client"],
+    "Online": true
+  },
+  "Peer": {
+    "nodekey:server": {
+      "DNSName": "otter.tailnet-abc.ts.net.",
+      "HostName": "otter",
+      "Online": true,
+      "Tags": ["tag:raft-server"],
+      "TailscaleIPs": ["100.76.229.51"]
+    }
+  }
+}
+EOF
+printf 'otter.tailnet-abc.ts.net 100.76.229.51\n' >"$stub/getent.map"
+sed 's/OTTER_TAILSCALE_JOINED="yes"/OTTER_TAILSCALE_JOINED="no"/' \
+    "$here/host.conf" >"$stub/host.conf"
+
+join_log=$stub/ts-join.log
+join_key=tskey-auth-TESTJOINKEY
+: >"$join_log"
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_TAILSCALE_LOG=$join_log \
+    STUB_JOIN_STATUS=$stub/join-status.json STUB_GETENT_MAP=$stub/getent.map \
+    STUB_SSH_RC=0 "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: exit 0" 0 "$rc"
+expect_in "join: names the node and the tag it really carries" \
+    "joined otter-client.tailnet-abc.ts.net (100.102.1.61)  tags: tag:raft-client" "$out"
+expect_in "join: resolves the server by MagicDNS" \
+    "server: otter.tailnet-abc.ts.net -> 100.76.229.51" "$out"
+expect_in "join: proves the path as root over the tailnet" \
+    "path: ssh root@otter.tailnet-abc.ts.net (tailnet 100.76.229.51) answered a no-op" "$out"
+expect_missing "join: never echoes the key" "$join_key" "$out"
+expect_missing "join: the key never reaches tailscale's argv" "$join_key" "$(cat "$join_log")"
+expect_in "join: hands tailscaled a file, not the key" "--auth-key=file:" "$(cat "$join_log")"
+expect_in "join: clears stale settings" "--reset" "$(cat "$join_log")"
+expect_in "join: records the join in host.conf for doctor" \
+    'OTTER_TAILSCALE_JOINED="yes"' "$(cat "$stub/host.conf")"
+expect_missing "join: writes the key nowhere" "$join_key" \
+    "$(find "$stub" -type f -maxdepth 1 -name 'auth-key' -exec cat {} + 2>/dev/null)"
+
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_TAILSCALE_LOG=$join_log \
+    STUB_JOIN_STATUS=$stub/join-status.json STUB_GETENT_MAP=$stub/getent.map \
+    STUB_SSH_RC=0 "$cli" join "$join_key" --name my-client 2>&1)
+expect_in "join: --name becomes tailscale's hostname" "--hostname=my-client" "$(cat "$join_log")"
+
+# --- join: every failure names its real cause ------------------------------
+out=$(STUB_UP_RC=1 STUB_UP_MESSAGE="backend error: invalid key: API key kABC123DEF not valid" \
+    "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: a spent key exits non-zero" 1 "$rc"
+expect_in "join: says a single-use key is consumed" "consumed by the first join" "$out"
+expect_missing "join: masks the key identifier Tailscale prints" "kABC123DEF" "$out"
+
+out=$(STUB_UP_RC=1 STUB_UP_MESSAGE="backend error: invalid key: API key kABC123DEF expired" \
+    "$cli" join "$join_key" 2>&1)
+expect_in "join: an expired key says expired" "expired" "$out"
+expect_missing "join: an expired key's identifier is masked" "kABC123DEF" "$out"
+
+cat >"$stub/join-wrong-tag.json" <<'EOF'
+{
+  "BackendState": "Running",
+  "Self": {
+    "DNSName": "otter-client.tailnet-abc.ts.net.",
+    "TailscaleIPs": ["100.102.1.61"],
+    "Tags": ["tag:raft-server"],
+    "Online": true
+  },
+  "Peer": {"nodekey:server": {"DNSName": "otter.tailnet-abc.ts.net.", "HostName": "otter",
+    "Online": true, "Tags": ["tag:raft-server"], "TailscaleIPs": ["100.76.229.51"]}}
+}
+EOF
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-wrong-tag.json \
+    STUB_GETENT_MAP=$stub/getent.map "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: a node with the wrong tag fails" 1 "$rc"
+expect_in "join: reports the tags it actually got" "carries [tag:raft-server], not tag:raft-client" "$out"
+expect_in "join: points at the server mint" "otter-raft add-client" "$out"
+
+cat >"$stub/join-needs-login.json" <<'EOF'
+{"BackendState": "NeedsLogin", "Self": {"DNSName": "", "TailscaleIPs": [], "Tags": []}, "Peer": {}}
+EOF
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-needs-login.json \
+    "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: a backend that is not Running fails" 1 "$rc"
+expect_in "join: reports the backend state" "backend state 'NeedsLogin'" "$out"
+
+cat >"$stub/join-no-server.json" <<'EOF'
+{
+  "BackendState": "Running",
+  "Self": {"DNSName": "otter-client.tailnet-abc.ts.net.", "TailscaleIPs": ["100.102.1.61"],
+           "Tags": ["tag:raft-client"], "Online": true},
+  "Peer": {"nodekey:laptop": {"DNSName": "laptop.tailnet-abc.ts.net.", "HostName": "laptop",
+    "Online": true, "Tags": ["tag:raft-client"], "TailscaleIPs": ["100.64.0.5"]}}
+}
+EOF
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-no-server.json \
+    "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: a tailnet with no server fails" 1 "$rc"
+expect_in "join: names the missing tag" "no machine carries tag:raft-server" "$out"
+
+cat >"$stub/join-offline.json" <<'EOF'
+{
+  "BackendState": "Running",
+  "Self": {"DNSName": "otter-client.tailnet-abc.ts.net.", "TailscaleIPs": ["100.102.1.61"],
+           "Tags": ["tag:raft-client"], "Online": true},
+  "Peer": {"nodekey:server": {"DNSName": "otter.tailnet-abc.ts.net.", "HostName": "otter",
+    "Online": false, "Tags": ["tag:raft-server"], "TailscaleIPs": ["100.76.229.51"]}}
+}
+EOF
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-offline.json \
+    "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: an offline server fails" 1 "$rc"
+expect_in "join: says the server is offline" "is offline" "$out"
+
+: >"$stub/getent.empty"
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-status.json \
+    STUB_GETENT_MAP=$stub/getent.empty "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: a MagicDNS failure fails" 1 "$rc"
+expect_in "join: names MagicDNS and the resolver" "MagicDNS does not resolve" "$out"
+
+out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-status.json \
+    STUB_GETENT_MAP=$stub/getent.map STUB_SSH_RC=255 \
+    STUB_SSH_MESSAGE='tailscale: tailnet policy does not permit you to SSH as user "root"' \
+    STUB_TAILSCALE_RC=255 \
+    STUB_TAILSCALE_MESSAGE='tailscale: tailnet policy does not permit you to SSH as user "root"' \
+    "$cli" join "$join_key" 2>&1)
+rc=$?
+expect_eq "join: a policy refusal fails the path proof" 1 "$rc"
+expect_in "join: names the ACL" "tailnet's policy does not permit root@otter.tailnet-abc.ts.net" "$out"
+expect_in "join: says the client is still on the tailnet" "is on the tailnet" "$out"
+
+: >"$join_log"
+out=$(STUB_TAILSCALE_LOG=$join_log "$cli" join nonsense 2>&1)
+rc=$?
+expect_eq "join: a value that is not a key is refused" 1 "$rc"
+expect_in "join: names the key shape" "tskey-auth-" "$out"
+expect_eq "join: a refused key changes nothing" 0 "$(wc -c <"$join_log")"
+
+out=$("$cli" join 2>&1)
+rc=$?
+expect_eq "join: no key is a usage error" 1 "$rc"
+expect_in "join: says where the key comes from" "otter-raft add-client" "$out"
 
 printf '\n%s: %d passed, %d failed\n' "$(basename "$0")" "$pass" "$fail"
 ((fail == 0))

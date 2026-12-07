@@ -1,0 +1,696 @@
+#!/usr/bin/env bash
+# otter-raft - the server half of a raft: mint, list and revoke the join keys a
+# client uses, from a scoped Tailscale OAuth client held on this machine.
+#
+#   rotate-credentials  store or replace the OAuth client (read from stdin)
+#   add-client          mint one single-use tag:raft-client key, print it once
+#   clients             list the tailnet devices carrying tag:raft-client
+#   revoke              remove a client device from the tailnet
+#
+# The key is never written anywhere: Tailscale returns its material once, this
+# prints it once, and nothing here can read it back. Design: docs/raft.md and
+# docs/design/server-role.md D8; the task is v0.2's S1.
+set -euo pipefail
+
+prog=otter-raft
+version=0.1.0
+
+# The credential is a Tailscale OAuth client (client id + secret) with the
+# narrowest scopes that let this machine mint and revoke client keys. It is
+# root-only, 0600, and nothing reads it from argv or the environment.
+CREDENTIALS=${OTTER_RAFT_CREDENTIALS:-/etc/otter/raft/credentials}
+CONF=${OTTER_RAFT_CONF:-/etc/otter/raft/raft.conf}
+API=${OTTER_RAFT_API:-https://api.tailscale.com/api/v2}
+CLIENT_TAG=${OTTER_RAFT_CLIENT_TAG:-tag:raft-client}
+DEFAULT_POOL_KEY=/etc/otter/raft/pool.key
+
+DEFAULT_TTL=24h
+# Tailscale refuses an auth key whose lifetime is over 90 days.
+MAX_TTL_SECONDS=7776000
+
+RUN_TMP=
+cleanup() {
+    if [[ -n $RUN_TMP ]]; then rm -rf -- "$RUN_TMP"; fi
+    return 0
+}
+trap cleanup EXIT
+
+ensure_tmp() {
+    [[ -n $RUN_TMP ]] || RUN_TMP=$(mktemp -d) || die "cannot create a temporary directory"
+}
+
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+# Anything key-shaped is masked before it can reach a terminal or a log: a
+# rejected key's identifier and the key itself both look like tskey-*.
+redact() {
+    sed -E -e 's/tskey-[A-Za-z0-9_.-]+/tskey-REDACTED/g' \
+        -e 's/(API key )[A-Za-z0-9_.-]+/\1REDACTED/g'
+}
+
+usage() {
+    cat <<'EOF'
+usage: otter-raft <command> [options]
+
+Mint and manage the join keys of an otter raft. The server holds a scoped
+Tailscale OAuth client; a client never visits the Tailscale console.
+
+  rotate-credentials [--pool]
+        Store or replace the Tailscale OAuth client. The value is read from
+        stdin as one line, client-id:client-secret, never from an argument
+        (argv is visible in ps). On a terminal the input is not echoed.
+        The new client is verified before the old one is replaced.
+        --pool stores one long-lived tag:raft-client auth key instead, for
+        the pool fallback.
+
+  credential [oauth|pool]
+        Show or set how add-client mints keys. oauth (default) mints one
+        single-use key per client through the OAuth client; pool serves the
+        long-lived key at /etc/otter/raft/pool.key. clients and revoke use
+        the OAuth client's devices:core in both modes, so pool mode keeps
+        both files.
+
+  add-client [--name NAME] [--ttl 24h]
+        Mint one single-use, non-ephemeral, preauthorised key carrying
+        tag:raft-client, and print it once with the command the new machine
+        runs. NAME is only a description (max 30 chars); the node's own
+        hostname is its tailnet name. TTL accepts 30m, 24h, 7d, or seconds,
+        up to 90d. Nothing stores the key.
+
+  clients
+        List the tailnet devices carrying tag:raft-client: hostname, tailnet
+        IP, online/offline, last seen.
+
+  revoke <name|node-id> [--yes]
+        Remove a client device from the tailnet. Only devices carrying
+        tag:raft-client are candidates; the server itself cannot be targeted
+        here. Asks before deleting unless --yes is given.
+
+  help | version
+
+The credential lives at /etc/otter/raft/credentials (0600 root). Create the
+OAuth client with the scopes auth_keys (Read+Write) and devices:core
+(Read+Write), tagged tag:raft-client; docs/raft.md has the console steps and
+what to do when it is revoked or rotated.
+EOF
+}
+
+cred_field() {
+    local name=$1
+    sed -nE "s/^${name}=\"?([^\"]*)\"?[[:space:]]*$/\1/p" "$CREDENTIALS" | tail -n1
+}
+
+# The credential is the only authority this machine has over the tailnet, so
+# its file has to be shaped the way the docs promise: a regular file, owned by
+# root (or the operator testing with an override), readable by nobody else,
+# in a directory that another user cannot write.
+require_credentials() {
+    [[ -e $CREDENTIALS ]] ||
+        die "no Tailscale credential at $CREDENTIALS. On the server, run 'sudo $prog rotate-credentials' and paste the OAuth client (docs/raft.md)"
+    [[ -f $CREDENTIALS && ! -L $CREDENTIALS ]] ||
+        die "$CREDENTIALS is not a regular file (or is a symlink): refusing to read a credential through it"
+    [[ -r $CREDENTIALS ]] ||
+        die "cannot read $CREDENTIALS (it is 0600 root): run 'sudo $prog ...'"
+
+    local mode owner dir dmode
+    mode=$(stat -c %a -- "$CREDENTIALS" 2>/dev/null) || die "cannot stat $CREDENTIALS"
+    owner=$(stat -c %u -- "$CREDENTIALS" 2>/dev/null) || die "cannot stat $CREDENTIALS"
+    if (( 8#$mode & 077 )); then
+        die "$CREDENTIALS is mode $mode, not 0600: 'sudo chmod 600 $CREDENTIALS' before any key is minted"
+    fi
+    if [[ $owner != 0 && $owner != $EUID ]]; then
+        die "$CREDENTIALS is owned by uid $owner, not root or you: refusing to mint keys with it"
+    fi
+
+    dir=$(dirname -- "$CREDENTIALS")
+    dmode=$(stat -c %a -- "$dir" 2>/dev/null) || die "cannot stat $dir"
+    if (( 8#$dmode & 022 )); then
+        die "$dir is mode $dmode: group/world writable, refusing to trust a credential there"
+    fi
+
+    [[ -n $(cred_field TS_OAUTH_CLIENT_ID) ]] ||
+        die "$CREDENTIALS has no TS_OAUTH_CLIENT_ID: re-run 'sudo $prog rotate-credentials'"
+    [[ -n $(cred_field TS_OAUTH_CLIENT_SECRET) ]] ||
+        die "$CREDENTIALS has no TS_OAUTH_CLIENT_SECRET: re-run 'sudo $prog rotate-credentials'"
+}
+
+# The raft can mint keys two ways, chosen by /etc/otter/raft/raft.conf:
+#   RAFT_CREDENTIAL="oauth"  the scoped OAuth client (default)
+#   RAFT_CREDENTIAL="pool"   one long-lived tag:raft-client key minted in the
+#                            console once per server, stored 0600
+# clients/revoke always use the OAuth client's devices:core scope, so pool mode
+# stores that too; only add-client changes.
+credential_mode() {
+    local mode
+    mode=$(sed -nE 's/^RAFT_CREDENTIAL="?([^"]*)"?[[:space:]]*$/\1/p' "$CONF" 2>/dev/null | tail -n1)
+    case ${mode:-oauth} in
+        oauth | pool) printf '%s' "${mode:-oauth}" ;;
+        *) die "$CONF sets RAFT_CREDENTIAL='$mode'; it must be 'oauth' or 'pool'" ;;
+    esac
+}
+
+pool_key_path() {
+    local path
+    path=$(sed -nE 's/^RAFT_POOL_KEY="?([^"]*)"?[[:space:]]*$/\1/p' "$CONF" 2>/dev/null | tail -n1)
+    printf '%s' "${OTTER_RAFT_POOL_KEY:-${path:-$DEFAULT_POOL_KEY}}"
+}
+
+# require_secret_file PATH WHAT: the same shape require_credentials checks, for
+# the pool key: a regular file only the owner can read, owned by root or you.
+require_secret_file() {
+    local path=$1 what=$2 mode owner dir dmode
+    [[ -e $path ]] ||
+        die "no $what at $path. Store it first: 'sudo $prog rotate-credentials --pool' (docs/raft.md)"
+    [[ -f $path && ! -L $path ]] ||
+        die "$path is not a regular file (or is a symlink): refusing to read a $what through it"
+    [[ -r $path ]] || die "cannot read $path (it is 0600 root): run 'sudo $prog ...'"
+    mode=$(stat -c %a -- "$path" 2>/dev/null) || die "cannot stat $path"
+    owner=$(stat -c %u -- "$path" 2>/dev/null) || die "cannot stat $path"
+    if ((8#$mode & 077)); then
+        die "$path is mode $mode, not 0600: 'sudo chmod 600 $path' first"
+    fi
+    if [[ $owner != 0 && $owner != $EUID ]]; then
+        die "$path is owned by uid $owner, not root or you: refusing to trust a $what there"
+    fi
+    dir=$(dirname -- "$path")
+    dmode=$(stat -c %a -- "$dir" 2>/dev/null) || die "cannot stat $dir"
+    if ((8#$dmode & 022)); then
+        die "$dir is mode $dmode: group/world writable, refusing to trust a $what there"
+    fi
+}
+
+# oauth_token ID SECRET -> an API access token, from the OAuth client-credentials
+# grant. Both values travel in a 0600 curl config read from a file, because
+# anything on a command line is readable in `ps` by every user on this machine.
+oauth_token() {
+    local id=$1 secret=$2 conf body status rc msg
+    ensure_tmp
+    conf=$RUN_TMP/oauth.conf
+    body=$RUN_TMP/oauth.out
+
+    umask 077
+    cat >"$conf" <<EOF
+url = "$API/oauth/token"
+request = "POST"
+header = "Content-Type: application/x-www-form-urlencoded"
+data-urlencode = "client_id=$id"
+data-urlencode = "client_secret=$secret"
+data = "grant_type=client_credentials"
+data-urlencode = "scope=auth_keys devices:core"
+data-urlencode = "tags=$CLIENT_TAG"
+silent
+show-error
+max-time = 30
+EOF
+    chmod 0600 "$conf"
+
+    set +e
+    status=$(curl --config "$conf" --output "$body" --write-out '%{http_code}')
+    rc=$?
+    set -e
+    ((rc == 0)) ||
+        die "cannot reach the Tailscale API at $API (curl exit $rc): check this server's network"
+
+    if [[ $status != 200 ]]; then
+        msg=$(jq -r '.message // empty' "$body" 2>/dev/null | head -n1 || true)
+        msg=$(printf '%s' "${msg:-no message}" | redact)
+        case $status in
+            400 | 401 | 403)
+                die "Tailscale rejected the OAuth client '$id' (HTTP $status): $msg.
+    Check that the client still exists, has the scopes auth_keys and devices:core
+    and the tag $CLIENT_TAG, and that its secret was not rotated; then re-run
+    'sudo $prog rotate-credentials'."
+                ;;
+            *)
+                die "Tailscale token exchange failed (HTTP $status): $msg"
+                ;;
+        esac
+    fi
+
+    jq -r '.access_token // empty' "$body" | head -n1
+}
+
+# api_request OUTFILE METHOD PATH [BODYFILE]
+# Sets API_STATUS to the HTTP status and writes the JSON body to OUTFILE.
+api_request() {
+    local out=$1 method=$2 path=$3 body=${4:-} conf token status rc
+    token=$(oauth_token "$(cred_field TS_OAUTH_CLIENT_ID)" "$(cred_field TS_OAUTH_CLIENT_SECRET)")
+    [[ -n $token ]] || die "the OAuth client exchanged for no access token"
+
+    ensure_tmp
+    conf=$RUN_TMP/api.conf
+    umask 077
+    cat >"$conf" <<EOF
+url = "$API$path"
+request = "$method"
+header = "Authorization: Bearer $token"
+header = "Accept: application/json"
+silent
+show-error
+max-time = 30
+EOF
+    if [[ -n $body ]]; then
+        printf 'header = "Content-Type: application/json"\n' >>"$conf"
+    fi
+    chmod 0600 "$conf"
+
+    set +e
+    if [[ -n $body ]]; then
+        status=$(curl --config "$conf" --data-binary @"$body" --output "$out" --write-out '%{http_code}')
+    else
+        status=$(curl --config "$conf" --output "$out" --write-out '%{http_code}')
+    fi
+    rc=$?
+    set -e
+    ((rc == 0)) ||
+        die "cannot reach the Tailscale API at $API (curl exit $rc): check this server's network"
+    API_STATUS=$status
+}
+
+api_message() {
+    local body=$1 msg
+    msg=$(jq -r '.message // empty' "$body" 2>/dev/null | head -n1 || true)
+    if [[ -z $msg ]]; then
+        msg=$(head -c 400 -- "$body" 2>/dev/null | tr '\n' ' ' || true)
+    fi
+    printf '%s' "${msg:-no message}" | redact
+}
+
+api_error() {
+    local what=$1 body=$2
+    die "$what (HTTP $API_STATUS): $(api_message "$body")"
+}
+
+ttl_seconds() {
+    local t=$1 n u
+    [[ $t =~ ^([0-9]+)([smhd]?)$ ]] ||
+        die "invalid --ttl '$t': use seconds, or 30m, 24h, 7d (Tailscale's limit is 90d)"
+    n=$((10#${BASH_REMATCH[1]}))
+    u=${BASH_REMATCH[2]}
+    case $u in
+        '' | s) ;;
+        m) n=$((n * 60)) ;;
+        h) n=$((n * 3600)) ;;
+        d) n=$((n * 86400)) ;;
+    esac
+    ((n > 0)) || die "--ttl must be at least one second"
+    ((n <= MAX_TTL_SECONDS)) || die "--ttl '$t' is longer than Tailscale's 90-day limit"
+    printf '%s' "$n"
+}
+
+valid_name() {
+    local name=$1
+    [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,29}$ ]] ||
+        die "invalid --name '$name': 1-30 letters, digits or hyphens (it is a description, not the client's tailnet name)"
+}
+
+# The client devices, as one JSON array, newest hostname first. Only the tag
+# this credential is allowed to manage is ever considered.
+clients_json() {
+    local out=$1
+    ensure_tmp
+    api_request "$out" GET "/tailnet/-/devices?fields=default"
+    ((API_STATUS == 200)) ||
+        api_error "cannot list tailnet devices" "$out"
+    jq -c --arg tag "$CLIENT_TAG" '[.devices[] | select((.tags // []) | index($tag))] | sort_by(.hostname // "")' "$out"
+}
+
+print_clients() {
+    local json=$1
+    local n
+    n=$(printf '%s' "$json" | jq 'length')
+    if ((n == 0)); then
+        info "no devices carry $CLIENT_TAG"
+        return 0
+    fi
+    printf '%-28s %-16s %-8s %s\n' HOSTNAME 'TAILNET IP' STATE 'LAST SEEN'
+    printf '%s' "$json" | jq -r '
+        .[] | [
+            (.hostname // "?"),
+            ((.addresses // [])[0] // "-"),
+            (if (.connectedToControl // false) then "online" else "offline" end),
+            (.lastSeen // "-")
+        ] | @tsv' |
+        awk -F'\t' '{ printf "%-28s %-16s %-8s %s\n", $1, $2, $3, $4 }'
+}
+
+cmd_clients() {
+    local json
+    require_credentials
+    ensure_tmp
+    json=$(clients_json "$RUN_TMP/devices.json")
+    print_clients "$json"
+}
+
+cmd_add_client() {
+    local name='' ttl=$DEFAULT_TTL
+    while (($#)); do
+        case $1 in
+            --name) name=${2:-}; shift 2 || shift ;;
+            --name=*) name=${1#*=}; shift ;;
+            --ttl) ttl=${2:-}; shift 2 || shift ;;
+            --ttl=*) ttl=${1#*=}; shift ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "add-client: unknown argument '$1'" ;;
+        esac
+    done
+    [[ -n $name ]] && valid_name "$name"
+    case $(credential_mode) in
+        pool) cmd_add_pool "$name" "$ttl" ;;
+        *) cmd_add_oauth "$name" "$ttl" ;;
+    esac
+}
+
+cmd_add_oauth() {
+    local name=$1 ttl=$2 body out key id expires sec desc
+    sec=$(ttl_seconds "$ttl")
+    require_credentials
+
+    desc="otter raft client"
+    [[ -n $name ]] && desc="$desc $name"
+
+    ensure_tmp
+    body=$RUN_TMP/key-request.json
+    out=$RUN_TMP/key-response.json
+    # The key's whole authority is this request: not reusable, not ephemeral
+    # (a client is a machine that stays), preauthorised (no device approval
+    # round), and tagged with the client tag - the tag, not the installer,
+    # decides what the node becomes (D8, measured in AGEN-11).
+    jq -n --arg tag "$CLIENT_TAG" --arg desc "$desc" --argjson sec "$sec" '{
+        capabilities: {
+            devices: {
+                create: {
+                    reusable: false,
+                    ephemeral: false,
+                    preauthorized: true,
+                    tags: [$tag]
+                }
+            }
+        },
+        expirySeconds: $sec,
+        description: $desc
+    }' >"$body"
+
+    api_request "$out" POST "/tailnet/-/keys" "$body"
+    ((API_STATUS == 200)) || api_error "Tailscale refused to mint a key" "$out"
+
+    key=$(jq -r '.key // empty' "$out")
+    id=$(jq -r '.id // empty' "$out")
+    expires=$(jq -r '.expires // empty' "$out")
+    [[ -n $key ]] ||
+        die "Tailscale answered HTTP 200 without key material: nothing to print"
+
+    # Exactly one occurrence of the key, inside the line the person pastes on
+    # the new machine. Nothing here writes it to disk.
+    printf '\n' >&2
+    printf '%s: minted a join key' "$prog" >&2
+    [[ -n $name ]] && printf ' for %s' "$name" >&2
+    printf ' (single use, tag %s' "$CLIENT_TAG" >&2
+    [[ -n $expires ]] && printf ', expires %s' "$expires" >&2
+    printf ')\n' >&2
+    printf 'shown once; Tailscale keeps no readable copy of the key\n\n' >&2
+    info "  otter-client join $key"
+    info ""
+    printf 'Run that on the new machine, as root. List clients with: %s clients\n' "$prog" >&2
+    printf 'Revoke one later with: %s revoke <hostname>\n' "$prog" >&2
+    [[ -n $id ]] && printf 'key id: %s\n' "$id" >&2
+}
+
+# Pool mode: the fallback Charlie kept for an operator who will not store an
+# OAuth client. One long-lived tag:raft-client key is minted in the console per
+# server; every client joins with it. The client UX is identical.
+cmd_add_pool() {
+    local name=$1 ttl=$2 path key
+    path=$(pool_key_path)
+    require_secret_file "$path" "raft pool key"
+    key=$(head -n1 -- "$path" | tr -d '\r')
+    [[ $key == tskey-auth-* ]] ||
+        die "$path does not hold a Tailscale auth key (it must start tskey-auth-): nothing to hand out"
+    [[ $ttl == "$DEFAULT_TTL" ]] ||
+        warn "pool mode: a pool key's lifetime is fixed when it is minted in the console; --ttl $ttl is ignored"
+
+    printf '\n' >&2
+    printf '%s: serving the pool key' "$prog" >&2
+    [[ -n $name ]] && printf ' (name %s is a label only in pool mode)' "$name" >&2
+    printf ' (long lived, tag %s)\n' "$CLIENT_TAG" >&2
+    printf 'stored at %s; the same key for every client until you rotate it\n\n' "$path" >&2
+    info "  otter-client join $key"
+    info ""
+    printf 'Run that on the new machine, as root. List clients with: %s clients\n' "$prog" >&2
+    printf 'Revoke one later with: %s revoke <hostname> (devices:core; unchanged by pool mode)\n' "$prog" >&2
+}
+
+cmd_revoke() {
+    local target='' yes=0 json
+    while (($#)); do
+        case $1 in
+            --yes) yes=1; shift ;;
+            -h | --help) usage; exit 0 ;;
+            -*) die "revoke: unknown option '$1'" ;;
+            *)
+                [[ -z $target ]] || die "revoke takes one name or node id"
+                target=$1
+                shift
+                ;;
+        esac
+    done
+    [[ -n $target ]] || die "revoke needs a device name or node id (try '$prog clients')"
+    require_credentials
+
+    ensure_tmp
+    json=$(clients_json "$RUN_TMP/devices.json")
+    local -a matches=()
+    local row id node host name addr online seen short
+    while IFS=$'\t' read -r id node host name addr online seen; do
+        [[ -n $id ]] || continue
+        short=${name%%.*}
+        if [[ $target == "$id" || $target == "$node" || $target == "$host" ||
+            $target == "$short" || $target == "$name" ]]; then
+            matches+=("$id|$node|$host|$name|$addr|$online|$seen")
+        fi
+    done < <(printf '%s' "$json" | jq -r '
+        .[] | [
+            (.id // ""), (.nodeId // ""), (.hostname // ""), (.name // ""),
+            ((.addresses // [])[0] // "-"),
+            (if (.connectedToControl // false) then "online" else "offline" end),
+            (.lastSeen // "-")
+        ] | @tsv')
+
+    if ((${#matches[@]} == 0)); then
+        printf '%s: no raft client matches %s. Devices carrying %s:\n' "$prog" "$target" "$CLIENT_TAG" >&2
+        print_clients "$json" >&2
+        exit 2
+    fi
+    if ((${#matches[@]} > 1)); then
+        printf '%s: %s matches more than one client; revoke by node id:\n' "$prog" "$target" >&2
+        print_clients "$json" >&2
+        exit 2
+    fi
+
+    IFS='|' read -r id node host name addr online seen <<<"${matches[0]}"
+    if ((!yes)); then
+        [[ -t 0 ]] ||
+            die "refusing to revoke without confirmation: pass --yes when stdin is not a terminal"
+        printf "Revoke client '%s' (%s, %s) from the tailnet?\nIt loses tailnet access at once and must join again with a new key. [y/N] " \
+            "$host" "$addr" "$online" >&2
+        local answer=''
+        IFS= read -r answer || true
+        [[ $answer =~ ^[Yy]$ ]] || die "not revoked"
+    fi
+
+    api_request "$RUN_TMP/revoke.json" DELETE "/device/$id"
+    case $API_STATUS in
+        200 | 204) ;;
+        404) die "$host was already gone from the tailnet (HTTP 404): nothing to revoke" ;;
+        *) api_error "could not revoke $host" "$RUN_TMP/revoke.json" ;;
+    esac
+    info "revoked $host ($addr) from the tailnet: its node key is invalidated and it can no longer reach the raft"
+}
+
+write_raft_conf() {
+    local mode=$1 dir tmp
+    dir=$(dirname -- "$CONF")
+    [[ -L $dir ]] && die "$dir is a symlink: refusing to write a configuration through it"
+    if [[ ! -d $dir ]]; then
+        ((EUID == 0)) || die "$dir does not exist and creating it needs root: run 'sudo $prog credential $mode'"
+        install -d -m 0700 -- "$dir" || die "cannot create $dir"
+    fi
+    [[ -w $dir ]] || die "$dir is not writable by you: run 'sudo $prog credential $mode'"
+    tmp=$(mktemp -p "$dir" .raft.conf.XXXXXX) || die "cannot create a temporary file in $dir"
+    cat >"$tmp" <<EOF
+# /etc/otter/raft/raft.conf - how this server mints client join keys.
+# oauth: the scoped OAuth client (default). pool: one long-lived tagged key.
+# clients and revoke use the OAuth client's devices:core in either mode.
+RAFT_CREDENTIAL="$mode"
+RAFT_POOL_KEY="$(pool_key_path)"
+EOF
+    chmod 0644 "$tmp"
+    mv -f -- "$tmp" "$CONF" || die "cannot move the configuration into $CONF"
+}
+
+cmd_credential() {
+    local want=${1:-} mode
+    (($# <= 1)) || die "credential takes at most one argument: oauth or pool"
+    case $want in
+        '')
+            mode=$(credential_mode)
+            info "mode: $mode"
+            if [[ $mode == pool ]]; then
+                info "serves: $(pool_key_path) (the pool key)"
+            else
+                info "serves: $CREDENTIALS (the OAuth client)"
+            fi
+            info "clients/revoke: $CREDENTIALS (devices:core, in both modes)"
+            return 0
+            ;;
+        oauth)
+            require_credentials
+            ;;
+        pool)
+            require_secret_file "$(pool_key_path)" "raft pool key"
+            ;;
+        *)
+            die "credential takes 'oauth' or 'pool', not '$want'"
+            ;;
+    esac
+    write_raft_conf "$want"
+    info "mode: $want (written to $CONF)"
+    if [[ $want == pool ]]; then
+        info "add-client serves the long-lived key at $(pool_key_path); rotate it in the console when it expires"
+    else
+        info "add-client mints a single-use key per client through the OAuth client"
+    fi
+}
+
+cmd_store_pool_key() {
+    local line path dir tmp
+    if [[ -t 0 ]]; then
+        printf 'Tailscale pool auth key (tag %s, input hidden): ' "$CLIENT_TAG" >&2
+        IFS= read -rsr line || true
+        printf '\n' >&2
+    else
+        IFS= read -r line || true
+    fi
+    line=${line%$'\r'}
+    [[ -n $line ]] || die "no key on stdin: nothing written"
+    [[ $line != *[[:space:]]* ]] || die "the key contains whitespace: nothing written"
+    [[ $line == tskey-auth-* ]] ||
+        die "that is not a Tailscale auth key (they start tskey-auth-): nothing written"
+
+    path=$(pool_key_path)
+    dir=$(dirname -- "$path")
+    [[ -L $dir ]] && die "$dir is a symlink: refusing to write a key through it"
+    if [[ ! -d $dir ]]; then
+        ((EUID == 0)) || die "$dir does not exist and creating it needs root: run 'sudo $prog rotate-credentials --pool'"
+        install -d -m 0700 -- "$dir" || die "cannot create $dir"
+    fi
+    [[ -w $dir ]] || die "$dir is not writable by you: run 'sudo $prog rotate-credentials --pool'"
+    tmp=$(mktemp -p "$dir" .pool-key.XXXXXX) || die "cannot create a temporary file in $dir"
+    printf '%s\n' "$line" >"$tmp"
+    chmod 0600 "$tmp"
+    mv -f -- "$tmp" "$path" || die "cannot move the pool key into $path"
+    info "stored $path ($(stat -c %a -- "$path"), $(stat -c %s -- "$path") bytes)"
+    info "one long-lived key: every client joins with it until you rotate it in the console"
+    info "switch this server to it with: sudo $prog credential pool"
+}
+
+cmd_rotate_credentials() {
+    local line id secret dir tmp mode
+    case ${1:-} in
+        '') ;;
+        --pool)
+            (($# == 1)) || die "rotate-credentials --pool takes no further arguments"
+            cmd_store_pool_key
+            return 0
+            ;;
+        -h | --help) usage; exit 0 ;;
+        *) die "the credential is read from stdin, never from an argument (argv is visible in ps): '$prog rotate-credentials < file'" ;;
+    esac
+
+    if [[ -t 0 ]]; then
+        printf 'Tailscale OAuth client (client-id:client-secret, input hidden): ' >&2
+        IFS= read -rsr line || true
+        printf '\n' >&2
+    else
+        IFS= read -r line || true
+    fi
+    line=${line%$'\r'}
+    [[ -n $line ]] || die "no credential on stdin: nothing written"
+    [[ $line == *:* ]] ||
+        die "expected client-id:client-secret on one line, got no ':' - nothing written"
+    id=${line%%:*}
+    secret=${line#*:}
+    [[ -n $id && -n $secret ]] || die "the credential has an empty client id or secret: nothing written"
+    [[ $id != *[[:space:]:]* ]] ||
+        die "the client id contains whitespace or ':': nothing written"
+    [[ $secret != *[[:space:]]* ]] ||
+        die "the secret contains whitespace: nothing written"
+    [[ $secret == tskey-client-* ]] ||
+        warn "note: Tailscale OAuth client secrets start tskey-client-; this one does not look like one"
+
+    # Verify before replacing: a typo must not take away the credential that
+    # can still mint keys.
+    oauth_token "$id" "$secret" >/dev/null ||
+        die "the credential did not verify: the stored one is unchanged"
+
+    dir=$(dirname -- "$CREDENTIALS")
+    [[ -L $dir ]] && die "$dir is a symlink: refusing to write a credential through it"
+    if [[ ! -d $dir ]]; then
+        ((EUID == 0)) ||
+            die "$dir does not exist and creating it needs root: run 'sudo $prog rotate-credentials'"
+        install -d -m 0700 -- "$dir" || die "cannot create $dir"
+    fi
+    [[ -w $dir ]] ||
+        die "$dir is not writable by you: run 'sudo $prog rotate-credentials'"
+    mode=$(stat -c %a -- "$dir")
+    if ((8#$mode & 022)); then
+        die "$dir is mode $mode: group/world writable, refusing to write a credential there"
+    fi
+
+    umask 077
+    tmp=$(mktemp -p "$dir" .credentials.XXXXXX) || die "cannot create a temporary file in $dir"
+    cat >"$tmp" <<EOF
+# /etc/otter/raft/credentials - this server's Tailscale OAuth client.
+#
+# Written by 'otter-raft rotate-credentials' from stdin; mode 0600, root. The
+# client must have the scopes auth_keys (Read+Write) and devices:core
+# (Read+Write), restricted to $CLIENT_TAG; docs/raft.md.
+TS_OAUTH_CLIENT_ID="$id"
+TS_OAUTH_CLIENT_SECRET="$secret"
+EOF
+    chmod 0600 "$tmp"
+    mv -f -- "$tmp" "$CREDENTIALS" || {
+        rm -f -- "$tmp"
+        die "cannot move the new credential into $CREDENTIALS"
+    }
+    info "stored $CREDENTIALS ($(stat -c %a -- "$CREDENTIALS"), $(stat -c %s -- "$CREDENTIALS") bytes)"
+    info "this client can mint single-use $CLIENT_TAG keys and list/remove client devices"
+}
+
+main() {
+    local cmd=${1:-help}
+    (($#)) && shift
+    case $cmd in
+        add-client) cmd_add_client "$@" ;;
+        clients) cmd_clients "$@" ;;
+        revoke) cmd_revoke "$@" ;;
+        rotate-credentials) cmd_rotate_credentials "$@" ;;
+        credential) cmd_credential "$@" ;;
+        version | --version) printf '%s %s\n' "$prog" "$version" ;;
+        help | -h | --help) usage ;;
+        *) die "unknown command '$cmd' (try: $prog help)" ;;
+    esac
+}
+
+main "$@"
