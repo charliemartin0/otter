@@ -157,9 +157,9 @@ sudo otter-client join tskey-auth-…
 A successful join ends with the endpoint it settled on:
 
 ```text
-joined laptop.tail5d9112.ts.net (100.102.1.61)  tags: tag:raft-client
-server: otter.tail5d9112.ts.net -> 100.76.229.51
-path: ssh root@otter.tail5d9112.ts.net (tailnet 100.76.229.51) answered a no-op
+joined laptop.tailnet-abc.ts.net (100.64.0.2)  tags: tag:raft-client
+server: otter.tailnet-abc.ts.net -> 100.64.0.1
+path: ssh root@otter.tailnet-abc.ts.net (tailnet 100.64.0.1) answered a no-op
 ready: otter-client ssh    otter-client doctor
 ```
 
@@ -203,8 +203,8 @@ sudo otter-raft clients
 
 ```text
 HOSTNAME                     TAILNET IP       STATE    JOINED               LAST SEEN
-desk.tail5d9112.ts.net       100.64.0.6       offline  2026-12-04T09:00:00Z 2026-12-05T10:00:00Z
-laptop.tail5d9112.ts.net     100.102.1.61     online   2026-12-06T19:00:00Z 2026-12-06T20:00:00Z
+desk.tailnet-abc.ts.net      100.64.0.6       offline  2026-12-04T09:00:00Z 2026-12-05T10:00:00Z
+laptop.tailnet-abc.ts.net    100.64.0.2       online   2026-12-06T19:00:00Z 2026-12-06T20:00:00Z
 ```
 
 `STATE` is the control plane's `connectedToControl`, `JOINED` is the node's
@@ -220,7 +220,7 @@ one client leaves the others working; docs/multi-client.md is the shape.
 
 ```sh
 sudo otter-raft revoke laptop
-Revoke client 'laptop' (100.102.1.61, online) from the tailnet?
+Revoke client 'laptop' (100.64.0.2, online) from the tailnet?
 It loses tailnet access at once and must join again with a new key. [y/N]
 ```
 
