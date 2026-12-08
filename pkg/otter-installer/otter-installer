@@ -40,6 +40,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 . "$libdir/desktop.sh"
 # shellcheck source=/dev/null
 . "$libdir/firmware.sh"
+# shellcheck source=/dev/null
+. "$libdir/network.sh"
 
 LOCK=$RUN_DIR/installer.lock
 PIDFILE=$RUN_DIR/installer.pid
@@ -67,6 +69,7 @@ ADMIN_USER_ARG=
 ADMIN_USER=${OTTER_ADMIN_USER:-otter}
 ADMIN_PASSWORD=${OTTER_ADMIN_PASSWORD:-}
 SSH_KEY_FILE=
+WIFI_ARG=
 
 FW=
 CURRENT_FW=
@@ -114,6 +117,12 @@ says what the machine does next.
                       is somebody's data.
   --role ROLE         server or client, instead of asking.
   --hostname NAME     the machine's name, instead of asking.
+  --wifi SSID         the Wi-Fi network to join when there is no wired link,
+                      instead of the menu. With --auto it is the only way to
+                      answer; the passphrase comes from OTTER_WIFI_PASSPHRASE
+                      in the environment (never argv, never echoed).
+                      Without a link and without this, a console install asks
+                      for the network; a wired machine is asked nothing.
   --admin-user NAME   the human account (default: otter).
   --admin-password V  its initial password. Default: one is generated and shown
                       once at the end; OTTER_ADMIN_PASSWORD is the safer way to
@@ -650,6 +659,13 @@ phase_configure() {
 
     configure_base "$HOSTNAME"
 
+    # A connection that came up over Wi-Fi belongs to the installed machine too,
+    # or the reboot lands on a box with no network - and a server with no network
+    # cannot pair, which is the whole first boot. This is a no-op on a wired
+    # machine: there is no wireless profile to carry.
+    carry_wifi_into_target
+    assert_wifi_install
+
     # Recorded on the target rather than in the state file: a resume that
     # repeats this phase sets the same password instead of inventing another.
     password=$(record_initial_password)
@@ -972,6 +988,12 @@ parse_args() {
                 HOSTNAME_ARG=${1:-}
                 [[ -n $HOSTNAME_ARG ]] || die "--hostname needs a name"
                 ;;
+            --wifi)
+                shift
+                WIFI_ARG=${1:-}
+                [[ -n $WIFI_ARG ]] || die "--wifi needs a network name"
+                WIFI_SSID=$WIFI_ARG
+                ;;
             --admin-user)
                 shift
                 ADMIN_USER_ARG=${1:-}
@@ -1016,6 +1038,13 @@ main() {
     say "own; a partition (or free space on a disk) installs alongside what is"
     say "already there and writes nothing outside it. Nothing else is touched."
     say ""
+
+    # The install fetches base and the role's packages over the network, so a
+    # machine with no link is asked for a Wi-Fi network here - before a disk is
+    # offered for wiping, and before a resume tries to continue. A wired machine
+    # has a link, and ensure_network returns without printing anything, which is
+    # what keeps this path at the same three questions.
+    ensure_network
 
     CURRENT_FW=$(firmware_mode)
     FW=$CURRENT_FW

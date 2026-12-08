@@ -1,0 +1,40 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-wifi
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter Wi-Fi: associate this machine with a network from a console'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# bash, coreutils (`od`), iproute2 (`ip`) and systemd (`stty` is util-linux, but
+# every otter machine has it via base) are what the script is made of.
+#
+# NetworkManager is an optdepends, not a depends, for the reason otter-first-boot
+# gives about the [otter] packages: scripts/build-repo.sh builds packages in name
+# order against the host's pacman, which has no [otter] repo, and a build host
+# must not be made to install a network stack to compile one shell file. The
+# command fails by name if nmcli is missing, and both places that call it (the
+# live image and every installed role) have NetworkManager.
+depends=('bash' 'coreutils' 'iproute2')
+optdepends=('networkmanager: nmcli, the network stack of the live image and both roles'
+            'util-linux: stty, for reading the passphrase with echo off')
+
+# No backup=(): this package owns nothing in /etc. It writes NetworkManager's own
+# keyfile at runtime, which is NetworkManager's file, not this package's.
+
+# The console flow, the scan parse and - the reason this package exists - that a
+# passphrase never reaches argv, a log line or a file other than the 0600 keyfile.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-wifi" "$pkgdir/usr/bin/otter-wifi"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-wifi/README.md"
+
+    # The one class of bug a machine with no cable cannot survive: a syntax
+    # error in the only command that can bring the network up.
+    bash -n "$pkgdir/usr/bin/otter-wifi"
+}

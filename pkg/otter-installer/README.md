@@ -131,24 +131,28 @@ worth having.
 
 ## Network
 
-`systemd-networkd` + `systemd-resolved` on DHCP, for the live environment and
-for the installed system: one `/etc/systemd/network/20-wired.network` file, the
-same one in both. The live ISO's bring-up is this file and two enabled units;
-before it, the live environment had no network stack at all.
+`NetworkManager` + `systemd-resolved`, in the live environment and on both
+roles. The live environment needs it because a machine with no ethernet socket
+has to associate before it can install anything, and systemd-networkd cannot
+associate at all; the client needs it for the desktop's Wi-Fi, VPNs and applet;
+and a server is a machine in a cupboard that may have no socket either.
+NetworkManager hands DNS to `systemd-resolved` (`conf.d/10-otter.conf`,
+`dns=systemd-resolved`), which is also where `tailscaled` puts MagicDNS and
+split DNS - so there is one resolver and nothing races for `/etc/resolv.conf`.
 
-The file matches `en* eth* usb*`. The USB part is not decoration: an install on
-a machine with no ethernet socket goes over a USB adapter or a tethered phone,
-which appear as `enx<mac>`, `enp0s20f0u1` or `usb0`, and an image that matched
-only `en*`/`eth*` left exactly those machines with no network and no install.
-`wlan*` is deliberately absent: systemd-networkd cannot associate, so wireless
-is NetworkManager plus `otter-wifi`, which is otter#83.
+Wired, USB and tethered devices need no configuration: NetworkManager's default
+is DHCP on any ethernet-like device, so `en*`, `eth*` and `usb*` come up by
+themselves. A USB adapter or a phone tether is a normal way to install a machine
+with no socket, and before #96 the live profile's glob missed `usb0`.
 
-The **server** keeps that stack. The **client** switches its target to
-`NetworkManager` when the desktop is configured (lib/desktop.sh): a laptop's
-wifi, VPNs and the Plasma applet are all NetworkManager's, and a client left on
-systemd-networkd would boot with a network applet that can see nothing. DNS
-still goes through `systemd-resolved`, which both roles enable, via
-`/etc/NetworkManager/conf.d/10-otter.conf` (`dns=systemd-resolved`).
+Wireless is `lib/network.sh` plus `otter-wifi` (its own package, shared with
+`otter-first-boot`). The rule the installer follows: **a network is asked for
+only when there is none**, so a wired machine keeps exactly the three prompts it
+had. When there is no link, the person gets a numbered scan, a name for a hidden
+network, and a passphrase read with the echo off; the connection is then copied
+onto the installed machine (`0600`, root, `permissions=` stripped) so that
+machine comes up on the same network by itself. A Wi-Fi passphrase lives only in
+that keyfile - never in argv, a log, or `/.otter-install-state`.
 
 ## Tailscale
 

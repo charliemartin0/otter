@@ -2,7 +2,7 @@
 
 pkgname=otter-first-boot
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Otter first boot: pair this machine with Capy, give its kit a GitHub token, then install the essentials'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -12,7 +12,8 @@ license=('custom')
 # alone means typing 55 characters at a console. util-linux is `flock` and
 # `mkfifo`.
 #
-# otter-holt, otter-secret and otter-apps are optdepends, not depends.
+# otter-holt, otter-secret, otter-apps and otter-wifi are optdepends, not
+# depends.
 # otter-holt owns the container run otter-pair drives (uid mapping, kit state
 # paths, image name) and proves the GitHub token inside the kit; otter-secret is
 # the verified path that stores that token; otter-apps is the picker step. All
@@ -22,6 +23,7 @@ license=('custom')
 # words what is missing instead.
 depends=('bash' 'jq' 'qrencode' 'util-linux')
 optdepends=(
+    'otter-wifi: joins Wi-Fi when the machine has no link at all, before pairing'
     'otter-holt: the container run otter-pair drives (sudo otter-holt pair-run)'
     'otter-secret: stores and verifies the kit GitHub token (sudo otter-secret set github-token)'
     'otter-apps: the app picker step (sudo otter-apps install --bundle essentials --yes)'

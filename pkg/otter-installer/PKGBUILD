@@ -2,7 +2,7 @@
 
 pkgname=otter-installer
 pkgver=0.1.0
-pkgrel=16
+pkgrel=17
 pkgdesc='Otter installer: role, Tailscale and per-host config, run from the live ISO'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -14,13 +14,19 @@ license=('custom')
 # both run in the live environment writing into the target's state directories,
 # so the installed machine inherits a joined tailnet and a built image.
 #
+# otter-wifi is the console Wi-Fi flow the installer calls when the machine has
+# no link at all (lib/network.sh). It is an optdepends for the same reason the
+# [otter] packages are in otter-first-boot: scripts/build-repo.sh builds against
+# a host pacman that has no [otter] repo, so it cannot be a build dependency.
+#
 # The tools that only make sense inside the live ISO are optdepends, not
 # depends: a host building this package must not be made to install podman and
 # tailscale just to compile four shell files, and the live profile
 # (profiles/otter/packages.x86_64) installs every one of them unconditionally.
 # The installer fails loudly by name if one is missing when it runs.
 depends=('bash' 'coreutils' 'util-linux' 'pacman' 'systemd')
-optdepends=('arch-install-scripts: pacstrap, genfstab, arch-chroot'
+optdepends=('otter-wifi: the console Wi-Fi flow when there is no link'
+            'arch-install-scripts: pacstrap, genfstab, arch-chroot'
             'gptfdisk: sgdisk partitions the target disk'
             'dosfstools: mkfs.fat for the EFI system partition'
             'e2fsprogs: mkfs.ext4 for the root filesystem'
@@ -41,6 +47,7 @@ package() {
     install -Dm0644 "$startdir/lib/role.sh" "$pkgdir/usr/lib/otter-installer/role.sh"
     install -Dm0644 "$startdir/lib/desktop.sh" "$pkgdir/usr/lib/otter-installer/desktop.sh"
     install -Dm0644 "$startdir/lib/firmware.sh" "$pkgdir/usr/lib/otter-installer/firmware.sh"
+    install -Dm0644 "$startdir/lib/network.sh" "$pkgdir/usr/lib/otter-installer/network.sh"
 
     # Files the installer copies into the installed system, verbatim.
     install -Dm0644 "$startdir/files/20-wired.network" "$pkgdir/usr/share/otter/installer/20-wired.network"
@@ -57,7 +64,7 @@ package() {
     # The installer is a program, and `sh -n` catches the one class of bug a
     # serial-console install cannot: a syntax error after the disk is wiped.
     bash -n "$pkgdir/usr/bin/otter-installer"
-    for helper in common state target role desktop firmware; do
+    for helper in common state target role desktop firmware network; do
         bash -n "$pkgdir/usr/lib/otter-installer/$helper.sh"
     done
 }

@@ -499,8 +499,33 @@ settle() {
     : >"$state/done"
 }
 
+# The wizard's step zero: the network that all three steps need.
+#
+# A machine with no cable comes up on Wi-Fi because the installer carried the
+# connection onto the disk (otter-installer's lib/network.sh), so in the normal
+# case this asks nothing and prints nothing. It exists for the cases where that
+# is not true - an install over a cable that is not plugged in any more, a card
+# that did not associate in time, a Wi-Fi password changed at the router - and
+# it runs before pairing rather than letting otter-pair fail with 'api.capy.ai
+# does not resolve'. Only when there is no link is anything asked.
+ensure_network() {
+    if ! command -v otter-wifi >/dev/null 2>&1; then
+        warn "otter-wifi is not installed: if this machine has no network, pairing cannot work"
+        return 1
+    fi
+    otter-wifi status --quiet 2>/dev/null && return 0
+    say ""
+    say "  ${B}No network${N} - pairing and the kit both need one."
+    say ""
+    say "  This machine has no link. If it is meant to be on Wi-Fi, join it here;"
+    say "  the connection is saved, so the next boot does not ask again."
+    say ""
+    otter-wifi connect
+}
+
 wizard() {
     banner
+    ensure_network || warn "carrying on without a network: each step below says what it needs"
     case $only in
         pair) step_pair ;;
         github) step_github ;;

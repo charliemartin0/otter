@@ -38,20 +38,25 @@ tailnet, applies the server or client role and writes `/etc/otter/host.conf` on
 the installed machine. Its README is `pkg/otter-installer/README.md`; the
 server steps it follows are `pkg/otter-holt/README.md`'s ordered list.
 
-**This is the first ISO with a network stack.** Before this, the live
-environment had none: `[otter]` resolved from the baked `file://` repo and
-nothing else could be reached. Now systemd-networkd + systemd-resolved come up
-on DHCP from `airootfs/etc/systemd/network/20-wired.network`, and the same file
-is installed into the target, so the installed machine brings its network up the
-same way. DHCP means no address is configured anywhere, on the ISO or on the
-installed system; a host that needs a static address adds another `.network`
-file.
+**This is the first ISO with a network stack**, and since #83 that stack is
+NetworkManager rather than systemd-networkd: it is the only thing that can
+associate to a Wi-Fi network, and a machine with no ethernet socket has to be on
+a network before it can install anything. `networkmanager` brings
+`wpa_supplicant`; `systemd-resolved` stays the resolver and NetworkManager hands
+DNS to it (`airootfs/etc/NetworkManager/conf.d/10-otter.conf`), so the image
+resolves names the same way an installed machine does.
 
-Its `Name=` glob is `en* eth* usb*` rather than `en* eth*`: a machine with no
-ethernet socket is installed from a USB adapter (`enx<mac>`, `enp0s20f0u1`) or a
-tethered phone (`usb0`), and those must come up without anyone hand-editing a
-file on a read-only image. `wlan*` is not in the glob because
-systemd-networkd cannot associate; wireless in the live image is otter#83.
+The image carries the firmware the machine being installed needs - the five
+Wi-Fi families and `wireless-regdb` - because the machine that boots the ISO is
+the machine that will use them. It adds about 250 MiB of already-compressed
+blobs: the image is ~828 MB against 554 MB before. That is the measured price of
+a live environment that can associate, and the reason the default build does not
+also carry an offline copy of everything an install downloads.
+
+`en*`, `eth*` and `usb*` devices come up on DHCP with no command typed (a USB
+adapter or a tethered phone is a normal way to install a machine with no
+socket), and a wireless device is configured by `otter-wifi`, the console flow
+the installer and an installed machine's first boot share.
 
 The live environment also carries `podman` and `tailscale`, because the join and
 (for a server) the kit image build happen *in the live environment* while the
