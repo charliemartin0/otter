@@ -109,6 +109,14 @@ logged() {
 # line stays inside 80 columns because a serial console is 80 columns and the
 # first boot of a headless machine is one of the places this runs.
 
+# picked <item>: is this item in the selection?
+#
+# The subscript needs its `$`: `SELECTED[item]` is the one literal key "item",
+# a slot every item shares, so one toggle moved the whole catalog at once and
+# the picker could only offer all or nothing. A key nobody has set reads as
+# zero, which is why the defaults are written with `${SELECTED[$1]:-0}`.
+picked() { [[ ${SELECTED[$1]:-0} == 1 ]]; }
+
 render_bundles() {
     local i=1 bundle selected total item titles
     for bundle in "${BUNDLES[@]}"; do
@@ -118,7 +126,7 @@ render_bundles() {
         while IFS= read -r item; do
             [[ -n $item ]] || continue
             total=$((total + 1))
-            ((SELECTED[item])) && selected=$((selected + 1))
+            if picked "$item"; then selected=$((selected + 1)); fi
             titles+=${titles:+, }$(item_title "$item")
         done < <(bundle_items "$bundle")
         printf '  %d) %-12s %d of %d selected   %s\n' \
@@ -131,7 +139,7 @@ render_items() {
     local bundle=$1 i=1 item mark
     while IFS= read -r item; do
         [[ -n $item ]] || continue
-        if ((SELECTED[item])); then mark='x'; else mark=' '; fi
+        if picked "$item"; then mark='x'; else mark=' '; fi
         printf '  %d) [%s] %-14s %-26s %s\n' \
             "$i" "$mark" "$item" "$(item_title "$item")" "$(item_source_label "$item")"
         i=$((i + 1))
@@ -141,7 +149,7 @@ render_items() {
 selected_count() {
     local n=0 item
     for item in "${ITEMS[@]}"; do
-        ((SELECTED[item])) && n=$((n + 1))
+        if picked "$item"; then n=$((n + 1)); fi
     done
     printf '%s' "$n"
 }
@@ -149,7 +157,7 @@ selected_count() {
 selection() {
     local item
     for item in "${ITEMS[@]}"; do
-        ((SELECTED[item])) && printf '%s\n' "$item"
+        if picked "$item"; then printf '%s\n' "$item"; fi
     done
 }
 
@@ -172,10 +180,10 @@ pick_bundle() {
         case $pick in
             b | B | '') return 0 ;;
             a | A)
-                for item in "${items[@]}"; do SELECTED[item]=1; done
+                for item in "${items[@]}"; do SELECTED[$item]=1; done
                 ;;
             n | N)
-                for item in "${items[@]}"; do SELECTED[item]=0; done
+                for item in "${items[@]}"; do SELECTED[$item]=0; done
                 ;;
             i | I) return 1 ;;
             *[!0-9]*)
@@ -184,10 +192,10 @@ pick_bundle() {
             *)
                 if ((pick >= 1 && pick <= ${#items[@]})); then
                     item=${items[pick - 1]}
-                    if ((SELECTED[item])); then
-                        SELECTED[item]=0
+                    if picked "$item"; then
+                        SELECTED[$item]=0
                     else
-                        SELECTED[item]=1
+                        SELECTED[$item]=1
                     fi
                 else
                     warn "there is no item $pick in $bundle"
