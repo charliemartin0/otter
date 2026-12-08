@@ -59,6 +59,23 @@ phase_is_done() {
     return 1
 }
 
+# phase_is_work <phase> -> 0 when that phase is one that writes a disk.
+#
+# The installer uses this to decide whether it may take the console from another
+# installer with --takeover: the five work phases must never be interrupted (a
+# half-written machine is the one failure this program cannot undo), while an
+# empty marker or the summary screen means the other one is only at a question.
+# It checks the same WORK_PHASES array the phases run from, so the gate cannot
+# drift from the phases it guards (otter#100).
+phase_is_work() {
+    local want=${1:-} phase
+    [[ -n $want ]] || return 1
+    for phase in "${WORK_PHASES[@]}"; do
+        [[ $want == "$phase" ]] && return 0
+    done
+    return 1
+}
+
 # phase_next -> the first work phase not yet recorded, or nothing when all are
 # complete. A resume starts here.
 phase_next() {
