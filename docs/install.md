@@ -46,8 +46,9 @@ The role decides what the machine is:
   `otter-apps` and `otter-update`, builds the kit image, and boots headless
   (`multi-user.target`).
 - **client** - a machine a person sits at. It installs KDE Plasma on Wayland,
-  SDDM, PipeWire, Mesa and NetworkManager, plus `otter-client`, the
-  `otter-apps` picker and `otter-update`.
+  SDDM, PipeWire, Mesa, NetworkManager and the device firmware a real machine
+  needs (Wi-Fi, GPU, Bluetooth; see [Device firmware](#device-firmware-client-role)),
+  plus `otter-client`, the `otter-apps` picker and `otter-update`.
 
 The host name is `/etc/hostname` and the name the machine gets on the tailnet
 (MagicDNS). No address is ever configured anywhere.
@@ -68,8 +69,9 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   once (never echoed, never written to a file); a failed join is reported and
   does not stop the install.
 - **No package question.** The role's package set is fixed, and its content is
-  in the packages, not in the installer: `files/desktop.packages` for the
-  client's desktop, the `[otter]` packages for both roles.
+  in the packages, not in the installer: `files/desktop.packages` and
+  `files/client-firmware.packages` for a client's desktop and firmware, the
+  `[otter]` packages for both roles.
 - **No pairing.** The installed server pairs at its first boot; see
   [first-boot.md](first-boot.md).
 - **The bootloader** follows the firmware the ISO booted under (see below).
@@ -89,7 +91,7 @@ Every run installs in the same six steps, and each one is printed as it starts:
 | --- | --- |
 | `partition` | GPT layout for the firmware mode, filesystems, mount at `/mnt` (and the ESP at `/mnt/boot`), and the install state file |
 | `base` | `pacman -Sy`, `pacstrap` of the base system, the `[otter]` repo staged onto the target, and the target's own pacman sources |
-| `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set and `otter-client` on a client |
+| `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set, the device firmware and `otter-client` on a client |
 | `configure` | `/etc/fstab`, host name, locale and time zone, network stack, accounts (the agent user before the admin), sshd, the kit image, this host's `host.conf` and motd, the tailnet join when a key was supplied |
 | `bootloader` | kernel and initramfs into `/boot`, then systemd-boot on the ESP or GRUB on the BIOS boot partition, with the entry and assertions |
 | `done` | the summary, the initial password, what the machine does next, and the reboot |
@@ -109,6 +111,62 @@ Each finished phase is recorded on the target disk in `/.otter-install-state`:
 
 The file holds no secret. It is what makes resume possible and what stops a
 second run from wiping a machine that already boots.
+
+## Device firmware (client role)
+
+A real machine does not run on the kernel alone: its Wi-Fi, graphics and
+Bluetooth each need a vendor blob from `/usr/lib/firmware` before the kernel
+will bring them up. On Arch `linux-firmware` is only an **optional** dependency
+of the kernel, so nothing installs it by accident - an installed client without
+it boots to a desktop with no Wi-Fi and, on some machines, no accelerated
+graphics. No VM run ever noticed, because virtio needs no firmware; a laptop
+does. That is otter#79.
+
+A client's `packages` phase therefore installs
+[`files/client-firmware.packages`](../pkg/otter-installer/files/client-firmware.packages),
+Arch's per-vendor splits rather than the `linux-firmware` meta package:
+
+| Package | What a machine loads from it | Installed |
+| --- | --- | --- |
+| `linux-firmware-intel` | `iwlwifi` (Intel Wi-Fi, Wi-Fi 7 included), `i915` and `xe` GPU firmware | 142 MiB |
+| `linux-firmware-nvidia` | the GSP firmware `nouveau` loads on NVIDIA GPUs | 104 MiB |
+| `linux-firmware-amdgpu` | Radeon GPUs | 28 MiB |
+| `linux-firmware-atheros` | Qualcomm Atheros Wi-Fi and Bluetooth (`ath10k`, `ath11k`, `qca`) | 53 MiB |
+| `linux-firmware-broadcom` | `brcmfmac` Wi-Fi, cypress, `bnx2` ethernet | 13 MiB |
+| `linux-firmware-mediatek` | MediaTek and Ralink Wi-Fi (`mt76`, `rt2x00`) | 37 MiB |
+| `linux-firmware-realtek` | Realtek Wi-Fi (`rtw88`, `rtw89`), `rtlwifi`, `rtl_nic` | 9 MiB |
+| `linux-firmware-other` | unsorted leftovers: DVB tuners, ISH, assorted devices | 21 MiB |
+| `wireless-regdb` | the per-country channel and power limits `cfg80211` reads before it transmits (brings `iw`) | 0.3 MiB |
+| `bluez`, `bluez-utils` | the Bluetooth daemon, enabled at boot, and `bluetoothctl`/`btmgmt`/`btmon` | 6 MiB |
+
+That is **about 414 MiB installed and 396 MiB downloaded** per client, on top of
+the desktop. The meta package it replaces is 419 MiB, so the split is not about
+the size: the list says what a client is for, one family can be dropped without
+arguing with a meta package, and a **server installs none of it** - it is a
+wired, headless machine with no firmware work to do, and the installer fails the
+install if a server target ever gets one of these packages.
+
+The installer does not stop at installing packages: it resolves the firmware
+names the *target's own* `iwlwifi` module asks kmod for against
+`/usr/lib/firmware` (Arch ships them zstd-compressed, so `x.ucode` resolves
+through `x.ucode.zst`), checks the GPU and Wi-Fi families are on disk, and fails
+in the `packages` phase - while the console can still name the gap - if any of
+it is missing.
+
+What this proves is that the machine *has* what its hardware asks for. Whether a
+card then associates, or a GPU reaches full clocks, is the card's and the
+driver's business: no VM can answer it, and the answer arrives on real hardware.
+
+Two things are deliberately not here:
+
+- **Installing over Wi-Fi.** The live environment runs `systemd-networkd` with
+  no NetworkManager and no `iwd`, and carries no firmware of its own, so a
+  laptop with no ethernet port needs a USB dongle or a phone tether to install.
+  Fixing that is a live-image decision (add `iwd` plus the Wi-Fi firmware
+  families), not a firmware one; it is the second half of otter#79.
+- **The KDE Bluetooth applet.** `bluedevil` is not in the desktop set, so a
+  client's Bluetooth is usable from a console (`bluetoothctl`) and not from the
+  panel. Adding it is a one-line change to `files/desktop.packages`.
 
 ## Resume
 

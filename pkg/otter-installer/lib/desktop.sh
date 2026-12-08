@@ -78,6 +78,13 @@ dns=systemd-resolved
 CONF
 systemctl enable NetworkManager.service >/dev/null
 
+# Bluetooth hardware is on every laptop, and bluez is on the client's firmware
+# list (lib/firmware.sh) for that reason: the daemon has to start, or a client
+# with a radio and its firmware still could not pair anything. bluez-utils
+# carries bluetoothctl, the console side of it; the KDE applet (bluedevil) is
+# not in the desktop set.
+systemctl enable bluetooth.service >/dev/null
+
 # SDDM starts at boot and starts Plasma on Wayland. Its greeter stays on X11:
 # sddm's Wayland greeter is marked experimental and needs a second compositor
 # (weston or kwin as kiosk) for the login screen alone, while the session the
@@ -133,6 +140,8 @@ pacman -Q sddm plasma-desktop plasma-workspace pipewire wireplumber plasma-nm >/
     fail "the default systemd target is $(systemctl get-default), not graphical.target"
 systemctl is-enabled NetworkManager.service >/dev/null ||
     fail "NetworkManager.service is not enabled: the desktop would boot without a network applet's backend"
+systemctl is-enabled bluetooth.service >/dev/null ||
+    fail "bluetooth.service is not enabled: a client with Bluetooth hardware would have no daemon"
 EOF
 }
 

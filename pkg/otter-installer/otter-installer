@@ -35,6 +35,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 . "$libdir/role.sh"
 # shellcheck source=/dev/null
 . "$libdir/desktop.sh"
+# shellcheck source=/dev/null
+. "$libdir/firmware.sh"
 
 LOCK=$RUN_DIR/installer.lock
 PIDFILE=$RUN_DIR/installer.pid
@@ -440,6 +442,7 @@ phase_packages() {
         server_install_holt
     else
         install_client_desktop_packages
+        install_client_firmware
         client_install_packages
     fi
 }
@@ -462,6 +465,7 @@ phase_configure() {
         create_kit_dirs
         configure_sshd "$password_auth"
         server_multi_user
+        server_assert_no_firmware
         server_build_image
         server_enable_holt
         server_motd

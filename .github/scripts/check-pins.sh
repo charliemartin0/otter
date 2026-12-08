@@ -108,55 +108,63 @@ if (( ${#problems[@]} == 0 && ${#pins[@]} > 0 )); then
     fi
 fi
 
-# The client role installs its desktop into the target at install time, from
-# these same repos (pkg/otter-installer/files/desktop.packages). A package that
+# The client role installs its desktop and its device firmware into the target
+# at install time, from these same repos
+# (pkg/otter-installer/files/{desktop,client-firmware}.packages). A package that
 # left the repos would therefore fail on the installed machine, after the disk
-# was wiped - resolve the whole set here instead, where the build can stop.
+# was wiped - resolve each set here instead, where the build can stop.
 #
-# Two sources, and the list mixes them: remote repos (everything from Arch and
+# Two sources, and each list mixes them: remote repos (everything from Arch and
 # CachyOS) and the local [otter] repo this build produces from pkg/. The config
 # above has [otter] stripped, so remote resolution cannot see those, and asking
 # pacman for one would fail on a false alarm. A name built from pkg/ is checked
 # differently: the build will produce it, and build-repo.sh fails loudly if its
 # PKGBUILD is broken.
-desktop_list=$repo_root/pkg/otter-installer/files/desktop.packages
-desktop_count=0
-if [[ -f $desktop_list ]]; then
-    mapfile -t desktop_packages < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$desktop_list")
-    desktop_count=${#desktop_packages[@]}
-    if (( desktop_count == 0 )); then
-        problems+=("the client desktop package list ($desktop_list) is empty")
-    else
-        local_packages=()
-        for pkgbuild in "$repo_root"/pkg/*/PKGBUILD; do
-            [[ -f $pkgbuild ]] || continue
-            name=$(sed -n 's/^pkgname=\([^[:space:]]*\).*/\1/p' "$pkgbuild" | head -n1)
-            [[ -n $name ]] && local_packages+=("$name")
-        done
-        remote_desktop=()
-        local_desktop=()
-        for entry in "${desktop_packages[@]}"; do
-            if printf '%s\n' "${local_packages[@]}" | grep -qxF -- "$entry"; then
-                local_desktop+=("$entry")
-            else
-                remote_desktop+=("$entry")
-            fi
-        done
-        if (( ${#local_desktop[@]} > 0 )); then
-            printf 'check-pins: client desktop, built from pkg/: %s\n' "${local_desktop[*]}"
-        fi
-        if (( ${#remote_desktop[@]} > 0 )) &&
-           ! pacman -S --print --noconfirm --print-format '%n' --config "$conf" -- "${remote_desktop[@]}" \
-               >"$work_dir/desktop-resolve.txt" 2>"$work_dir/desktop-resolve.err"; then
-            while IFS= read -r error; do
-                problems+=("the client desktop set does not resolve: $error")
-            done < <(grep -E '^error:' "$work_dir/desktop-resolve.err" || true)
-            if (( ${#problems[@]} == 0 )); then
-                problems+=("the client desktop set does not resolve; see $work_dir/desktop-resolve.err")
-            fi
-        fi
+local_packages=()
+for pkgbuild in "$repo_root"/pkg/*/PKGBUILD; do
+    [[ -f $pkgbuild ]] || continue
+    name=$(sed -n 's/^pkgname=\([^[:space:]]*\).*/\1/p' "$pkgbuild" | head -n1)
+    [[ -n $name ]] && local_packages+=("$name")
+done
+
+client_sets=()
+check_client_set() {
+    local label=$1 list=$2
+    local -a entries=() remote=() built=()
+    local entry found=0 errfile
+    if [[ ! -f $list ]]; then
+        return 0
     fi
-fi
+    mapfile -t entries < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$list")
+    if (( ${#entries[@]} == 0 )); then
+        problems+=("the client $label package list ($list) is empty")
+        return 0
+    fi
+    for entry in "${entries[@]}"; do
+        if printf '%s\n' "${local_packages[@]}" | grep -qxF -- "$entry"; then
+            built+=("$entry")
+        else
+            remote+=("$entry")
+        fi
+    done
+    if (( ${#built[@]} > 0 )); then
+        printf 'check-pins: client %s, built from pkg/: %s\n' "$label" "${built[*]}"
+    fi
+    errfile=$work_dir/client-$label-resolve.err
+    if (( ${#remote[@]} > 0 )) &&
+       ! pacman -S --print --noconfirm --print-format '%n' --config "$conf" -- "${remote[@]}" \
+           >"$work_dir/client-$label-resolve.txt" 2>"$errfile"; then
+        while IFS= read -r entry; do
+            problems+=("the client $label set does not resolve: $entry")
+            found=1
+        done < <(grep -E '^error:' "$errfile" || true)
+        (( found )) || problems+=("the client $label set does not resolve; see $errfile")
+    fi
+    client_sets+=("${list#"$repo_root/"}: ${#entries[@]} packages")
+}
+
+check_client_set desktop "$repo_root/pkg/otter-installer/files/desktop.packages"
+check_client_set firmware "$repo_root/pkg/otter-installer/files/client-firmware.packages"
 
 if (( ${#problems[@]} > 0 )); then
     {
@@ -180,14 +188,17 @@ fi
     echo '| package | pinned | repos now have | status |'
     echo '| --- | --- | --- | --- |'
     printf '%s\n' "${table_rows[@]}"
-    if (( desktop_count > 0 )); then
+    if (( ${#client_sets[@]} > 0 )); then
         echo
-        echo "### Client desktop set"
+        echo "### Client package sets"
         echo
-        echo "\`pkg/otter-installer/files/desktop.packages\`: $desktop_count packages, all resolve against the configured repos."
+        for entry in "${client_sets[@]}"; do
+            printf '\140%s\140: %s, all resolve against the configured repos.\n' \
+                "${entry%: *}" "${entry##*: }"
+        done
     fi
 } >>"$summary"
 printf 'check-pins: all pins resolve\n'
-if (( desktop_count > 0 )); then
-    printf 'check-pins: client desktop set resolves (%d packages)\n' "$desktop_count"
-fi
+for entry in "${client_sets[@]}"; do
+    printf 'check-pins: client %s resolves (%s)\n' "${entry%: *}" "${entry##*: }"
+done
