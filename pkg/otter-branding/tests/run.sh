@@ -55,7 +55,10 @@ for path in \
     files/sddm-theme/backgrounds.js \
     files/sddm-theme/metadata.desktop \
     files/sddm-theme/theme.conf \
-    files/sddm.conf.d/10-otter.conf \
+    files/sddm.conf.d/20-otter-theme.conf \
+    files/xdg/kdeglobals \
+    files/xdg/kwinrc \
+    files/xdg/kscreenlockerrc \
     files/brand/otter-mark.svg \
     files/brand/otter-wordmark.svg \
     files/xdg/autostart/otter-branding.desktop; do
@@ -119,6 +122,28 @@ check(scheme.count("[Colors:") == 8, f"expected 8 colour groups, found {scheme.c
 
 light = Path("files/color-schemes/Otter-Light.colors").read_text()
 check("ColorScheme=OtterLight" in light, "the light scheme must name itself OtterLight")
+
+sddm = Path("files/sddm.conf.d/20-otter-theme.conf").read_text()
+check("Current=otter" in sddm, "the SDDM drop-in must select the otter theme")
+check(not Path("files/sddm.conf.d/10-otter.conf").exists(),
+      "the package must not ship the file name the installer writes, or one overwrites the other")
+check("LookAndFeelPackage=org.otter.desktop" in defaults,
+      "the theme's own defaults must select the Otter global theme")
+
+kdeglobals = Path("files/xdg/kdeglobals").read_text()
+check("[KDE]" in kdeglobals and "LookAndFeelPackage=org.otter.desktop" in kdeglobals,
+      "the system default must select the Otter global theme")
+
+lock = Path("files/xdg/kscreenlockerrc").read_text()
+check("[Greeter]" in lock and "WallpaperPlugin=org.kde.image" in lock,
+      "the lock screen must use the image wallpaper plugin")
+check("/usr/share/wallpapers/Otter/contents/images/" in lock,
+      "the lock screen must use an Otter painting, not Breeze's default")
+check("PreviewImage=" in lock, "the lock screen KCM reads PreviewImage for its thumbnail")
+
+kwin = Path("files/xdg/kwinrc").read_text()
+check("[Input]" in kwin and "NaturalScroll=true" in kwin,
+      "natural scrolling must be the system default")
 check("[Colors:Selection]" in light, "the light scheme needs a selection group")
 
 sddm = Path("files/sddm-theme/Main.qml").read_text()

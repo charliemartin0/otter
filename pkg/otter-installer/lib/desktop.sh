@@ -77,8 +77,13 @@ systemctl enable bluetooth.service >/dev/null
 # sddm's Wayland greeter is marked experimental and needs a second compositor
 # (weston or kwin as kiosk) for the login screen alone, while the session the
 # person then uses is Plasma on Wayland either way.
+#
+# This is the greeter's own file, and its name must never collide with
+# otter-branding's 20-otter-theme.conf: they used to share 10-otter.conf, and
+# this later write silently replaced the theme selection, so the Otter login
+# theme was installed and never used (#110).
 install -d -m 0755 /etc/sddm.conf.d
-cat >/etc/sddm.conf.d/10-otter.conf <<'CONF'
+cat >/etc/sddm.conf.d/10-otter-greeter.conf <<'CONF'
 [General]
 DisplayServer=x11
 Numlock=on
@@ -130,6 +135,20 @@ systemctl is-enabled NetworkManager.service >/dev/null ||
     fail "NetworkManager.service is not enabled: the desktop would boot without a network applet's backend"
 systemctl is-enabled bluetooth.service >/dev/null ||
     fail "bluetooth.service is not enabled: a client with Bluetooth hardware would have no daemon"
+
+# The branding is only real if the installed configs select it. These are the
+# exact keys SDDM, Plasma and the lock screen read, checked on the target
+# before the reboot rather than on a screenshot after it (#110).
+grep -qsE '^Current=otter$' /etc/sddm.conf.d/*.conf ||
+    fail "no SDDM drop-in selects the otter theme: the login screen would be Breeze"
+grep -qs '^LookAndFeelPackage=org.otter.desktop$' /etc/xdg/kdeglobals ||
+    fail "LookAndFeelPackage is not org.otter.desktop: Plasma would start on Breeze"
+grep -qs '^WallpaperPlugin=org.kde.image$' /etc/xdg/kscreenlockerrc ||
+    fail "the lock screen has no Otter wallpaper: it would fall back to Breeze's"
+grep -qs '/usr/share/wallpapers/Otter/' /etc/xdg/kscreenlockerrc ||
+    fail "the lock-screen config does not name an Otter painting"
+grep -qs '^NaturalScroll=true$' /etc/xdg/kwinrc ||
+    fail "natural scrolling is not the system default"
 EOF
 }
 

@@ -16,8 +16,10 @@ a Plasma upgrade is a non-event.
 | Icons, style, decoration | Breeze, recoloured by the scheme |
 | Fonts | Inter for the interface, JetBrains Mono for the terminal |
 | Wallpaper | `/usr/share/wallpapers/Otter` — 30 works, one hour each, random order, read through `/usr/share/backgrounds/otter` |
-| Login screen | the **Otter** SDDM theme |
+| Login screen | the **Otter** SDDM theme (`/etc/sddm.conf.d/20-otter-theme.conf`) |
+| Lock screen | an **Otter** painting (`/etc/xdg/kscreenlockerrc`) |
 | Terminal | Konsole profile and colour scheme **Otter** |
+| Scrolling | natural (two fingers down moves the content down) |
 
 ## Applying it
 
@@ -45,7 +47,17 @@ plasma-apply-wallpaperimage /usr/share/wallpapers/Next/contents/images/5120x2880
 ```
 
 and pick **Breeze** in System Settings → Login Screen (SDDM), or remove
-`/etc/sddm.conf.d/10-otter.conf`.
+`/etc/sddm.conf.d/20-otter-theme.conf`.
+
+## System defaults, not user config
+
+Three things are shipped as `/etc/xdg` defaults so a fresh user gets them and a
+person who prefers otherwise keeps their choice (the person's own
+`~/.config/kdeglobals`, `kwinrc` or `kscreenlockerrc` wins):
+
+- `kdeglobals` — the **Otter** global theme;
+- `kwinrc` — natural scrolling;
+- `kscreenlockerrc` — the lock-screen painting.
 
 ## Your own wallpaper folder
 
