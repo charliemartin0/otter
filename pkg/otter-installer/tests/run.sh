@@ -142,7 +142,9 @@ otter-client
 otter-apps
 otter-update
 otter-wifi
-github-cli" "$(client_role_packages)"
+github-cli
+qemu-desktop
+edk2-ovmf" "$(client_role_packages)"
 expect_eq "role packages: the server's set" \
     "git
 ripgrep
