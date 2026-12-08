@@ -390,7 +390,7 @@ cat >"$stub/join-status.json" <<'EOF'
   "BackendState": "Running",
   "Self": {
     "DNSName": "otter-client.tailnet-abc.ts.net.",
-    "TailscaleIPs": ["100.102.1.61"],
+    "TailscaleIPs": ["100.64.0.2"],
     "Tags": ["tag:raft-client"],
     "Online": true
   },
@@ -400,12 +400,12 @@ cat >"$stub/join-status.json" <<'EOF'
       "HostName": "otter",
       "Online": true,
       "Tags": ["tag:raft-server"],
-      "TailscaleIPs": ["100.76.229.51"]
+      "TailscaleIPs": ["100.64.0.1"]
     }
   }
 }
 EOF
-printf 'otter.tailnet-abc.ts.net 100.76.229.51\n' >"$stub/getent.map"
+printf 'otter.tailnet-abc.ts.net 100.64.0.1\n' >"$stub/getent.map"
 sed 's/OTTER_TAILSCALE_JOINED="yes"/OTTER_TAILSCALE_JOINED="no"/' \
     "$here/host.conf" >"$stub/host.conf"
 
@@ -418,11 +418,11 @@ out=$(OTTER_HOST_CONF=$stub/host.conf STUB_TAILSCALE_LOG=$join_log \
 rc=$?
 expect_eq "join: exit 0" 0 "$rc"
 expect_in "join: names the node and the tag it really carries" \
-    "joined otter-client.tailnet-abc.ts.net (100.102.1.61)  tags: tag:raft-client" "$out"
+    "joined otter-client.tailnet-abc.ts.net (100.64.0.2)  tags: tag:raft-client" "$out"
 expect_in "join: resolves the server by MagicDNS" \
-    "server: otter.tailnet-abc.ts.net -> 100.76.229.51" "$out"
+    "server: otter.tailnet-abc.ts.net -> 100.64.0.1" "$out"
 expect_in "join: proves the path as root over the tailnet" \
-    "path: ssh root@otter.tailnet-abc.ts.net (tailnet 100.76.229.51) answered a no-op" "$out"
+    "path: ssh root@otter.tailnet-abc.ts.net (tailnet 100.64.0.1) answered a no-op" "$out"
 expect_missing "join: never echoes the key" "$join_key" "$out"
 expect_missing "join: the key never reaches tailscale's argv" "$join_key" "$(cat "$join_log")"
 expect_in "join: hands tailscaled a file, not the key" "--auth-key=file:" "$(cat "$join_log")"
@@ -455,12 +455,12 @@ cat >"$stub/join-wrong-tag.json" <<'EOF'
   "BackendState": "Running",
   "Self": {
     "DNSName": "otter-client.tailnet-abc.ts.net.",
-    "TailscaleIPs": ["100.102.1.61"],
+    "TailscaleIPs": ["100.64.0.2"],
     "Tags": ["tag:raft-server"],
     "Online": true
   },
   "Peer": {"nodekey:server": {"DNSName": "otter.tailnet-abc.ts.net.", "HostName": "otter",
-    "Online": true, "Tags": ["tag:raft-server"], "TailscaleIPs": ["100.76.229.51"]}}
+    "Online": true, "Tags": ["tag:raft-server"], "TailscaleIPs": ["100.64.0.1"]}}
 }
 EOF
 out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-wrong-tag.json \
@@ -482,7 +482,7 @@ expect_in "join: reports the backend state" "backend state 'NeedsLogin'" "$out"
 cat >"$stub/join-no-server.json" <<'EOF'
 {
   "BackendState": "Running",
-  "Self": {"DNSName": "otter-client.tailnet-abc.ts.net.", "TailscaleIPs": ["100.102.1.61"],
+  "Self": {"DNSName": "otter-client.tailnet-abc.ts.net.", "TailscaleIPs": ["100.64.0.2"],
            "Tags": ["tag:raft-client"], "Online": true},
   "Peer": {"nodekey:laptop": {"DNSName": "laptop.tailnet-abc.ts.net.", "HostName": "laptop",
     "Online": true, "Tags": ["tag:raft-client"], "TailscaleIPs": ["100.64.0.5"]}}
@@ -497,10 +497,10 @@ expect_in "join: names the missing tag" "no machine carries tag:raft-server" "$o
 cat >"$stub/join-offline.json" <<'EOF'
 {
   "BackendState": "Running",
-  "Self": {"DNSName": "otter-client.tailnet-abc.ts.net.", "TailscaleIPs": ["100.102.1.61"],
+  "Self": {"DNSName": "otter-client.tailnet-abc.ts.net.", "TailscaleIPs": ["100.64.0.2"],
            "Tags": ["tag:raft-client"], "Online": true},
   "Peer": {"nodekey:server": {"DNSName": "otter.tailnet-abc.ts.net.", "HostName": "otter",
-    "Online": false, "Tags": ["tag:raft-server"], "TailscaleIPs": ["100.76.229.51"]}}
+    "Online": false, "Tags": ["tag:raft-server"], "TailscaleIPs": ["100.64.0.1"]}}
 }
 EOF
 out=$(OTTER_HOST_CONF=$stub/host.conf STUB_JOIN_STATUS=$stub/join-offline.json \

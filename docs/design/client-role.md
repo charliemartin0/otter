@@ -80,7 +80,7 @@ another tailnet member, and the rule's `users:` entry — not sshd's own account
 
     [charlie@otter-client /]$ ssh otter-2 'hostname'
     tailscale: tailnet policy does not permit you to SSH as user "charlie"
-    Connection closed by 100.64.120.36 port 22
+    Connection closed by 100.64.0.3 port 22
 
 The package still ships `/etc/ssh/ssh_config.d/50-otter.conf` (bounded
 `ConnectTimeout`, keepalives) and `otter-client ssh --transport openssh`, because
