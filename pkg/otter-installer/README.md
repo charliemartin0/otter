@@ -136,6 +136,13 @@ for the installed system: one `/etc/systemd/network/20-wired.network` file, the
 same one in both. The live ISO's bring-up is this file and two enabled units;
 before it, the live environment had no network stack at all.
 
+The file matches `en* eth* usb*`. The USB part is not decoration: an install on
+a machine with no ethernet socket goes over a USB adapter or a tethered phone,
+which appear as `enx<mac>`, `enp0s20f0u1` or `usb0`, and an image that matched
+only `en*`/`eth*` left exactly those machines with no network and no install.
+`wlan*` is deliberately absent: systemd-networkd cannot associate, so wireless
+is NetworkManager plus `otter-wifi`, which is otter#83.
+
 The **server** keeps that stack. The **client** switches its target to
 `NetworkManager` when the desktop is configured (lib/desktop.sh): a laptop's
 wifi, VPNs and the Plasma applet are all NetworkManager's, and a client left on

@@ -47,6 +47,12 @@ same way. DHCP means no address is configured anywhere, on the ISO or on the
 installed system; a host that needs a static address adds another `.network`
 file.
 
+Its `Name=` glob is `en* eth* usb*` rather than `en* eth*`: a machine with no
+ethernet socket is installed from a USB adapter (`enx<mac>`, `enp0s20f0u1`) or a
+tethered phone (`usb0`), and those must come up without anyone hand-editing a
+file on a read-only image. `wlan*` is not in the glob because
+systemd-networkd cannot associate; wireless in the live image is otter#83.
+
 The live environment also carries `podman` and `tailscale`, because the join and
 (for a server) the kit image build happen *in the live environment* while the
 target is still a mount, writing into the target's own state directories. The
