@@ -1,0 +1,703 @@
+#!/usr/bin/env bash
+# otter-verify - the milestone's claim, checked on the machine.
+#
+# A reinstall is the only way a milestone reaches a machine, so "did the install
+# work?" cannot be answered by the person who walked it. This command answers it:
+# every claim the install makes (role, identity, encryption, the ESP, the three
+# keyboard places, locale, the serial console, the tailnet, pairing, the kit, the
+# default apps, the power profile, the disk's own installer) is one line, PASS,
+# FAIL or SKIP, and the exit code is non-zero when any of them failed.
+#
+# It is honest about an imperfect machine on purpose. A client that is not on a
+# tailnet, an unencrypted root, an initramfs without the keymap: those are FAILs
+# with the sentence that says what to do about them, because a verification that
+# only passes on a perfect machine verifies nothing. SKIP is reserved for a check
+# that does not apply to this role or cannot be measured here (no root, a
+# milestone that has not landed yet), never for a check that failed.
+#
+# Read-only: it mounts nothing, writes nothing, and needs no root for the checks
+# that can be answered from files and lsblk. Run it as root to have the LUKS
+# header, the kit's store and the image store read too.
+#
+# The two environment variables exist for the tests: OTTER_VERIFY_ROOT makes
+# every file read relative to a fixture tree, OTTER_VERIFY_STUBS points at a
+# directory of executables that answer for lsblk, tailscale, pacman and friends.
+# A machine with neither runs the real commands against the real disk.
+set -uo pipefail
+
+prog=otter-verify
+version=0.1.0
+
+ROOT=${OTTER_VERIFY_ROOT:-}
+STUBS=${OTTER_VERIFY_STUBS:-}
+
+PASSED=()
+FAILED=()
+SKIPPED=()
+
+usage() {
+    cat <<EOF
+usage: $prog [--check NAME] [--list] [--help] [--version]
+
+Checks the claims an Otter install makes, on the machine it made them on: one
+PASS, FAIL or SKIP line each, and exit 1 when anything failed.
+
+  (no options)   every check for this machine's role
+  --list         the check names, in order
+  --check NAME   one check only, and its own exit code
+  --help         this text
+  --version      the version
+
+exit 0  every check passed or did not apply
+exit 1  at least one check FAILED
+exit 2  a usage error
+
+SKIP is a check that does not apply to this role, or that cannot be measured
+without root - never a check that failed. Run as root for the encrypted root's
+LUKS header, the kit's pairing credential and the image store.
+EOF
+}
+
+# --- reading a machine ------------------------------------------------------
+
+# vrun <command> [args] -> the command, or the fixture's answer for it.
+vrun() {
+    local cmd=$1
+    shift
+    if [[ -n $STUBS && -x $STUBS/$cmd ]]; then
+        "$STUBS/$cmd" "$@"
+        return
+    fi
+    command -v "$cmd" >/dev/null 2>&1 || return 127
+    "$cmd" "$@"
+}
+
+have() {
+    [[ -n $STUBS && -x $STUBS/$1 ]] && return 0
+    command -v "$1" >/dev/null 2>&1
+}
+
+# Root opens the checks that read a block device or another user's store. A
+# fixture tree counts as root: it is a machine's evidence, not a privilege.
+is_root() {
+    ((EUID == 0)) || [[ -n $ROOT ]]
+}
+
+# vread <path> -> that file's contents on this machine, or from the fixture.
+vread() {
+    [[ -r $ROOT$1 ]] || return 1
+    cat -- "$ROOT$1"
+}
+
+# vkey <file> <KEY> -> KEY="value" or KEY=value from a shell-ish config file.
+vkey() {
+    local file=$1 key=$2 line
+    line=$(vread "$file" 2>/dev/null | sed -nE "s/^${key}=\"?([^\"#]*)\"?[[:space:]]*$/\1/p" | tail -n1) || true
+    printf '%s' "${line%\"}"
+}
+
+# --- the report -------------------------------------------------------------
+
+row() {
+    printf '%-4s %-11s %s\n' "$1" "$2" "$3"
+}
+
+pass() {
+    PASSED+=("$1")
+    row PASS "$1" "$2"
+}
+
+fail() {
+    FAILED+=("$1")
+    row FAIL "$1" "$2"
+}
+
+skip() {
+    SKIPPED+=("$1")
+    row SKIP "$1" "$2"
+}
+
+CK_NAMES=(role identity encryption esp keymap locale serial tailnet pairing kit apps power iso)
+
+# --- checks -----------------------------------------------------------------
+
+conf=/etc/otter/host.conf
+ROLE=
+HOSTNAME=
+ADMIN_USER=
+
+read_role() {
+    ROLE=$(vkey "$conf" OTTER_ROLE)
+    HOSTNAME=$(vkey "$conf" OTTER_HOSTNAME)
+    ADMIN_USER=$(vkey "$conf" OTTER_ADMIN_USER)
+    [[ -n $HOSTNAME ]] || HOSTNAME=$(vread /etc/hostname 2>/dev/null | head -n1)
+}
+
+check_role() {
+    local pkg installed line
+    read_role
+    if [[ -z $ROLE ]]; then
+        fail role "there is no /etc/otter/host.conf with OTTER_ROLE: this machine was not installed by otter-installer"
+        return
+    fi
+    if [[ $ROLE != client && $ROLE != server ]]; then
+        fail role "host.conf says OTTER_ROLE='$ROLE', which is neither client nor server: no role package matches it"
+        return
+    fi
+    case $ROLE in
+        client) pkg=otter-client ;;
+        server) pkg=otter-holt ;;
+    esac
+    installed=$(vrun pacman -Q "$pkg" 2>/dev/null | head -n1) || true
+    if [[ -z $installed ]]; then
+        fail role "host.conf says $ROLE, but $pkg is not installed: the role's own package is missing"
+        return
+    fi
+    line="$ROLE"
+    [[ -n $HOSTNAME ]] && line+=" on $HOSTNAME"
+    pass role "$line, $installed"
+}
+
+# os-release is the distro's identity; /usr/lib/otter/version is the same answer
+# for machines; otter-release is the package that writes both. Three files that
+# must agree, and the one failure that is not cosmetic: a disk carrying the live
+# medium's identity calls itself a live medium after it boots.
+check_identity() {
+    local name id pretty ver rel file_ver pkg_rel
+    name=$(vkey /etc/os-release NAME)
+    id=$(vkey /etc/os-release ID)
+    pretty=$(vkey /etc/os-release PRETTY_NAME)
+    ver=$(vkey /etc/os-release VERSION)
+    rel=$(vkey /usr/lib/otter/version OTTER_RELEASE)
+    file_ver=$(vkey /usr/lib/otter/version OTTER_VERSION)
+    pkg_rel=$(vrun pacman -Q otter-release 2>/dev/null | awk '{print $2}' | head -n1) || true
+
+    if [[ -z $name ]]; then
+        fail identity "there is no /etc/os-release: this is not an Otter system"
+        return
+    fi
+    if [[ $name != Otter || $id != otter ]]; then
+        fail identity "os-release says NAME='$name' ID='$id': an Otter install is NAME=\"Otter\" ID=otter (otter-release owns the file)"
+        return
+    fi
+    if [[ $pretty == *'(live'* || $ver == *'(live'* ]]; then
+        fail identity "os-release $pretty still identifies this machine as the live medium: the disk carries the ISO's identity, not an installed release (CHA-162; the next install rewrites it)"
+        return
+    fi
+    if [[ -n $rel && -n $pkg_rel && $rel != "$pkg_rel" ]]; then
+        fail identity "otter-release is $pkg_rel but /usr/lib/otter/version records OTTER_RELEASE=$rel: the release files disagree"
+        return
+    fi
+    if [[ -z $rel ]]; then
+        fail identity "os-release is $pretty, but /usr/lib/otter/version is missing: nothing records this machine's release"
+        return
+    fi
+    pass identity "$pretty (ID=$id), release ${rel:-$file_ver} agrees with otter-release ${pkg_rel:-$rel}"
+}
+
+# The root filesystem's device chain, followed upward. A LUKS root shows up as a
+# dm-crypt device whose parent partition carries FSTYPE=crypto_LUKS, whatever the
+# mapper is called.
+root_source() {
+    vrun findmnt -no SOURCE / 2>/dev/null | head -n1
+}
+
+check_encryption() {
+    local src cur line type fstype pkname part='' dump v
+    read_role
+    if [[ $ROLE == server ]]; then
+        skip encryption "a server's root is deliberately unencrypted at this milestone: it boots unattended, so there is no passphrase to ask for"
+        return
+    fi
+    src=$(root_source)
+    if [[ -z $src ]]; then
+        fail encryption "the root filesystem's device cannot be read: findmnt reports nothing for /"
+        return
+    fi
+    cur=$src
+    local i
+    for i in 1 2 3 4 5; do
+        line=$(vrun lsblk -P -no NAME,TYPE,FSTYPE,PKNAME -- "$cur" 2>/dev/null | head -n1) || break
+        [[ -n $line ]] || break
+        eval "$line"
+        type=${TYPE:-}
+        fstype=${FSTYPE:-}
+        if [[ $type == crypt || $fstype == crypto_LUKS ]]; then
+            part=${PKNAME:+"/dev/$PKNAME"}
+            part=${part:-$cur}
+            break
+        fi
+        pkname=${PKNAME:-}
+        [[ -n $pkname ]] || break
+        cur=/dev/$pkname
+    done
+
+    if [[ -z $part ]]; then
+        if [[ $src == /dev/mapper/* ]]; then
+            fail encryption "root is $src, but the device underneath it is not a LUKS container this check can see"
+        else
+            fail encryption "root $src is not a LUKS2 container: the client role expects an encrypted root, so a stolen disk is readable (CHA-140)"
+        fi
+        return
+    fi
+
+    v=
+    if is_root && have cryptsetup; then
+        dump=$(vrun cryptsetup luksDump "$part" 2>/dev/null) || dump=
+        v=$(sed -n 's/^Version:[[:space:]]*//p' <<<"$dump" | head -n1)
+    fi
+    case $v in
+        2) pass encryption "root is LUKS2 on $part (mapper $src): the disk is unreadable without the passphrase" ;;
+        # LUKS version unreadable is a PASS on encryption with the gap named:
+        # the check exists to catch a plain filesystem, and it caught nothing.
+        '') pass encryption "root is a LUKS container on $part (mapper $src); its LUKS version was not read (run as root to check for LUKS2)" ;;
+        *) fail encryption "root is LUKS$v on $part: this milestone requires LUKS2 (CHA-140)" ;;
+    esac
+}
+
+# The ESP is where the kernel and initramfs live, because the loaders Arch and
+# CachyOS ship can read FAT and little else. The entry is systemd-boot's, at
+# /loader/entries; its linux/initrd lines are ESP-absolute paths.
+ESP_DIR=
+BOOT_ENTRY=
+INITRAMFS=
+KERNEL=
+
+find_boot_entry() {
+    local esp_src esp_fstype entry f linux_p initrd_p
+    ESP_DIR=
+    BOOT_ENTRY=
+    INITRAMFS=
+    KERNEL=
+    esp_src=$(vrun findmnt -no SOURCE /boot 2>/dev/null | head -n1)
+    if [[ -z $esp_src ]]; then
+        return 1
+    fi
+    esp_fstype=$(vrun findmnt -no FSTYPE /boot 2>/dev/null | head -n1)
+    [[ $esp_fstype == vfat ]] || return 1
+    ESP_DIR=$ROOT/boot
+
+    for entry in "$ESP_DIR"/loader/entries/*.conf; do
+        [[ -r $entry ]] || continue
+        linux_p=$(sed -n 's/^[[:space:]]*linux[[:space:]]\+//p' "$entry" | head -n1)
+        initrd_p=$(sed -n 's/^[[:space:]]*initrd[[:space:]]\+//p' "$entry" | head -n1)
+        [[ -n $linux_p && -n $initrd_p ]] || continue
+        [[ ${entry##*/} == otter*.conf ]] || continue
+        # The disk's own installer entry is also called otter-*.conf, and its
+        # kernel is the ISO's: the installed root is the entry that names a
+        # root= device and does not loop-mount an ISO.
+        if grep -qE '^[[:space:]]*options[[:space:]].*(img_loop=|archisobasedir=)' "$entry"; then
+            continue
+        fi
+        grep -qE '^[[:space:]]*options[[:space:]].*root=' "$entry" || continue
+        BOOT_ENTRY=${entry#"$ROOT"}
+        KERNEL=$ESP_DIR/${linux_p#/}
+        INITRAMFS=$ESP_DIR/${initrd_p#/}
+        return 0
+    done
+    # An older or hand-made install may have the pair at the ESP root and no
+    # entry this pattern matches; the files are the claim, the entry is the way.
+    for f in "$ESP_DIR"/vmlinuz-*; do
+        [[ -r $f ]] || continue
+        KERNEL=$f
+        INITRAMFS=$ESP_DIR/initramfs-${f##*/vmlinuz-}.img
+        return 0
+    done
+    return 1
+}
+
+check_esp() {
+    local espmount
+    if ! find_boot_entry; then
+        espmount=$(vrun findmnt -no SOURCE /boot 2>/dev/null | head -n1)
+        if [[ -z $espmount ]]; then
+            fail esp "the ESP is not mounted: /boot is on the root filesystem, so this check cannot see what the firmware starts"
+        else
+            fail esp "/boot is $espmount, but it holds neither a systemd-boot entry nor a kernel: the firmware would find nothing to start"
+        fi
+        return
+    fi
+    if [[ ! -r $KERNEL ]]; then
+        fail esp "the boot entry ${BOOT_ENTRY:-at the ESP root} names a kernel that is not on the ESP (${KERNEL#"$ROOT"}): the machine would not boot"
+        return
+    fi
+    if [[ ! -r $INITRAMFS ]]; then
+        fail esp "the boot entry names an initramfs that is not on the ESP (${INITRAMFS#"$ROOT"}): the machine would not reach its root"
+        return
+    fi
+    pass esp "${BOOT_ENTRY:-the ESP root} names a kernel and an initramfs, and both are on the ESP"
+}
+
+# The keyboard has to be the same in the console, in the desktop and in the
+# initramfs: the passphrase for an encrypted root is typed before the desktop
+# exists, in whatever layout the initramfs carries. Three places, one layout.
+check_keymap() {
+    local vc layout initramfs_keymap='unknown'
+    [[ -n $INITRAMFS ]] || find_boot_entry >/dev/null 2>&1 || true
+    vc=$(vkey /etc/vconsole.conf KEYMAP)
+    layout=$(vread /etc/xdg/kxkbrc 2>/dev/null | sed -n 's/^LayoutList=//p' | head -n1)
+    [[ -n $layout ]] || layout=$(vrun localectl status 2>/dev/null | sed -n 's/.*X11 Layout:[[:space:]]*//p' | head -n1)
+    [[ $layout == '(unset)' ]] && layout=
+
+    if [[ -n $INITRAMFS && -r $INITRAMFS ]]; then
+        if have lsinitcpio; then
+            if vrun lsinitcpio -l "$INITRAMFS" 2>/dev/null | grep -qE 'kbd/keymaps|/vconsole\.conf'; then
+                initramfs_keymap=present
+            else
+                initramfs_keymap=absent
+            fi
+        fi
+    fi
+
+    if [[ -z $vc ]]; then
+        fail keymap "vconsole.conf has no KEYMAP: the console's keyboard is whatever the kernel defaults to"
+        return
+    fi
+    if [[ -z $layout ]]; then
+        fail keymap "vconsole.conf says KEYMAP=$vc, the desktop layout is unset, and the initramfs keymap is $initramfs_keymap: the three places disagree"
+        return
+    fi
+    if [[ ${layout,,} != "${vc,,}" ]]; then
+        fail keymap "vconsole.conf says KEYMAP=$vc and the desktop layout is $layout: the console and the desktop type different characters"
+        return
+    fi
+    if [[ $initramfs_keymap != present ]]; then
+        fail keymap "vconsole.conf and the desktop agree on $vc, but the initramfs carries no keymap ($initramfs_keymap): an encrypted root's passphrase would be typed in the boot loader's default layout"
+        return
+    fi
+    pass keymap "$vc in vconsole.conf, $layout in the desktop and a keymap in the initramfs: one layout in all three places"
+}
+
+check_locale() {
+    local lang generated tz
+    lang=$(vkey /etc/locale.conf LANG)
+    if [[ -z $lang ]]; then
+        fail locale "/etc/locale.conf sets no LANG: every program falls back to the C locale"
+        return
+    fi
+    # locale.gen's lines carry trailing blanks, and a commented line is a
+    # locale nobody generated: match the fields, not the whole line.
+    generated=$(vread /etc/locale.gen 2>/dev/null |
+        awk -v l="$lang" '$1 == l && $2 == "UTF-8" && $0 !~ /^[[:space:]]*#/ { found = 1 } END { print (found ? "yes" : "no") }')
+    if [[ $generated != yes ]]; then
+        fail locale "$lang is set in locale.conf but not enabled in /etc/locale.gen: the locale exists only as a name"
+        return
+    fi
+    if [[ ! -e $ROOT/etc/localtime ]]; then
+        fail locale "$lang is generated, but /etc/localtime is missing: the clock has no zone"
+        return
+    fi
+    tz=$(readlink -- "$ROOT/etc/localtime" 2>/dev/null || true)
+    tz=${tz##*/zoneinfo/}
+    pass locale "$lang is generated in locale.gen and the time zone is ${tz:-set}"
+}
+
+# A server is driven over serial; a client has a display and no serial port, and
+# a console=ttyS0 there makes a getty restart against nothing (CHA-163).
+check_serial() {
+    local cmdline enabled
+    read_role
+    cmdline=$(vread /proc/cmdline 2>/dev/null || true)
+    enabled=$(vrun systemctl is-enabled serial-getty@ttyS0 2>/dev/null | head -n1) || true
+    case $ROLE in
+        server)
+            if [[ $cmdline == *'console=ttyS0'* && $enabled == enabled ]]; then
+                pass serial "the server boots with console=ttyS0 and serial-getty@ttyS0 is enabled"
+            elif [[ $cmdline != *'console=ttyS0'* ]]; then
+                fail serial "the server's kernel command line has no console=ttyS0: a headless machine has no console this check can reach"
+            else
+                fail serial "the server boots with console=ttyS0 but serial-getty@ttyS0 is ${enabled:-not enabled}: no login is offered on the serial line"
+            fi
+            ;;
+        client | '')
+            if [[ $cmdline == *'console=ttyS0'* ]]; then
+                fail serial "the client's kernel command line still carries console=ttyS0: a getty restarts against a port with no terminal every boot (CHA-163; the next install writes console=tty0 only)"
+            else
+                pass serial "the client's kernel command line has no serial console, which is what a machine with a display and no port needs"
+            fi
+            ;;
+    esac
+}
+
+check_tailnet() {
+    local json state name
+    if ! have tailscale; then
+        fail tailnet "tailscale is not installed: the base system ships it, and nothing can reach this machine by name without it"
+        return
+    fi
+    json=$(vrun tailscale status --json 2>/dev/null) || json=
+    if [[ -z $json ]]; then
+        fail tailnet "tailscale status answers nothing: tailscaled is not running, or this user cannot read its socket"
+        return
+    fi
+    state=$(jq -r '.BackendState // empty' <<<"$json" 2>/dev/null || true)
+    name=$(jq -r '.Self.DNSName // empty' <<<"$json" 2>/dev/null || true)
+    case $state in
+        Running)
+            pass tailnet "on the tailnet as ${name%.} (BackendState Running)"
+            ;;
+        NeedsLogin | Stopped | NoState | '')
+            fail tailnet "${state:-unknown}: this node is not on a tailnet, so no server is reachable; the server mints a key with 'sudo otter-raft add-client' and this machine joins with 'sudo otter-client join <key>'"
+            ;;
+        *)
+            fail tailnet "BackendState is $state: the node is not running on the tailnet"
+            ;;
+    esac
+}
+
+check_pairing() {
+    local out rc
+    read_role
+    if [[ $ROLE != server ]]; then
+        skip pairing "pairing is the server's kit with Capy: a client joins a tailnet (checked above) and finds servers on demand"
+        return
+    fi
+    if ! have otter-pair; then
+        fail pairing "otter-pair is not installed: a server cannot be paired with Capy without it"
+        return
+    fi
+    out=$(vrun otter-pair --status 2>&1)
+    rc=$?
+    if ((rc == 0)); then
+        pass pairing "${out%%$'\n'*}"
+        return
+    fi
+    if ! is_root && [[ $out == *'missing or unreadable'* ]]; then
+        skip pairing "the pairing credential lives in the kit's store, which this user cannot read: run otter-verify as root on a server"
+        return
+    fi
+    fail pairing "not paired with Capy: ${out:-otter-pair --status failed}; pair with 'sudo otter-first-boot --redo'"
+}
+
+check_kit() {
+    local state image present
+    read_role
+    if [[ $ROLE != server ]]; then
+        skip kit "the kit runs on a server: this machine is a client, whose work happens on the server it reaches"
+        return
+    fi
+    state=$(vrun systemctl is-active holt.service 2>/dev/null | head -n1) || true
+    image=$(vkey /etc/otter/holt.conf OTTER_HOLT_IMAGE)
+    image=${image:-otter-holt:local}
+    present=unknown
+    if is_root && have podman; then
+        if vrun podman image exists "$image" 2>/dev/null; then present=yes; else present=no; fi
+    fi
+    if [[ $state != active ]]; then
+        fail kit "holt.service is ${state:-unknown}, not active: the server is not running a kit ($image present: $present)"
+        return
+    fi
+    if [[ $present == no ]]; then
+        fail kit "holt.service is active but the image $image is not in the store: the next start has nothing to run"
+        return
+    fi
+    if [[ $present == yes ]]; then
+        pass kit "holt.service is active and the image $image is in the store"
+    else
+        pass kit "holt.service is active; the image $image was not checked (run as root to read the store)"
+    fi
+}
+
+# The catalog is the contract: seven items with default = true. Repo items are
+# packages; an appimage or AUR item is a desktop entry, which is what a person
+# clicks. One item missing is a client that is not a daily driver yet.
+check_apps() {
+    local dir item name pkg total=0
+    local -a missing=() present=()
+    read_role
+    if [[ $ROLE != client ]]; then
+        skip apps "the default app set is a client's desktop: a server is headless by design"
+        return
+    fi
+    dir=$ROOT/usr/share/otter/apps/packages.d
+    if [[ ! -d $dir ]]; then
+        fail apps "the app catalog is not installed (/usr/share/otter/apps/packages.d): no default set is defined"
+        return
+    fi
+    for item in "$dir"/*.toml; do
+        [[ -r $item ]] || continue
+        grep -qE '^default[[:space:]]*=[[:space:]]*true' "$item" || continue
+        total=$((total + 1))
+        name=$(sed -nE 's/^name[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$item" | head -n1)
+        # Every package the item installs from a repository; an item with none
+        # is an appimage or an AUR build, and its desktop entry is the evidence.
+        local found=0
+        while read -r pkg; do
+            [[ -n $pkg ]] || continue
+            if vrun pacman -Q "$pkg" >/dev/null 2>&1; then found=1; fi
+        done < <(sed -nE 's/^repo_packages[[:space:]]*=[[:space:]]*\[(.*)\]$/\1/p' "$item" | tr -d '"' | tr ',' '\n' | tr -d ' ')
+        if ((found == 0)); then
+            if compgen -G "$ROOT/usr/share/applications/$name*.desktop" >/dev/null ||
+                compgen -G "$ROOT/home/*/.local/share/applications/$name*.desktop" >/dev/null; then
+                found=1
+            fi
+        fi
+        if ((found)); then present+=("$name"); else missing+=("$name"); fi
+    done
+    if ((total == 0)); then
+        fail apps "the catalog defines no default item: a fresh client would start with no apps"
+        return
+    fi
+    if ((${#missing[@]} == 0)); then
+        pass apps "all $total default items are installed (${present[*]})"
+        return
+    fi
+    fail apps "${#present[@]} of $total default items are installed; missing: ${missing[*]} (sudo otter-apps install --defaults --yes)"
+}
+
+# #124's verb is the only source: schema 1, one object, with the fields that say
+# whether the role's default is in force and whether the panel agrees with the
+# console. otter-power's own exit 0/1/2 is not the verdict here - a first boot
+# legitimately reports 1 while the rule settles - so the fields are asserted and
+# a degraded command's `reason` is carried into the sentence.
+check_power() {
+    local out rc schema driver installed profile wanted dbus supply expected reason
+    read_role
+    if ! have otter-power; then
+        skip power "otter-power is not installed yet (#124 owns the role defaults): powerprofilesctl is the only source today"
+        return
+    fi
+    out=$(vrun otter-power status --json 2>/dev/null)
+    rc=$?
+    if [[ -z $out ]]; then
+        fail power "otter-power status answers nothing (exit $rc): the power policy cannot be read"
+        return
+    fi
+    schema=$(jq -r '.schema // empty' <<<"$out" 2>/dev/null || true)
+    driver=$(jq -r '.driver // "null"' <<<"$out" 2>/dev/null || true)
+    installed=$(jq -r '.installed // false' <<<"$out" 2>/dev/null || true)
+    profile=$(jq -r '.profile // "null"' <<<"$out" 2>/dev/null || true)
+    wanted=$(jq -r '.wanted // "null"' <<<"$out" 2>/dev/null || true)
+    dbus=$(jq -r '.dbus_profile // "null"' <<<"$out" 2>/dev/null || true)
+    supply=$(jq -r 'if .power_supply == null then "null" else "battery" end' <<<"$out" 2>/dev/null || true)
+    reason=$(jq -r '.reason // empty' <<<"$out" 2>/dev/null || true)
+
+    if [[ $schema != 1 ]]; then
+        fail power "otter-power status reports schema '${schema:-none}', and this verify reads schema 1"
+        return
+    fi
+    if [[ $installed != true || $driver != power-profiles-daemon ]]; then
+        fail power "power profiles are driven by '${driver}' (installed: $installed), not by power-profiles-daemon: #124 allows one driver only"
+        return
+    fi
+    case $ROLE in
+        server)
+            expected=performance
+            if [[ $supply != null ]]; then
+                fail power "this server reports a battery: a mains-powered box has no battery logic to run (#124)"
+                return
+            fi
+            ;;
+        *)
+            expected=balanced
+            ;;
+    esac
+    if [[ $wanted != "$expected" && $wanted != power-saver ]]; then
+        fail power "the profile rule asks for '$wanted' on a $ROLE, and this role's default is $expected${reason:+ ($reason)}"
+        return
+    fi
+    if [[ $profile == null ]]; then
+        fail power "the rule asks for $wanted, but the daemon reports no active profile: powerprofilesctl cannot see it (python-gobject missing?)"
+        return
+    fi
+    if [[ $dbus != "$profile" ]]; then
+        fail power "the console reports '$profile' and the desktop applet shows '$dbus': one machine, two answers"
+        return
+    fi
+    if ((rc == 2)); then
+        fail power "otter-power is broken: ${reason:-no reason given}"
+        return
+    fi
+    if ((rc == 1)); then
+        pass power "power-profiles-daemon drives '$profile' ($wanted for this $ROLE), and otter-power reports degraded until the rule settles: ${reason:-no reason given}"
+        return
+    fi
+    pass power "power-profiles-daemon drives '$profile', which is this $ROLE's default, and the applet shows the same"
+}
+
+# The disk carries its own installer (#130): a FAT32 partition labelled
+# OTTERISO, and a boot entry that names it by PARTUUID so it survives a
+# re-created filesystem.
+check_iso() {
+    local line name label fstype partuuid='' found='' entry
+    while IFS= read -r line; do
+        eval "$line"
+        [[ ${LABEL:-} == OTTERISO ]] || continue
+        partuuid=${PARTUUID:-}
+        found=${NAME:-}
+        fstype=${FSTYPE:-}
+        break
+    done < <(vrun lsblk -P -no NAME,LABEL,FSTYPE,PARTUUID 2>/dev/null)
+
+    if [[ -z $found ]]; then
+        fail iso "no partition is labelled OTTERISO: this disk does not carry its own installer, so the next reinstall needs a USB stick (otter#130)"
+        return
+    fi
+    if [[ -z $partuuid ]]; then
+        fail iso "/dev/$found is labelled OTTERISO but has no PARTUUID: a boot entry cannot name it after a reformat"
+        return
+    fi
+    for entry in "$ROOT"/boot/loader/entries/*.conf "$ROOT"/boot/limine.conf; do
+        [[ -r $entry ]] || continue
+        if grep -qF "$partuuid" "$entry"; then
+            pass iso "/dev/$found ($fstype, OTTERISO) carries the installer and ${entry#"$ROOT"} boots it by PARTUUID"
+            return
+        fi
+    done
+    fail iso "/dev/$found is labelled OTTERISO, but no boot entry names its PARTUUID: the next reinstall would have to guess where the ISO is"
+}
+
+# --- main -------------------------------------------------------------------
+
+selected() {
+    local want=$1 n
+    if [[ -z $want ]]; then return 0; fi
+    for n in "${CK_NAMES[@]}"; do
+        [[ $n == "$want" ]] && return 0
+    done
+    return 1
+}
+
+main() {
+    local only=''
+    while (($#)); do
+        case $1 in
+            --help | -h) usage; exit 0 ;;
+            --version) printf '%s %s\n' "$prog" "$version"; exit 0 ;;
+            --list) printf '%s\n' "${CK_NAMES[@]}"; exit 0 ;;
+            --check)
+                shift
+                only=${1:-}
+                [[ -n $only ]] || { printf '%s: --check needs a name (try --list)\n' "$prog" >&2; exit 2; }
+                selected "$only" || { printf "%s: no check called '%s' (try --list)\n" "$prog" "$only" >&2; exit 2; }
+                ;;
+            *) printf '%s: unknown argument %s (try --help)\n' "$prog" "$1" >&2; exit 2 ;;
+        esac
+        shift
+    done
+
+    read_role
+    if [[ -z $only ]]; then
+        printf '%s %s · %s\n\n' "$prog" "$version" "${ROLE:-unknown role}"
+    fi
+
+    for c in "${CK_NAMES[@]}"; do
+        [[ -z $only || $only == "$c" ]] || continue
+        "check_$c"
+    done
+
+    if [[ -n $only ]]; then
+        ((${#FAILED[@]} == 0))
+        exit $?
+    fi
+
+    printf '\n%d passed, %d failed, %d skipped' "${#PASSED[@]}" "${#FAILED[@]}" "${#SKIPPED[@]}"
+    if ((${#FAILED[@]})); then
+        printf ': %s\n' "${FAILED[*]}"
+        exit 1
+    fi
+    printf '\n'
+    exit 0
+}
+
+main "$@"
