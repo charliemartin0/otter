@@ -1,13 +1,14 @@
 # First boot
 
 An installed Otter server boots to a wizard, on the console, before its login
-prompt. It does two things and then gets out of the way:
+prompt. It does three things and then gets out of the way:
 
 ```
 Otter first boot - otter-1
 
-  Two things left: pair this machine with Capy, then choose its apps.
-  Both can be done later; this machine boots and answers ssh either way.
+  Three things left: pair this machine with Capy, give its kit the
+  GitHub token agents clone with, then choose its apps. All three can be
+  done later; this machine boots and answers ssh either way.
 
   Pairing needs the Capy app on a phone or another computer: a person
   approves this machine there, and nothing else on this machine can.
@@ -17,7 +18,10 @@ Otter first boot - otter-1
 
 Nothing in the wizard can leave the machine unusable. Pairing is the one step a
 human has to approve, and it is now the first thing the machine asks for instead
-of the last thing the installer insisted on.
+of the last thing the installer insisted on. The GitHub token is the one step a
+person has to bring from outside (it is minted on github.com), and it is asked
+for there too, because without it a device thread cannot create its workspace:
+the clone is the workspace (#80).
 
 The installer never offers to pair. It finishes on a screen that says what the
 first boot will do and how to run it again by hand.
@@ -98,7 +102,73 @@ $ cat /run/otter/holt/status
 pairing-needed
 ```
 
-## Step 2: the apps
+## Step 2: GitHub access
+
+A thread on this server starts by cloning the repository it works in, and the
+kit does that clone with one GitHub token it keeps. Nothing on the machine can
+mint that token, so the wizard asks for it - hidden, once:
+
+```
+  GitHub access
+
+  Agents on this machine clone repositories from the kit, and this is
+  the token they clone with. A fine-grained token with 'contents: read'
+  on those repositories is enough; it is written 0600 for the kit and
+  nowhere else.
+
+  GitHub token (input is not echoed; Enter or "skip" leaves it for later):
+```
+
+Mint it on github.com (**Settings → Developer settings → Personal access
+tokens → Fine-grained tokens**): scope it to the repositories the agents work
+in, and give it **Contents: read** (add **Pull requests: read and write** if
+agents are to open PRs, **Metadata: read** is always included). Paste it at the
+prompt; it is not echoed and not written anywhere but the kit's credentials
+file, `0600` for the agent user.
+
+The step does not take the token's word for it. It stores it through
+`otter-secret set github-token` - which checks it against github.com *before*
+replacing anything, writes it atomically, and restarts `holt` so the running
+container sees it - and then proves it where the failure happened, inside the
+kit, as the agent user:
+
+```
+  gh        auth status: logged in to github.com as x-access-token
+  repo      charliemartin0/otter (private): git ls-remote read 2 branch(es)
+
+  github: verified inside the kit - agents clone with this token
+```
+
+That is `sudo otter-holt token --prove`: `gh auth status`, then `git ls-remote`
+of a private repository through the kit's own credential helper. The
+repository is the first private one the token can see, or `--repo OWNER/REPO`,
+or `OTTER_HOLT_PROBE_REPO` from `/etc/otter/holt.conf` when a server should
+always prove against the one repository its agents work in.
+
+| what the step says | what it means |
+| --- | --- |
+| `verified inside the kit` | gh is logged in and the kit cloned a private repository: threads can start |
+| `github.com rejected this value (401)` | the token is expired, revoked or mistyped; nothing was stored |
+| `that token cannot clone a private repository` | the token is valid but not scoped to a repository the kit can read. It is **removed again** and nothing is stored: that token would fail at the first thread, which is what this step exists to prevent |
+| `the kit is not running, so it could not be proved inside it` | pairing was skipped or has not landed. The token is stored and checks out against github.com; `sudo otter-holt token --prove` is the proof once the kit runs |
+| `this otter-holt cannot prove the token inside the kit` | the machine has an `otter-holt` older than this step: `sudo pacman -Syu otter-holt`, then `sudo otter-holt token --prove` |
+
+**Skip** (Enter, or typing `skip`) is a real option and a recorded one: nothing
+is stored, the console says what will not work, and the motd keeps the command:
+
+```
+  github: skipped. Threads on this machine cannot clone a private
+  repository until a token is stored. Store one at any time with:
+
+      sudo otter-secret set github-token
+```
+
+Once a token is stored the step never asks again: it reads
+`otter-holt token --state`, says the kit has one, and stamps itself.
+`sudo otter-secret list` shows the entry - never the value - and
+`--redo` re-opens the step, where Enter keeps the stored token.
+
+## Step 3: the apps
 
 ```
   The essentials are a browser, the Capy app and Slack, installed from
@@ -126,20 +196,28 @@ done. The stamps live in `/var/lib/otter/first-boot/`:
 | --- | --- |
 | `steps/pairing` | this kit was paired |
 | `steps/pairing.skipped` | a person said no, at the wizard |
+| `steps/github` | the kit has a GitHub token (or could not be proved yet, on an unpaired machine) |
+| `steps/github.skipped` | a person said no, or `--yes` had no token to give |
 | `steps/apps` | the picker was offered |
 | `steps/apps.skipped` | a person said no, at the wizard |
 | `done` | nothing left to offer; the console is a plain login prompt |
 
 ```
-sudo otter-first-boot              run whatever is not done yet
-sudo otter-first-boot --redo       offer both steps again
-sudo otter-first-boot --step apps  just the picker
-sudo otter-first-boot --yes        no questions, defaults (automation)
+sudo otter-first-boot                run whatever is not done yet
+sudo otter-first-boot --redo         offer all three steps again
+sudo otter-first-boot --step github  just the GitHub token
+sudo otter-first-boot --step apps    just the picker
+sudo otter-first-boot --yes          no questions, defaults (automation; the
+                                     token step is skipped, because a token
+                                     cannot have a default)
 ```
 
 A *failed* pairing is not stamped, so a machine whose network was down on its
 first boot is offered pairing again on its next boot. A *skipped* one is, so it
-is not asked again; the motd keeps naming the command.
+is not asked again; the motd keeps naming the command. The GitHub step follows
+the same rule: a token this machine could not verify is not stamped (the step is
+offered again), and a skip is, with `sudo otter-secret set github-token` left in
+the motd.
 
 ## The manual commands
 
@@ -150,6 +228,8 @@ sudo otter-pair                       # pair; prints the QR, link and code, retr
 sudo otter-pair --status              # the one line: id, kit state, tailnet name
 sudo otter-pair --attempts 5          # more fresh codes before giving up
 sudo otter-pair --yes                 # answer the local confirmation automatically
+sudo otter-secret set github-token    # hidden prompt; verified before it replaces
+sudo otter-holt token --prove         # gh auth status + git ls-remote, inside the kit
 sudo otter-apps                       # the interactive picker, for other bundles
 sudo otter-apps install --bundle essentials --yes
 sudo otter-first-boot --redo
@@ -175,8 +255,9 @@ device row should be removed in Capy's device settings first.
 
 - **Clients.** A client-role machine's first boot belongs to the client role's
   own unit; this package is the server's.
-- **The GitHub token** (`sudo otter-secret set github-token < file`, or
-  `sudo otter-holt token` for just the storage) is optional and separate:
-  a kit with no token runs, and only `gh`/`git push` inside it fail, saying so.
+- **What the token is scoped to.** The wizard proves one private repository;
+  it cannot know every repository every later thread will use. A token scoped
+  too narrowly passes only if the repository it proves is the one that matters,
+  which is why `/etc/otter/holt.conf` can pin `OTTER_HOLT_PROBE_REPO`.
 - **`otter-raft add-client`** mints a join key for another machine. The wizard
   does not do it: a second machine is not part of a first boot.

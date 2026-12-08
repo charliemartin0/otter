@@ -75,7 +75,12 @@ usage: $prog <verb>
             --remove; the kit is mounted read-only at /run/secrets/otter/.
             --state reports what is stored and whether the running kit has it
             (no value, no length, for otter-secret's list); --verify asks
-            github.com from inside the kit whether the token still works
+            github.com from inside the kit whether the token still works;
+            --prove runs the two commands a broken clone is made of inside the
+            kit - gh auth status, then git ls-remote of a private repository
+            (--repo OWNER/REPO, or OTTER_HOLT_PROBE_REPO in holt.conf, or the
+            first private one the token can see) - and prints prove=ok or why
+            not
   doctor    report the health of the unit, the kit, the image and the
             credentials seam; run it as root (or as the agent user)
 
@@ -742,6 +747,148 @@ cmd_token_verify() {
     esac
 }
 
+# The proof a person actually needs, because it is the shape of the failure
+# (#80): the kit's own gh authenticating, and the kit's credential helper
+# cloning a *private* repository. `--verify` answers the narrower question
+# "does github.com accept this token", which a fine-grained token can pass and
+# still not be scoped to the repository the agent works in.
+#
+# Everything runs inside the running kit, as the agent user - the same
+# mechanism (as_agent podman exec) the kit uses for its own work - so a token
+# proved here is a token a thread's clone will use.
+#
+# The repository is $OTTER_HOLT_PROBE_REPO, --repo, or the first private one
+# the token can see. A public repository is refused: it clones without a
+# credential, so it would prove nothing about this one.
+
+# The jq program that picks the repository to prove: a private one first, since
+# a public repository clones without a credential and would prove nothing, then
+# a deterministic first for a token that can see no private repository at all
+# (the caller refuses that one). Each list is sorted, so two runs pick the same
+# repository. It is a named value so the package's tests can run it against a
+# fixture: put a private repository and an alphabetically earlier public one in
+# and the private one must win.
+REPO_PICK='([.[] | select(.private) | .full_name] | sort | .[0]) // ([.[] | .full_name] | sort | .[0]) // empty'
+
+# The first private repository this token can see, by name. gh/api prints null
+# (no output above the jq) for an empty result, which the caller turns into
+# "none".
+github_repo_for_token() {
+    as_agent env GIT_TERMINAL_PROMPT=0 podman exec "$container" \
+        gh api 'user/repos?per_page=100&affiliation=owner,collaborator,organization_member' \
+        --jq "$REPO_PICK" 2>/dev/null
+}
+
+# true|false for a repository this token can see; empty when it cannot see it.
+github_repo_private() {
+    as_agent env GIT_TERMINAL_PROMPT=0 podman exec "$container" \
+        gh api "repos/$1" --jq '.private' 2>/dev/null
+}
+
+# git ls-remote through the kit's system credential helper. Sets ls_out, ls_rc.
+github_ls_remote() {
+    ls_out=
+    set +e
+    ls_out=$(as_agent env GIT_TERMINAL_PROMPT=0 podman exec -e GIT_TERMINAL_PROMPT=0 \
+        "$container" git ls-remote --heads "https://github.com/$1" 2>&1)
+    ls_rc=$?
+    set -e
+}
+
+cmd_token_prove() {
+    local repo=${OTTER_HOLT_PROBE_REPO:-} account= private= refs= ls_out= ls_rc=0 uid= names=
+
+    while (($#)); do
+        case $1 in
+            --repo)
+                [[ $# -ge 2 ]] || die "--repo wants OWNER/REPO"
+                repo=$2
+                shift
+                ;;
+            --repo=*) repo=${1#*=} ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "token --prove takes --repo OWNER/REPO, not '$1'" ;;
+        esac
+        shift
+    done
+    if [[ -n $repo && $repo != */* ]]; then
+        die "--repo wants OWNER/REPO (this machine's agents clone a repository, not a user), not '$repo'"
+    fi
+
+    uid=$(agent_uid) || die "user $OTTER_AGENT_USER does not exist: there is no kit to ask"
+    names=$(as_agent podman ps --filter "name=^${container}$" --format '{{.Names}}' 2>/dev/null) || names=
+    if [[ $names != "$container" ]]; then
+        printf '  %-10s %s\n' kit "no kit container is running, so the token cannot be proved inside it"
+        printf 'prove=no-container\n'
+        return 3
+    fi
+
+    github_auth_probe
+    case $probe_class in
+        ok)
+            # gh prints "account <login>" for a keyring token and "as <login>"
+            # for a hosts.yml one. No match is normal, and under pipefail it
+            # made grep's exit 1 kill this function with no output at all.
+            account=$(grep -Eo '\b(account|as) [A-Za-z0-9_.-]+' <<<"$probe_out" |
+                head -n1 | sed -E 's/^(account|as) //' || true)
+            printf '  %-10s %s\n' gh "auth status: logged in to github.com${account:+ as $account}"
+            ;;
+        rejected)
+            printf '  %-10s %s\n' gh "github.com REJECTED the token (401): it is expired, revoked or mistyped"
+            printf 'prove=rejected\n'
+            return 1
+            ;;
+        unreachable)
+            printf '  %-10s %s\n' gh "could not reach github.com from inside the kit: this says nothing about the token"
+            printf 'prove=unreachable\n'
+            return 1
+            ;;
+        *)
+            printf '  %-10s %s\n' gh "gh auth status failed (exit $probe_rc): $(tail -n1 <<<"$probe_out")"
+            printf 'prove=failed\n'
+            return 1
+            ;;
+    esac
+
+    if [[ -z $repo ]]; then
+        repo=$(github_repo_for_token) || repo=
+        repo=${repo%%$'\r'}
+        [[ $repo == null ]] && repo=
+    fi
+    if [[ -z $repo ]]; then
+        printf '  %-10s %s\n' repo "this token cannot see a repository: mint it with contents: read on the private repositories your agents clone"
+        printf 'prove=no-repo\n'
+        return 1
+    fi
+
+    private=$(github_repo_private "$repo") || private=
+    private=${private%%$'\r'}
+    case $private in
+        true) ;;
+        false)
+            printf '  %-10s %s\n' repo "$repo is public: it clones without a credential, so it proves nothing about this token"
+            printf 'prove=public repo=%s\n' "$repo"
+            return 1
+            ;;
+        *)
+            printf '  %-10s %s\n' repo "the token cannot see $repo (gh api repos/$repo returned nothing)"
+            printf 'prove=denied repo=%s\n' "$repo"
+            return 1
+            ;;
+    esac
+
+    github_ls_remote "$repo"
+    if ((ls_rc != 0)); then
+        printf '  %-10s %s\n' repo "$repo: git ls-remote failed (exit $ls_rc): $(tail -n1 <<<"$ls_out")"
+        printf 'prove=denied repo=%s\n' "$repo"
+        return 1
+    fi
+    refs=$(grep -c . <<<"$ls_out" || true)
+    printf '  %-10s %s\n' repo "$repo (private): git ls-remote read $refs branch(es)"
+    printf 'prove=ok repo=%s\n' "$repo"
+    return 0
+}
+
 # Store the kit's GitHub token, or remove it. The value is read from stdin and
 # only from stdin: as an argument it would sit in `ps` and /proc/<pid>/cmdline
 # for the life of the call. It is written as the agent user, 0600, into the one
@@ -759,6 +906,11 @@ cmd_token() {
         --verify)
             (($# == 1)) || die "--verify takes no further arguments"
             cmd_token_verify
+            return
+            ;;
+        --prove)
+            shift
+            cmd_token_prove "$@"
             return
             ;;
         -h | --help) usage; exit 0 ;;

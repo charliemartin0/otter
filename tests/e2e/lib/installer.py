@@ -83,7 +83,7 @@ def _finish_install(serial, phase_timeout=3600):
     _await(serial, r"Rebooting in 30 seconds|Rebooting now", 300, "reboot")
 
 
-def install(vm, run, password, auth_key=None, admin="otter", fresh=False, iso=None):
+def install(vm, run, password, auth_key=None, admin="otter", fresh=False, iso=None, require_key=True):
     if vm.installed() and not fresh:
         run.note(f"{vm.ident}: disk already installed from this ISO ({vm.disk}); reusing it")
         run.host(f"install {vm.ident}: cached, no install run this time")
@@ -93,7 +93,12 @@ def install(vm, run, password, auth_key=None, admin="otter", fresh=False, iso=No
         vm.forget()
         run.note(f"{vm.ident}: E2E_FRESH=1, disk discarded")
     if vm.role == "server" and not auth_key:
-        raise SystemExit("the server install needs OTTER_TS_SERVER_AUTH_KEY")
+        if require_key:
+            raise SystemExit("the server install needs OTTER_TS_SERVER_AUTH_KEY")
+        # The installer supports this on purpose: it leaves the machine off the
+        # tailnet and says so, and the first boot owns the join. A scenario that
+        # proves something other than tailnet identity can run this way.
+        run.note(f"{vm.ident}: installing without a tailnet key; the installer leaves the machine off the tailnet")
     run.host(f"install {vm.ident}: {vm.role} from {iso or vm.iso}, {vm.memory} memory")
     proc = vm.start(boot="d", iso=iso or vm.iso, no_reboot=True)
     serial = console.Serial(vm.sock, run.path(f"install-{vm.ident}.console.log"))

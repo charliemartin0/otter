@@ -16,6 +16,10 @@ from pathlib import Path
 
 TSKEY = re.compile(r"tskey-[A-Za-z0-9_.-]+")
 APIKEY = re.compile(r"(API key )[A-Za-z0-9_.-]+")
+# A GitHub token, fine-grained (github_pat_…) or classic (ghp_, gho_, …): the
+# github scenario types one at the first boot's hidden prompt, and a console log
+# is evidence, not a place to keep a credential.
+GHTOKEN = re.compile(r"github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9]+")
 
 
 def utcnow():
@@ -29,6 +33,7 @@ def stamp():
 def redact(text, secrets=()):
     text = TSKEY.sub("tskey-REDACTED", text)
     text = APIKEY.sub(r"\1REDACTED", text)
+    text = GHTOKEN.sub("github-token-REDACTED", text)
     for value in secrets:
         if value and len(value) >= 8:
             text = text.replace(value, "<redacted-secret>")

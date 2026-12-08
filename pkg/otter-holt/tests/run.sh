@@ -48,29 +48,64 @@ inputs_sha=$(manifest_sha "$image_inputs")
 
 # --- stubs -----------------------------------------------------------------
 
-cat >"$stub/podman" <<EOF
+cat >"$stub/podman" <<'EOF'
 #!/usr/bin/env bash
-# image inspect / run, against the labels in \$STUB_LABELS (null = no labels)
-printf '%s\n' "\$*" >>"\$STUB_LOG"
-case \${1:-} in
+# image inspect / run against the labels in $STUB_LABELS (null = no labels),
+# and the kit's ps/exec for `token --prove`: ps says whether a kit runs, exec
+# replays fixture files so the classification is the program's, not a stub's.
+printf '%s\n' "$*" >>"$STUB_LOG"
+case ${1:-} in
     image)
-        [[ \${2:-} == inspect ]] || exit 1
-        ref=\${!#}
-        if [[ -n \${STUB_MISSING:-} && \$ref == "\$STUB_MISSING" ]]; then
-            printf 'Error: no such image %s\n' "\$ref" >&2
+        [[ ${2:-} == inspect ]] || exit 1
+        ref=${!#}
+        if [[ -n ${STUB_MISSING:-} && $ref == "$STUB_MISSING" ]]; then
+            printf 'Error: no such image %s\n' "$ref" >&2
             exit 125
         fi
-        id=\$STUB_IMAGE_ID
-        labels=\$STUB_LABELS
-        if [[ \$ref == *-previous ]]; then
-            [[ -n \${STUB_PREVIOUS_ID:-} ]] || { printf 'Error: no such image\n' >&2; exit 125; }
-            id=\$STUB_PREVIOUS_ID
-            labels=\${STUB_PREVIOUS_LABELS:-null}
+        id=$STUB_IMAGE_ID
+        labels=$STUB_LABELS
+        if [[ $ref == *-previous ]]; then
+            [[ -n ${STUB_PREVIOUS_ID:-} ]] || { printf 'Error: no such image\n' >&2; exit 125; }
+            id=$STUB_PREVIOUS_ID
+            labels=${STUB_PREVIOUS_LABELS:-null}
         fi
-        printf '%s|%s|%s\n' "\$id" "\${STUB_EPOCH:-1700000000}" "\$labels"
+        printf '%s|%s|%s\n' "$id" "${STUB_EPOCH:-1700000000}" "$labels"
         ;;
     run)
         printf 'capy 0.11.0\n'
+        ;;
+    ps)
+        [[ ${STUB_CONTAINER:-} == up ]] && printf 'kit\n'
+        ;;
+    exec)
+        shift
+        while (($#)); do
+            case $1 in
+                -e) shift 2 ;;
+                -*) shift ;;
+                *) break ;;
+            esac
+        done
+        [[ ${1:-} == kit ]] && shift
+        case ${1:-} in
+            gh)
+                case ${2:-} in
+                    auth) cat "${STUB_GH_STATUS:-/dev/null}"; exit "${STUB_GH_STATUS_RC:-0}" ;;
+                    api)
+                        case ${3:-} in
+                            user/repos*) cat "${STUB_GH_REPOS:-/dev/null}"; exit "${STUB_GH_REPOS_RC:-0}" ;;
+                            repos/*) cat "${STUB_GH_REPO:-/dev/null}"; exit "${STUB_GH_REPO_RC:-0}" ;;
+                        esac
+                        ;;
+                esac
+                exit 0
+                ;;
+            git)
+                cat "${STUB_LS_REMOTE:-/dev/null}"
+                exit "${STUB_LS_REMOTE_RC:-0}"
+                ;;
+        esac
+        exit 0
         ;;
 esac
 exit 0
@@ -281,6 +316,124 @@ has 'loaded=absent' "and that nothing holds one"
 "$holt" token --state extra >"$work/out" 2>"$work/err"
 rc=$?
 [[ $rc == 2 ]] && ok "token --state refuses further arguments" || notok "token --state refuses further arguments"
+
+# --- --help: the verb list another program greps -------------------------
+# otter-pair refuses to pair unless `otter-holt --help` names `pair-run`, so a
+# usage text that cannot be printed is a machine that cannot be paired. This
+# test is here because a $VARIABLE in the usage heredoc met `set -u` and took
+# `--help` down with it on a fresh install (2026-12-08).
+
+"$holt" --help >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "--help exits 0" || notok "--help exits 0 (exit $rc: $(tail -n1 "$work/err"))"
+has 'pair-run' "--help still names pair-run, which otter-pair greps for"
+has 'token' "--help names the token verb"
+
+# --- token --prove: the two commands a broken clone is made of -----------
+# The kit is stubbed: `podman ps` reports a running kit and `podman exec`
+# replays fixture files, so the classification below is the program's, not a
+# stub's. The agent user is this test's own user, because as_agent has to be
+# able to resolve one; the credentials directory from the tests above is where
+# the token would be, and a fixture stands in for the value.
+cat >"$work/holt.conf" <<FIX
+OTTER_AGENT_USER=$(id -un)
+OTTER_HOLT_KIT=kit-1
+OTTER_HOLT_IMAGE=otter-holt:local
+FIX
+printf 'github_pat_TOKENTEST0123456789abcdef\n' >"$creds/github-token"
+chmod 0600 "$creds/github-token"
+printf 'github.com\n  ✓ Logged in to github.com account x-access-token (keyring)\n' >"$work/gh-status"
+printf 'charliemartin0/otter\n' >"$work/gh-repos"
+printf 'true\n' >"$work/gh-repo"
+printf 'abc\trefs/heads/main\ndef\trefs/heads/dev\n' >"$work/ls-remote"
+export STUB_CONTAINER=up
+export STUB_GH_STATUS=$work/gh-status STUB_GH_REPOS=$work/gh-repos \
+    STUB_GH_REPO=$work/gh-repo STUB_LS_REMOTE=$work/ls-remote
+
+: >"$STUB_LOG"
+"$holt" token --prove >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "token --prove exits 0 for a working token" || notok "token --prove exits 0 for a working token (exit $rc)"
+has 'prove=ok repo=charliemartin0/otter' "it names the repository it proved"
+has 'auth status: logged in to github.com as x-access-token' "it reports gh logged in"
+has 'charliemartin0/otter (private): git ls-remote read 2 branch(es)' "and the clone the kit's git made"
+hasnt 'github_pat_TOKENTEST' "it never prints the value"
+has 'gh api user/repos' "the repository is discovered through the kit's own gh" "$STUB_LOG"
+has 'git ls-remote --heads https://github.com/charliemartin0/otter' "the clone is tried through the kit's own git" "$STUB_LOG"
+
+: >"$STUB_LOG"
+"$holt" token --prove --repo charliemartin0/private >"$work/out" 2>"$work/err"
+has 'prove=ok repo=charliemartin0/private' "an explicit --repo is the one proved"
+hasnt 'gh api user/repos' "and discovery does not run for it" "$STUB_LOG"
+
+printf 'github.com\n  X Failed to log in to github.com account x-access-token (keyring)\n  - HTTP 401: Bad credentials (https://api.github.com/user)\n' >"$work/gh-status"
+: >"$STUB_LOG"
+STUB_GH_STATUS_RC=1 "$holt" token --prove >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 1 ]] && ok "a rejected token fails the proof" || notok "a rejected token fails the proof (exit $rc)"
+has 'prove=rejected' "it says the token was rejected"
+hasnt 'git ls-remote' "and never reaches the clone attempt" "$STUB_LOG"
+
+printf 'github.com\n  ✓ Logged in to github.com account x-access-token (keyring)\n' >"$work/gh-status"
+STUB_CONTAINER= "$holt" token --prove >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 3 ]] && ok "no running kit is exit 3, like --verify" || notok "no running kit is exit 3, like --verify (exit $rc)"
+has 'prove=no-container' "and says why it could not be proved"
+
+: >"$work/gh-repos"
+"$holt" token --prove >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 1 ]] && ok "a token that sees no repository fails" || notok "a token that sees no repository fails (exit $rc)"
+has 'prove=no-repo' "and says so"
+
+printf 'false\n' >"$work/gh-repo"
+: >"$STUB_LOG"
+"$holt" token --prove --repo someone/public >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 1 ]] && ok "a public repository is refused" || notok "a public repository is refused (exit $rc)"
+has 'prove=public repo=someone/public' "because it clones without a credential"
+hasnt 'git ls-remote' "so no clone is claimed as proof" "$STUB_LOG"
+
+: >"$work/gh-repo"
+"$holt" token --prove --repo someone/private >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 1 ]] && ok "a repository the token cannot see fails" || notok "a repository the token cannot see fails (exit $rc)"
+has 'prove=denied repo=someone/private' "and names it"
+
+printf 'true\n' >"$work/gh-repo"
+printf "remote: Repository not found.\nfatal: Authentication failed for 'https://github.com/someone/private/'\n" >"$work/ls-remote"
+STUB_LS_REMOTE_RC=128 "$holt" token --prove --repo someone/private >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 1 ]] && ok "a clone that fails fails the proof" || notok "a clone that fails fails the proof (exit $rc)"
+has 'prove=denied repo=someone/private' "even when gh itself is happy"
+has 'git ls-remote failed (exit 128)' "and the git refusal is quoted"
+
+# gh prints "as <login>" for a hosts.yml token and "account <login>" for a
+# keyring one; the first has no "account" word at all, and a grep for one used
+# to kill the whole function under pipefail (found on a VM, 2026-12-08).
+printf 'github.com\n  ✓ Logged in to github.com as charliemartin0 (/home/capy/.config/gh/hosts.yml)\n  ✓ Git operations for github.com configured to use https protocol.\n' >"$work/gh-status"
+printf 'charliemartin0/otter\n' >"$work/gh-repos"
+printf 'true\n' >"$work/gh-repo"
+"$holt" token --prove >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "a hosts.yml login (no 'account' word) still proves" || notok "a hosts.yml login still proves (exit $rc)"
+has 'logged in to github.com as charliemartin0' "and the login is named from 'as <login>'"
+
+# The repository pick prefers a private repository over an alphabetically
+# earlier public one: `unique` over the two lists did not, and a public
+# repository clones without a credential, so it would prove nothing.
+pick=$(sed -n "s/^REPO_PICK='\(.*\)'$/\1/p" "$holt")
+[[ -n $pick ]] || notok "the repository pick is a named jq program the tests can run"
+got=$(printf '%s' '[{"full_name":"a/Public","private":false},{"full_name":"a/private","private":true}]' | jq -r "$pick")
+[[ $got == "a/private" ]] && ok "the pick takes a private repository over an earlier public one" ||
+    notok "the pick takes a private repository over an earlier public one (got $got)"
+got=$(printf '%s' '[{"full_name":"b/Public","private":false},{"full_name":"a/Public","private":false}]' | jq -r "$pick")
+[[ $got == "a/Public" ]] && ok "and falls back to the first public one, which is refused later" ||
+    notok "and falls back to the first public one (got $got)"
+
+"$holt" token --prove --repo not-a-repo >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 2 ]] && ok "a --repo without OWNER/REPO is a usage error" || notok "a --repo without OWNER/REPO is a usage error (exit $rc)"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

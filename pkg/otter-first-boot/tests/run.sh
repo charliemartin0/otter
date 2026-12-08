@@ -82,6 +82,32 @@ case ${1:-} in
         printf 'usage: otter-holt <verb>\n\n  run       unit ExecStart\n  pair-run  the pair container\n'
         exit 0
         ;;
+    token)
+        printf 'otter-holt %s\n' "$*" >>"$STUB_CALLS"
+        case ${2:-} in
+            --state)
+                [[ -e $STUB_DIR/token ]] && stored=present || stored=absent
+                printf 'path=%s/github-token\nkit=kit-1\ndir_mode=700\nunit=active\ncontainer=running\n' "$OTTER_HOLT_STATE/credentials"
+                printf 'stored=%s\nloaded=%s\n' "$stored" "$stored"
+                ;;
+            --prove)
+                if [[ -r $STUB_DIR/prove.out ]]; then
+                    cat "$STUB_DIR/prove.out"
+                else
+                    printf '  gh        auth status: logged in to github.com as x-access-token\n'
+                    printf '  repo      charliemartin0/otter (private): git ls-remote read 2 branch(es)\n'
+                    printf 'prove=ok repo=charliemartin0/otter\n'
+                fi
+                exit "${PROVE_EXIT:-0}"
+                ;;
+            --remove)
+                rm -f -- "$STUB_DIR/token"
+                exit 0
+                ;;
+            *) exit 2 ;;
+        esac
+        exit 0
+        ;;
     pair-run)
         if [[ ${2:-} == --stop ]]; then printf 'stop\n' >>"$STUB_CALLS"; exit 0; fi
         printf 'pair-run\n' >>"$STUB_CALLS"
@@ -138,6 +164,19 @@ cat >"$work/bin/otter-apps" <<'STUB'
 printf 'otter-apps %s\n' "$*" >>"$STUB_CALLS"
 printf 'stub otter-apps: %s\n' "$*"
 exit "${APPS_EXIT:-0}"
+STUB
+
+cat >"$work/bin/otter-secret" <<'STUB'
+#!/usr/bin/env bash
+printf 'otter-secret %s\n' "$*" >>"$STUB_CALLS"
+# The one line the wizard pipes in. Kept in the run directory so the test can
+# assert it arrived - this is a fixture token, never a real credential.
+value=$(head -n1)
+printf '%s\n' "$value" >"$STUB_DIR/secret-value"
+chmod 600 "$STUB_DIR/secret-value"
+printf 'verified: github.com accepts this value\n'
+if [[ ${SECRET_EXIT:-0} == 0 ]]; then : >"$STUB_DIR/token"; fi
+exit "${SECRET_EXIT:-0}"
 STUB
 
 cat >"$work/bin/otter-pair" <<'STUB'
@@ -270,28 +309,108 @@ check "--status prints the one line" run_pair 1 --status
 check "--status names the stored device" contains "$work/last.out" "device_01ALREADY"
 
 # ---------------------------------------------------------------------------
-# The wizard: pairing, then the picker, then stamps.
+# The wizard: pairing, the GitHub token, then the picker, then stamps.
 reset_machine
-check "the wizard runs both steps" run_wizard --yes
+check "the wizard runs all three steps" run_wizard --yes
 check "pairing ran" bare_pair "$STUB_CALLS"
 check "the picker got the documented one line" \
     contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
 check "the pairing step is stamped" test -e "$work/state/steps/pairing"
+check "the token step is stamped skipped without an answer" test -e "$work/state/steps/github.skipped"
 check "the apps step is stamped" test -e "$work/state/steps/apps"
 check "the wizard is done" test -e "$work/state/done"
-check "pairing came before the picker" \
-    test "$(grep -nE '^otter-pair( --yes)?$' "$STUB_CALLS" | cut -d: -f1)" -lt "$(grep -n 'otter-apps install' "$STUB_CALLS" | cut -d: -f1)"
+check "pairing came before the token step" \
+    test "$(grep -nE '^otter-pair( --yes)?$' "$STUB_CALLS" | cut -d: -f1)" -lt "$(grep -n 'otter-holt token --state' "$STUB_CALLS" | head -n1 | cut -d: -f1)"
+check "the token step came before the picker" \
+    test "$(grep -n 'otter-holt token --state' "$STUB_CALLS" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'otter-apps install' "$STUB_CALLS" | cut -d: -f1)"
+check "--yes stores no token and names the command" contains "$work/last.out" "sudo otter-secret set github-token"
 
 : >"$STUB_CALLS"
 check "a second run is a no-op" run_wizard --yes
 ncheck "and does not pair again" bare_pair "$STUB_CALLS"
 check "and does not install again" not_contains "$STUB_CALLS" "otter-apps install"
+check "and does not ask for a token again" not_contains "$STUB_CALLS" "token --prove"
+ncheck "and stores nothing" grep -q 'otter-secret set' "$STUB_CALLS"
 
 # --redo offers a finished step again, and only that step.
 : >"$STUB_CALLS"
 check "--redo offers the picker again" run_wizard --yes --redo --step apps
 check "which installs again" contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
 ncheck "--redo on the picker alone does not pair" bare_pair "$STUB_CALLS"
+
+# ---------------------------------------------------------------------------
+# The GitHub step: the token a device thread's clone uses (#80).
+#
+# stdin is a pipe here, so there is no tty for `read -s` to quieten: what these
+# assert is that the program itself never prints the value, and that a token
+# which cannot clone a private repository is not left stored.
+TOKEN_FIXTURE=github_pat_TESTTESTTEST0123456789
+TOKEN_FIXTURE_2=github_pat_TESTTESTTEST9876543210
+
+run_step_github() {
+    local input=$1
+    shift
+    printf '%s\n' "$input" | "$wizard" --step github "$@" >"$work/last.out" 2>&1
+}
+
+reset_machine
+check "a pasted token is stored through otter-secret" run_step_github "$TOKEN_FIXTURE"
+check "the wizard pipes the token in, never as an argument" \
+    test "$(cat "$STUB_DIR/secret-value" 2>/dev/null)" = "$TOKEN_FIXTURE"
+check "the prompt says the input is not echoed" contains "$work/last.out" "input is not echoed"
+check "the token is proved inside the kit" contains "$STUB_CALLS" "token --prove"
+check "the proof names the kit's proof, not the host's" contains "$work/last.out" "git ls-remote read 2 branch(es)"
+check "the verdict is said out loud" contains "$work/last.out" "verified inside the kit"
+check "the value is never printed" not_contains "$work/last.out" "$TOKEN_FIXTURE"
+check "and it is stored" test -e "$STUB_DIR/token"
+check "the step is stamped done" test -e "$work/state/steps/github"
+ncheck "and not stamped skipped" test -e "$work/state/steps/github.skipped"
+
+# A second boot does not ask again once a token is stored.
+: >"$STUB_CALLS"
+check "a stored token is reported, not asked for" run_step_github ""
+check "which is said in words" contains "$work/last.out" "already has a token"
+ncheck "and otter-secret is not called" grep -q 'otter-secret set' "$STUB_CALLS"
+
+# --redo re-opens the step, and Enter keeps what is stored.
+check "--redo offers the token again" run_step_github "$TOKEN_FIXTURE_2" --redo
+check "which replaces the stored value" test "$(cat "$STUB_DIR/secret-value")" = "$TOKEN_FIXTURE_2"
+
+# Skipping prints the one command and says what will not work until it is run.
+reset_machine
+check "an empty answer skips the step" run_step_github ""
+check "it names the exact command" contains "$work/last.out" "sudo otter-secret set github-token"
+check "it says what breaks until then" contains "$work/last.out" "cannot clone a private"
+check "nothing was stored" ncheck "nothing was stored" test -e "$STUB_DIR/token"
+check "the skip is stamped" test -e "$work/state/steps/github.skipped"
+check "a skipped step is not asked again" run_step_github ""
+check "which says so" contains "$work/last.out" "skipped earlier"
+
+# A token github.com refuses is not stored.
+reset_machine
+SECRET_EXIT=1 run_step_github "$TOKEN_FIXTURE"
+ncheck "a refused token fails the step" test -e "$work/state/steps/github"
+check "the refusal is explained" contains "$work/last.out" "the token was not accepted"
+check "the value is not printed on the failure path either" not_contains "$work/last.out" "$TOKEN_FIXTURE"
+ncheck "and nothing is left stored" test -e "$STUB_DIR/token"
+
+# A token gh accepts but that cannot read a private repository is the exact
+# failure this step exists to prevent: it does not stay stored.
+reset_machine
+printf '  gh        auth status: logged in to github.com as x-access-token\n  repo      charliemartin0/otter: git ls-remote failed (exit 128): fatal: Authentication failed\nprove=denied repo=charliemartin0/otter\n' >"$STUB_DIR/prove.out"
+PROVE_EXIT=1 run_step_github "$TOKEN_FIXTURE"
+check "the reason is printed" contains "$work/last.out" "Authentication failed"
+check "the token is taken back out" contains "$STUB_CALLS" "token --remove"
+ncheck "and is not stored" test -e "$STUB_DIR/token"
+check "the step is not stamped, so it is offered again" ncheck "not stamped" test -e "$work/state/steps/github"
+
+# An unpaired machine cannot prove it yet: the token stays, and the proof waits.
+reset_machine
+printf '  kit       no kit container is running, so the token cannot be proved inside it\nprove=no-container\n' >"$STUB_DIR/prove.out"
+PROVE_EXIT=3 run_step_github "$TOKEN_FIXTURE"
+check "the pending proof is said plainly" contains "$work/last.out" "could not be proved inside it"
+check "the token is kept for when the kit runs" test -e "$STUB_DIR/token"
+check "the step is stamped" test -e "$work/state/steps/github"
 
 # ---------------------------------------------------------------------------
 # A failed pairing leaves the machine usable, offered again next boot.

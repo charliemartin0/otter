@@ -13,8 +13,9 @@ import re
 import subprocess
 import time
 import uuid
+from pathlib import Path
 
-from . import identity, installer
+from . import console, guest as guestlib, identity, installer
 
 
 class Context:
@@ -73,11 +74,21 @@ def _need_env(name):
 def step_install(ctx, step):
     vm = ctx.vm(step["vm"])
     key = None
+    no_key = bool(step.get("allow_no_key"))
     if vm.role == "server":
-        key = ctx.key(step.get("key", "env:OTTER_TS_SERVER_AUTH_KEY"))
-        ctx.run.add_secret(key)
+        ref = step.get("key", "env:OTTER_TS_SERVER_AUTH_KEY")
+        if no_key:
+            # Still use a key that happens to be in the environment, but do not
+            # require one: the installer is happy to leave the tailnet for the
+            # first boot.
+            key = os.environ.get(ref.split(":", 1)[-1]) or None
+        else:
+            key = ctx.key(ref)
+        if key:
+            ctx.run.add_secret(key)
     status = installer.install(vm, ctx.run, ctx.password, auth_key=key,
-                               admin=ctx.user, fresh=ctx.args.fresh, iso=vm.iso)
+                               admin=ctx.user, fresh=ctx.args.fresh, iso=vm.iso,
+                               require_key=not no_key)
     return status
 
 
@@ -346,15 +357,22 @@ def step_pair(ctx, step):
         ctx.state[f"paired:{vm.ident}"] = True
         return "already paired (cached disk)"
     timeout = float(step.get("timeout", os.environ.get("PAIR_TIMEOUT", "900")))
-    serial.note("pairing: a person approves the code in Capy; this console waits")
-    serial.send("sudo otter-holt pair")
+    serial.note("pairing: a person approves the code in Capy; --yes answers otter-pair's own [Y/n]")
+    # --yes answers otter-pair's local confirmation, not the Capy approval: no
+    # program on this machine can approve its own code. Answering the prompt by
+    # keystroke is what a previous run got wrong (the console tty has ICRNL off,
+    # so `y\r` never ended the read and a real approval sat unread).
+    serial.send("sudo otter-holt pair --yes")
     try:
         serial.expect(r"(?:" + r"\[sudo\] password for [^:]*: " + r")", 20)
         serial.send(ctx.password, secret=True)
     except TimeoutError:
         pass
-    serial.expect(r"Pair this machine with Capy|Waiting for approval|Code\s+", 300)
-    m = serial.expect(r"Code\s+([A-Z0-9]{4}-[A-Z0-9]{4})", 180)
+    # `Code  <bold>XXXX-XXXX<reset>`: the bold is in the byte stream, so the
+    # pattern steps over the escape sequences. One expect, not "Code" followed
+    # by the code: the first marker consumes the word the second waits for, and
+    # a real approval ($13:27, code TGSK-CQMN) was lost to exactly that.
+    m = serial.expect(r"Code\s+(?:\x1b\[[0-9;]*m)*([A-Z0-9]{4}-[A-Z0-9]{4})", 300)
     code = m.group(1).decode()
     link = ""
     with open(serial.logpath, "rb") as fh:
@@ -367,48 +385,35 @@ def step_pair(ctx, step):
     if link:
         print(f">>> {link}", flush=True)
 
-    seen = ""
+    # Wait for an outcome, and announce any fresh code otter-pair draws when one
+    # expires - an approval is the one thing this harness cannot retry cheaply.
+    seen = {code}
+    code_rx = re.compile(rb"Code\s+(?:\x1b\[[0-9;]*m)*([A-Z0-9]{4}-[A-Z0-9]{4})")
+    outcome = re.compile(rb"paired as|already paired|Pairing declined|nothing was saved|"
+                         rb"codes expired|cannot be approved")
+    declared = re.compile(rb"Pairing declined|nothing was saved|codes expired|cannot be approved")
     deadline = time.time() + timeout
-    select = re.compile(rb"(?:\xe2\x97\x8b|\xe2\x97\x8f|\xe2\x9d\xaf)[^\n]{0,30}(?:Yes|No)")
-    # otter-pair asks `[Y/n]` on stdin once the approval lands; an earlier flow
-    # had dock ask with an inline select. Wait for whichever appears and answer
-    # that one, instead of waiting for the shape this harness remembers.
-    prompt = re.compile(rb"Accept it here and save the pairing\? \[Y/n\]: ")
-    already = re.compile(rb"This machine is already paired; nothing to do")
+    detail = b""
     while time.time() < deadline:
         serial._pump(1.0)
-        tail = serial.buf[-3000:]
-        if prompt.search(tail):
-            seen = "prompt"
+        for fresh in code_rx.findall(serial.buf[-4000:]):
+            fresh = fresh.decode()
+            if fresh not in seen:
+                seen.add(fresh)
+                ctx.run.note(f"PAIRING CODE {fresh} (a previous code expired)")
+                print(f"\n>>> NEW CODE {fresh} (the previous one expired)", flush=True)
+        found = outcome.search(serial.buf[-3000:])
+        if found:
+            detail = found.group(0)
             break
-        if select.search(tail):
-            seen = "select"
-            break
-        if already.search(tail):
-            seen = "already"
-            break
-    if not seen:
+    if not detail:
         vm.stop()
-        raise AssertionError(f"no approval and no pairing confirmation within {timeout:.0f}s; the VM was powered "
-                             f"off from {vm.pidfile.name}. The code was {code}.")
-    if seen == "already":
-        serial.note("otter-holt pair reports this machine is already paired; the credential is the proof below")
-    elif seen == "prompt":
-        serial.note("otter-pair asks [Y/n]: Yes is the default")
-        serial._write(b"y\r")
-    else:
-        serial.note("dock's inline select: move left to Yes, then Enter")
-        serial._write(b"\x1b[D")
-        time.sleep(1.5)
-        serial._write(b"\r")
-    serial.expect(r"Paired|paired|Connected|Pairing declined|Error|error", 240)
-    time.sleep(5)
-    serial.intr()
-    try:
-        serial.expect(r"\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+ [^\]]*\][$#] ", 120)
-    except TimeoutError:
+        raise AssertionError(f"no approval and no pairing outcome within {timeout:.0f}s; the VM was powered "
+                             f"off from {vm.pidfile.name}. The last code was {sorted(seen)[-1]}.")
+    if declared.search(detail):
         vm.stop()
-        raise AssertionError("paired, but dock held the console; the VM was powered off from its pidfile")
+        raise AssertionError(f"otter-pair gave up: {detail.decode(errors='replace')}")
+    serial.expect(console.SH, 120)
     check = guest.run(
         f"OTTER_CRED_MARK={mark}; "
         "sudo -n test -f /var/lib/otter/kits/kit-1/home/dock/credential.json "
@@ -418,6 +423,107 @@ def step_pair(ctx, step):
         raise AssertionError(f"no pairing credential after the confirmation:\n{check.output}")
     ctx.state[f"paired:{vm.ident}"] = True
     return f"paired with code {code}"
+
+
+TOKEN_PROMPT = r"GitHub token \(input is not echoed[^)]*\): "
+
+
+def step_github(ctx, step):
+    """Drive the wizard's GitHub step and prove what it proved, from the guest.
+
+    The token comes from OTTER_GITHUB_TOKEN and is typed only after the wizard's
+    own prompt is on the console, so what reaches the tty is what the program's
+    ``read -s`` is waiting for. It is registered as a run secret, so every line
+    of the evidence is scrubbed of it — a console log is evidence, not a place to
+    keep a credential.
+
+    The step is re-opened with ``--redo``: a real first boot asks it once, and a
+    person who skipped it (or a harness that declined it to get a login) comes
+    back with exactly this. Everything after the prompt is asserted from the
+    guest's own shell, not from the wizard's claims: --state, --prove,
+    otter-secret list, and gh/git inside the kit as the agent user.
+    """
+    vm = ctx.vm(step["vm"])
+    guest = ctx.session(vm)
+    serial = guest.serial
+    token = _need_env("OTTER_GITHUB_TOKEN")
+    ctx.run.add_secret(token)
+    timeout = int(step.get("timeout", 600))
+
+    serial.note("wizard: re-opening the GitHub step as a second visit does (--redo --step github)")
+    serial.send("sudo -n otter-first-boot --redo --step github")
+    serial.expect(TOKEN_PROMPT, 180)
+    # read -s turns the tty echo off when the read starts; typing only after the
+    # prompt is on the console is what makes "the value is not echoed" a real
+    # claim rather than a race the harness happened to win.
+    time.sleep(0.5)
+    serial.send(token, secret=True)
+    serial.expect(r"github: verified inside the kit", timeout)
+    serial.expect(console.SH, 60)
+
+    prove = guest.run("sudo -n otter-holt token --prove", timeout=300)
+    m = re.search(r"prove=ok repo=(\S+)", prove.output)
+    if not m:
+        raise AssertionError(f"{vm.ident}: otter-holt token --prove did not pass:\n{prove.output}")
+    repo = m.group(1)
+
+    state = guest.run("sudo -n otter-holt token --state", timeout=120)
+    for want in ("stored=present", "loaded=yes", "mode=600", "dir_mode=700"):
+        if want not in state.output:
+            raise AssertionError(f"{vm.ident}: token --state does not say {want}:\n{state.output}")
+
+    listing = guest.run("sudo -n otter-secret list", timeout=120)
+    if "github-token" not in listing.output:
+        raise AssertionError(f"{vm.ident}: otter-secret list does not show the github-token:\n{listing.output}")
+    if token[:12] in listing.output:
+        raise AssertionError(f"{vm.ident}: otter-secret list printed a prefix of the token")
+
+    # The guest echoes the command it is sent, so the uid is the last line that
+    # is nothing but digits, not "the output".
+    raw = guest.run("id -u otter-agent", timeout=60).output
+    uid = next((line.strip() for line in reversed(raw.splitlines()) if line.strip().isdigit()), "")
+    if not uid:
+        raise AssertionError(f"{vm.ident}: otter-agent has no uid: {raw!r}")
+    as_agent = f"sudo -n env XDG_RUNTIME_DIR=/run/user/{uid} runuser -u otter-agent --"
+
+    gh = guest.run(f"{as_agent} podman exec kit gh auth status", timeout=180)
+    if "Logged in to github.com" not in gh.output:
+        raise AssertionError(f"{vm.ident}: gh is not logged in inside the kit as the agent user:\n{gh.output}")
+
+    lsr = guest.run(f"{as_agent} podman exec kit git ls-remote --heads https://github.com/{repo}", timeout=300)
+    refs = [ln for ln in lsr.output.splitlines() if "\trefs/heads/" in ln]
+    if not refs:
+        raise AssertionError(f"{vm.ident}: git ls-remote read no heads from {repo} inside the kit:\n{lsr.output}")
+
+    again = guest.run("sudo -n otter-first-boot --step github", timeout=120)
+    if "already has a token" not in again.output:
+        raise AssertionError(f"{vm.ident}: a stored token was not recognised as stored:\n{again.output}")
+    return f"prove=ok {repo} ({len(refs)} refs), gh logged in as the agent user, list shows the entry"
+
+
+def step_reboot(ctx, step):
+    """Power-cycle the guest and assert the first boot does not ask again.
+
+    A cold boot (stop, start, attach) rather than `reboot` from inside: the
+    attach path is the one every other step uses, and the reboot-in-place path
+    has to fight qemu's chardev across the guest's reset. The wizard holds the
+    serial console with ``Before=serial-getty@ttyS0``, so a second boot that
+    asked anything would print the question before the login prompt - that is
+    what the console log between the two is checked for.
+    """
+    vm = ctx.vm(step["vm"])
+    guest = ctx.session(vm)
+    log = Path(guest.serial.logpath)
+    before = log.stat().st_size if log.exists() else 0
+    guest.serial.close(note=False)
+    vm.stop()
+    vm.start(boot="c", iso=None, no_reboot=False)
+    ctx.sessions[vm.ident] = guestlib.attach(vm, ctx.run, ctx.password, user=ctx.user)
+    text = log.read_text(errors="replace")[before:]
+    asked = [ask for ask in guestlib.WIZARD_ASKED if ask in text]
+    if asked:
+        raise AssertionError(f"{vm.ident}: a second boot asked {asked[0]!r} again")
+    return "power-cycled; the first boot did not ask again"
 
 
 STEPS = {
@@ -435,6 +541,8 @@ STEPS = {
     "revoke_client": step_revoke_client,
     "status": step_status,
     "pair": step_pair,
+    "github": step_github,
+    "reboot": step_reboot,
 }
 
 

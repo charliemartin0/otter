@@ -16,6 +16,7 @@ KNOWN_STEPS = {
     "set_raft_credential", "mint_client_key", "join_client",
     "assert_tags", "assert_source_identity", "assert_clients_list",
     "assert_revoked", "revoke_client", "status", "pair",
+    "github", "reboot",
 }
 
 

@@ -126,7 +126,20 @@ sudo otter-secret set github-token < ~/github-token.txt   # from a file
 sudo otter-secret rotate github-token                     # verified, restarted, proved
 sudo otter-holt token < ~/github-token.txt                # the storage on its own
 sudo otter-holt token --state                             # what is stored, no value
+sudo otter-holt token --verify                            # does github.com accept it (in the kit)
+sudo otter-holt token --prove                             # gh auth status + git ls-remote, in the kit
 ```
+
+`--prove` is the one that matches how a broken kit fails (#80): a device
+thread's workspace is a clone. It runs both commands inside the running kit, as
+the agent user — `gh auth status`, then `git ls-remote --heads` of a *private*
+repository through the kit's own credential helper — and prints two lines and a
+verdict (`prove=ok repo=OWNER/REPO`, or `prove=rejected`, `denied`, `public`,
+`no-repo`, `unreachable`, `no-container`, `failed`). The repository is
+`--repo OWNER/REPO`, `OTTER_HOLT_PROBE_REPO` in `holt.conf`, or the first
+private one the token can see; a public repository is refused because it clones
+without a credential and would prove nothing. It never prints the value, and it
+is what the first boot's GitHub step runs (`docs/first-boot.md`).
 
 `otter-secret` is the operator surface (`docs/secrets.md`): it checks a new
 token against github.com before it replaces the stored one, restarts `holt`, and
