@@ -315,9 +315,11 @@ Two things are deliberately not here:
 
 - **Installing over Wi-Fi.** The live environment runs `systemd-networkd` with
   no NetworkManager and no `iwd`, and carries no firmware of its own, so a
-  laptop with no ethernet port needs a USB dongle or a phone tether to install.
-  Fixing that is a live-image decision (add `iwd` plus the Wi-Fi firmware
-  families), not a firmware one; it is the second half of otter#79.
+  laptop with no ethernet port cannot associate from the console yet. What it
+  can do is install over a USB network adapter or a tethered phone: the live
+  DHCP profile matches `en* eth* usb*`, so a dongle (`enx<mac>`,
+  `enp0s20f0u1`) or a tether (`usb0`) comes up by itself and needs no command
+  at the console. Wireless in the live image is otter#83.
 - **The KDE Bluetooth applet.** `bluedevil` is not in the desktop set, so a
   client's Bluetooth is usable from a console (`bluetoothctl`) and not from the
   panel. Adding it is a one-line change to `files/desktop.packages`.
