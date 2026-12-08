@@ -225,6 +225,32 @@ runfail() { # what wanted-rc command...
     is "$rc" "$want" "$what exits $want"
 }
 
+# A leak is a shape, not a number (otter#88).
+#
+# `list` prints a UTC timestamp in its SET column, so "does the output contain
+# the digits of the value's length" is a question the clock answers: USER1 is
+# 36 bytes long, and b1185b1's run failed because it happened at 14:36:05Z.
+# What is worth asserting is that the value, a prefix of it, or its length
+# beside a word that names a length is absent. A bare digit run is not a leak.
+leaks_value() { # FILE VALUE -> 0 when the output shows it
+    local file=$1 value=$2 len=${#2}
+    grep -qF -- "$value" "$file" && return 0
+    grep -qF -- "${value:0:12}" "$file" && return 0
+    grep -qiE -- "(^|[^[:alnum:]_])(lengths?|len|size|bytes?|chars?|characters?)[^[:alnum:]]{0,3}${len}([^[:alnum:]]|$)" "$file" && return 0
+    grep -qiE -- "(^|[^[:alnum:]])${len}[[:space:]]*(bytes?|chars?|characters?)([^[:alnum:]]|$)" "$file" && return 0
+    return 1
+}
+
+assert_no_leak() { # WHAT FILE VALUE
+    local what=$1 file=$2 value=$3
+    if leaks_value "$file" "$value"; then
+        detail="the output renders '$value', a prefix of it, or its length: $(tr '\n' '|' <"$file" | cut -c1-260)"
+        notok "$what"
+    else
+        ok "$what"
+    fi
+}
+
 # --- a credential of your own: set from stdin ------------------------------
 
 printf '%s\n' "$USER1" | "$cli" set example-api >"$work/out" 2>"$work/err"
@@ -281,6 +307,11 @@ is "$(cat "$work/secrets/.with-consumer.consumer")" 'backup-script' 'the consume
 
 # --- list: names and metadata, never a value ------------------------------
 
+# The failing shape, reproduced: a SET column that renders the digits the old
+# assertion grepped for. This run's list output says "2026-12-08 14:36", and it
+# has to pass - b1185b1 failed on exactly that coincidence.
+touch -d '2026-12-08 14:36:05' "$work/secrets/example-api" "$work/secrets/with-consumer"
+
 "$cli" list >"$work/out" 2>"$work/err"
 rc=$?
 cat "$work/out" "$work/err" >"$work/all"
@@ -290,11 +321,53 @@ has 'user' 'list shows the class'
 has 'backup-script' 'list shows the recorded consumer'
 has '(none recorded)' 'list says when no consumer is recorded'
 has 'no values, prefixes or lengths are printed' 'list states the safety rule'
-hasnt "$USER1" 'list never prints the first value'
-hasnt "$USER2" 'list never prints the second value'
-hasnt "${USER1:0:12}" 'list never prints a prefix of a value'
-hasnt "${#USER1}" 'list never prints a length'
+assert_no_leak 'list never prints the first value, a prefix of it, or a length' "$work/all" "$USER1"
+assert_no_leak 'list never prints the second value, a prefix of it, or a length' "$work/all" "$USER2"
 hasnt ' bytes' 'list never prints a byte count'
+
+# --- the leak assertion itself, both ways ----------------------------------
+# A test that cannot fail proves nothing, so leaks_value is exercised against
+# outputs it must reject and against the one that must not be a rejection: the
+# timestamp in a SET column. This is what keeps a bare-digit grep out of here.
+
+fixture=$work/fixture
+printf 'example-api  user  2026-12-08 14:36  (none recorded)  per command\n' >"$fixture"
+if leaks_value "$fixture" "$USER1"; then
+    detail="$(cat "$fixture")"
+    notok 'a timestamp that happens to contain 36 is not a length'
+else
+    ok 'a timestamp that happens to contain 36 is not a length'
+fi
+
+printf 'example-api  user  %s\n' "$USER1" >"$fixture"
+if leaks_value "$fixture" "$USER1"; then
+    ok 'the assertion fails for an output that prints the value'
+else
+    notok 'the assertion fails for an output that prints the value'
+fi
+
+printf 'example-api  user  %s\n' "${USER1:0:12}" >"$fixture"
+if leaks_value "$fixture" "$USER1"; then
+    ok 'the assertion fails for an output that prints a prefix of the value'
+else
+    notok 'the assertion fails for an output that prints a prefix of the value'
+fi
+
+printf 'example-api  user  length %s\n' "${#USER1}" >"$fixture"
+if leaks_value "$fixture" "$USER1"; then
+    ok 'the assertion fails for an output that prints the length'
+else
+    detail="$(cat "$fixture")"
+    notok 'the assertion fails for an output that prints the length'
+fi
+
+printf 'example-api  user  %s bytes\n' "${#USER1}" >"$fixture"
+if leaks_value "$fixture" "$USER1"; then
+    ok 'the assertion fails for an output that counts the bytes'
+else
+    detail="$(cat "$fixture")"
+    notok 'the assertion fails for an output that counts the bytes'
+fi
 
 # --- rotate -----------------------------------------------------------------
 
