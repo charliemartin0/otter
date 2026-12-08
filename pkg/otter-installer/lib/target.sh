@@ -12,8 +12,10 @@
 # space, which is how Otter gets installed next to a machine's existing system
 # instead of over it. Those are "alongside" installs (TARGET_MODE below): the
 # partition table is not rewritten, the existing EFI system partition is used
-# as it is, and the only files added outside the new root are inside our own
-# directory on that ESP.
+# as it is, and what the install adds outside the new root is its own
+# subdirectory on that ESP (ESP_OWN_DIR) plus the two paths systemd-boot reads
+# from: /loader/entries/otter-<PARTUUID>.conf, and /loader/loader.conf on an
+# ESP where it found no menu to join.
 #
 # Both are GPT, both have the ext4 root labelled otter-root: a resume finds the
 # root by that label rather than by remembering a device name.
@@ -53,9 +55,12 @@ ESP_PART=
 FREE_SIZE=
 
 # The directory this install owns on a shared ESP. A whole-disk install puts
-# its kernel at the ESP's root (/boot); an alongside one keeps everything it
-# adds under here - one subdirectory per root partition - so neither the other
-# system's files nor a second Otter root's are overwritten.
+# its kernel at the ESP's root (/boot); an alongside one keeps its loader copy,
+# kernel and initramfs under here - one subdirectory per root partition - so
+# neither the other system's files nor a second Otter root's are overwritten.
+# The loader entry, and loader.conf on an ESP with no menu of its own, are the
+# two exceptions: systemd-boot reads those from fixed paths, and both are
+# written by install_boot_uefi_alongside.
 ESP_OWN_DIR=EFI/otter
 
 # The ESP GUID, so a partition type is matched by what it is rather than by a
@@ -1080,12 +1085,18 @@ esp_has_own_loader() {
 
 # UEFI on an ESP that belongs to the machine's existing system.
 #
-# Only three things are added to that partition: our own systemd-boot copy, the
-# kernel and initramfs, and a loader entry - all of them at paths that are
-# ours, except the entry, which lives where systemd-boot reads entries from.
-# EFI/systemd (another system's loader), EFI/BOOT (its firmware fallback) and
-# loader.conf (which entry is default and how long the menu waits) are left
-# exactly as they are, so the existing system's boot does not change.
+# At most four things are added to that partition: our own systemd-boot copy
+# and loader.conf, both only when esp_has_own_loader finds no menu to join; and
+# the kernel, initramfs and loader entry, which live where systemd-boot reads
+# them - ESP_OWN_DIR for the kernel, /loader/entries/ for the entry. EFI/systemd
+# (another system's loader) and EFI/BOOT (its firmware fallback) are never
+# touched.
+#
+# loader.conf is therefore the one file outside ESP_OWN_DIR that another
+# system's boot could depend on, and it is written only when no systemd-boot
+# menu was found. A machine whose loader is not systemd-boot (Limine, GRUB)
+# does not read it, so its own boot is unchanged - but that is detection by
+# elimination, not by name; otter#89 carries the evidence and the gap.
 install_boot_uefi_alongside() {
     local uuid=$1 esp_disk esp_num loader entry name path shared=1
     esp_disk=$(lsblk -no PKNAME -- "$ESP_PART" 2>/dev/null | head -n1)

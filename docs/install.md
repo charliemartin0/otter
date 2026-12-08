@@ -138,19 +138,21 @@ five-second window: it is the default path and nothing about it changed.)
 
 ### The EFI system partition
 
-Otter adds three things to the ESP and nothing else:
+Otter adds these to the ESP and nothing else:
 
 | Path on the ESP | What it is |
 | --- | --- |
 | `/EFI/otter/systemd-bootx64.efi` | Otter's own loader, in its own directory |
 | `/EFI/otter/<partition-uuid>/vmlinuz-<kernel>`, `initramfs-<kernel>.img` | this install's kernel and initramfs, one directory per Otter root so two roots on one ESP cannot overwrite each other |
 | `/loader/entries/otter-<partition-uuid>.conf` | the entry that starts them |
+| `/loader/loader.conf` | only on an ESP where Otter found no menu of its own to join: the default entry and timeout of Otter's own loader |
 
-`EFI/systemd` (another system's loader), `EFI/BOOT` (its firmware fallback) and
-`loader/loader.conf` (which entry is default and how long the menu waits) are
-left alone whenever the ESP already has a loader of its own, so the existing
-system's boot does not change. On an ESP that has never held a loader, Otter
-writes `loader.conf` too and becomes its default.
+`EFI/systemd` (another system's loader) and `EFI/BOOT` (its firmware fallback)
+are never written. `loader/loader.conf` is written only on an ESP that already
+belongs to nobody's systemd-boot menu - the one file outside `/EFI/otter` that a
+bootloader other than the one Otter installed could read. On a machine whose
+loader is not systemd-boot nothing reads it, so that machine's own boot is
+unchanged; see the paragraph on FAT below.
 
 Otter ends up in one of two boot menus, and the installer says which one when it
 finishes:
@@ -159,11 +161,27 @@ finishes:
   most systemd-boot distros): the entry joins that menu, `loader.conf` is left
   alone, its default entry is unchanged, and nothing is added to the firmware.
   Reboot and pick *Otter* in the menu you already use.
-- **The ESP has no systemd-boot of its own** (a GRUB or rEFInd system, or an ESP
-  that has never been used): Otter installs its own loader at
+- **The ESP has no systemd-boot of its own** (a GRUB, rEFInd or Limine system, or
+  an ESP that has never been used): Otter installs its own loader at
   `/EFI/otter/systemd-bootx64.efi`, makes its own entry the default of its own
   menu, and writes the firmware boot entry `Otter` pointing at it, so the
   machine's boot menu (F12, F11 or whatever it offers) starts Otter directly.
+
+**The kernel and initramfs have to be on FAT.** Whatever starts them has to be
+able to read the filesystem they are stored on, and the bootloaders Arch and
+CachyOS package can read very little. Limine 12.11.3 as Arch ships it carries
+drivers for FAT and ISO9660 only - `strings -a /usr/share/limine/BOOTX64.EFI |
+grep -ciE 'ext2|ext4'` returns 0 - so a kernel on ext4 panics with `Failed to
+open kernel with path '...'` whatever path syntax the entry uses. That is why
+this install keeps its kernel and initramfs on the ESP and never on the ext4
+root. An alongside install on an ESP that belongs to another bootloader
+therefore has two shapes: Otter's own systemd-boot copy under `EFI/otter`,
+started from its own firmware entry; or the existing loader's menu with an entry
+that points at a kernel on FAT - the ESP, or a FAT partition. A Limine ESP gets
+the first shape, because Limine's own menu (`/limine.conf` at the ESP root) is
+not one Otter recognises and can join: Limine's menu and its default entry are
+untouched, and Otter appears in the firmware boot menu instead. The measurement
+and the four panicking path spellings are on otter#89.
 
 If the firmware refuses that entry, the install still finishes and says so on
 the console, with the exact command to add it by hand:

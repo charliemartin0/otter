@@ -43,9 +43,13 @@ before `partition` runs.
 and the rule that separates them: a whole disk is the installer's to
 `sgdisk --zap-all`, and anything else is not. An alongside install formats the
 partition it was given, and mounts the machine's existing ESP instead of making
-one; its files live in `/EFI/otter` on that ESP and its entry in
-`/loader/entries/otter.conf`, so another system's loader, fallback path and
-`loader.conf` are untouched.
+one; its loader copy, kernel and initramfs live in `/EFI/otter` on that ESP and
+its entry in `/loader/entries/otter-<PARTUUID>.conf`, so another system's loader
+and fallback path are untouched. `loader.conf` is the exception: it is written
+only when `esp_has_own_loader` finds no systemd-boot menu to join, and a loader
+that is not systemd-boot (Limine, GRUB) does not read it, so such a machine's
+own boot is unchanged. `docs/install.md` (The EFI system partition) explains why
+the kernel must be on FAT at all - otter#89.
 
 Free space is the one place the installer changes a table it does not own, so it
 does it through a rehearsal: `sgdisk --pretend` first, compare the table it would
