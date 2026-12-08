@@ -17,7 +17,7 @@ depends=('bash' 'pacman' 'curl')
 optdepends=(
     'git: builds AUR items (installed on demand)'
     'base-devel: builds AUR items (installed on demand)'
-    'flatpak: flatpak items, Discord and Element (installed on demand)'
+    'flatpak: flatpak items (none in today\'s catalog; installed on demand)'
 )
 
 source=()

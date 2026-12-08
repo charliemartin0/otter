@@ -288,9 +288,22 @@ printf '\notter-apps tests\n'
 printf '\n catalog\n'
 CATALOG=$here/packages.d
 check "the shipped catalog parses" run_app list
-check "it reports its item count" contains "$work/last.out" "13 items in "
+check "it reports its item count" contains "$work/last.out" "9 items in "
 check "every bundle is offered" contains "$work/last.out" "essentials"
+check "and the browser shelf" contains "$work/last.out" "browsers"
 check "an installed item is recognised" contains "$work/last.out" "pending"
+check "1Password is the AUR's signed tarball" contains "$work/last.out" "aur: 1password"
+check "Proton VPN is extra's own package" contains "$work/last.out" "repo: proton-vpn-gtk-app"
+
+# The daily set as data: the first boot's list comes from here, not from a
+# sentence in another program.
+check "defaults prints the daily set" run_app defaults
+check "which starts with the Capy app" contains "$work/last.out" "capy"
+check "and carries the password manager" contains "$work/last.out" "1password"
+check "and the VPN" contains "$work/last.out" "protonvpn"
+check "and the three browsers" contains "$work/last.out" "helium"
+check "but not what a person opts into" not_contains "$work/last.out" "zed"
+check "nor the git tools" not_contains "$work/last.out" "git-tooling"
 
 bad=$(scratch bad-field)
 cat >"$bad/typo.toml" <<'EOF'
@@ -664,14 +677,29 @@ EOF
     check "an empty selection is refused, not installed" contains "$work/last.out" "nothing is selected"
     check "and nothing is installed" test -z "$(installed)"
 
-    # The shipped catalog, whole bundle, one bundle only: the toggle in this
-    # picker must not reach an item the bundle it opened does not contain.
+    # The shipped catalog: the picker opens with the daily set selected - the
+    # items a client starts with, which is what `default = true` means - and
+    # nothing a person has to opt into.
     wipe_state
-    printf '2\na\ni\ny\n' | script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
+    printf 'i\ny\n' | script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
+    check "the picker opens on the daily set" contains "$work/last.out" "essentials   5 of 5 selected"
+    check "with the browser shelf too" contains "$work/last.out" "browsers     3 of 3 selected"
+    check "and the dev pair left out" contains "$work/last.out" "dev          0 of 2 selected"
+    check "the selection was the seven" contains "$work/last.out" "Install 7 application(s)?"
+    for pkg in 1password chromium firefox helium-browser-bin proton-vpn-gtk-app slack-desktop; do
+        check "installing the daily set: $pkg" contains "$STUB_DIR/installed.pacman" "$pkg"
+    done
+    check "and nothing a person opts into" not_contains "$STUB_DIR/installed.pacman" "zed"
+    check "nor the git tools" not_contains "$STUB_DIR/installed.pacman" "ripgrep"
+
+    # A bundle still adds its own items to what is already selected: `a` in dev
+    # is the two the daily set does not carry.
+    wipe_state
+    printf '3\na\ni\ny\n' | script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
     check "the picker installs the bundle it was given" contains "$work/last.out" "Ready to install"
     check "and installs all of it" contains "$STUB_DIR/installed.pacman" "ripgrep"
     check "and the editor" contains "$STUB_DIR/installed.pacman" "zed"
-    check "and nothing from another bundle" not_contains "$STUB_DIR/installed.pacman" "obs-studio"
+    check "on top of the daily set" contains "$work/last.out" "Install 9 application(s)?"
 fi
 
 printf '\n'

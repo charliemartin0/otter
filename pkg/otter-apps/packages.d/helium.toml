@@ -8,10 +8,14 @@
 # unofficial build as the fallback for an official app is the wrong trade.
 #
 # x86_64 only: the asset name is upstream's, and there is no arm64 template yet.
+#
+# It sits in the browser shelf with Firefox and Chromium. It is on by default
+# because a client ships with all three: the private one, the ordinary one, and
+# the one a site demands.
 name = "helium"
 title = "Helium"
 summary = "A private Chromium browser; AUR, with upstream's AppImage as fallback."
-bundles = ["essentials"]
+bundles = ["browsers"]
 sources = ["aur", "appimage"]
 aur_package = "helium-browser-bin"
 appimage_channel = "https://github.com/imputnet/helium-linux/releases/latest"

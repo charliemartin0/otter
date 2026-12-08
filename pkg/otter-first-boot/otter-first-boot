@@ -10,8 +10,10 @@
 #             then proved inside the kit: gh auth status, and a git ls-remote
 #             of a private repository. A token that cannot do that is removed
 #             again - a device thread's workspace is a clone (#80)
-#   apps      otter-apps install --bundle essentials --yes: the picker's
-#             non-interactive path (the picker itself is another package)
+#   apps      the applications a client starts with: otter-apps prints them and
+#             installs them (otter-apps install --defaults --yes). The list is
+#             the catalog's, never a second copy of it in this program - the
+#             picker itself is another package
 #
 # A person who skips a step, or whose approval never lands, is not stranded: the
 # machine boots normally, holt.service parks at `pairing-needed`, /etc/motd names
@@ -399,7 +401,7 @@ step_github() {
 
 step_apps() {
     if step_done apps && ((!redo)); then
-        info "apps: the essentials were offered already"
+        info "apps: the applications were offered already"
         return 0
     fi
     if step_skipped apps && ((!redo)); then
@@ -414,20 +416,31 @@ step_apps() {
     fi
 
     say ""
-    say "  The essentials are a browser, the Capy app and Slack, installed from"
-    say "  the repositories, the AUR and Capy's releases. This takes a few minutes"
-    say "  and one failed item does not stop the rest. Choose other bundles later"
-    say "  by running 'sudo otter-apps'."
+    say "  The applications this machine starts with, each from the source that"
+    say "  actually has it. The catalog is the list, so this screen and the"
+    say "  picker cannot disagree:"
     say ""
-    if ! ask "Install the essentials now?" y; then
+    local rc=0
+    set +e
+    otter-apps defaults
+    rc=$?
+    set -e
+    say ""
+    if ((rc != 0)); then
+        warn "otter-apps could not read its catalog; the install below is still"
+        warn "the catalog's default set, and 'otter-apps list' will say why."
+    fi
+    say "  This takes a few minutes, and one failed item does not stop the rest."
+    say "  Change the set later with 'sudo otter-apps'."
+    say ""
+    if ! ask "Install them now?" y; then
         stamp_skipped apps
         info "apps skipped; 'sudo otter-apps' is the picker whenever you want it"
         return 0
     fi
 
-    local rc=0
     set +e
-    otter-apps install --bundle essentials --yes
+    otter-apps install --defaults --yes
     rc=$?
     set -e
     # Whatever the outcome, the step has been offered: otter-apps is idempotent
@@ -440,7 +453,7 @@ step_apps() {
         warn "at least one item did not install (otter-apps exited $rc)."
         warn "Every other item did. Retry with:"
         warn ""
-        warn "    sudo otter-apps install --bundle essentials --yes"
+        warn "    sudo otter-apps install --defaults --yes"
         warn ""
         warn "The log is /var/log/otter/apps.log."
     fi

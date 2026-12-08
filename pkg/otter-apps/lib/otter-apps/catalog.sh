@@ -17,8 +17,10 @@ CATALOG_LOCAL=/etc/otter/apps.d
 STATE=${OTTER_APPS_STATE:-/var/lib/otter/apps}
 
 # Bundles that exist get this order; a bundle a future catalog introduces is
-# appended alphabetically, so a new group needs no change here.
-BUNDLE_ORDER=(essentials dev comms media games)
+# appended alphabetically, so a new group needs no change here. `dev` is last
+# because it is currently one item's group (the editor and the git tools a person
+# opts into); the picker shows the daily set first.
+BUNDLE_ORDER=(essentials browsers dev)
 
 declare -A ITEM_TITLE=() ITEM_SUMMARY=() ITEM_BUNDLES=() ITEM_SOURCES=()
 declare -A ITEM_REPO=() ITEM_AUR=() ITEM_FLATPAK=()

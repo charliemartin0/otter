@@ -314,7 +314,10 @@ reset_machine
 check "the wizard runs all three steps" run_wizard --yes
 check "pairing ran" bare_pair "$STUB_CALLS"
 check "the picker got the documented one line" \
-    contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+    contains "$STUB_CALLS" "otter-apps install --defaults --yes"
+check "the wizard printed the catalog's own list" contains "$STUB_CALLS" "otter-apps defaults"
+check "before it installed that list" \
+    test "$(grep -n 'otter-apps defaults' "$STUB_CALLS" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'otter-apps install' "$STUB_CALLS" | head -n1 | cut -d: -f1)"
 check "the pairing step is stamped" test -e "$work/state/steps/pairing"
 check "the token step is stamped skipped without an answer" test -e "$work/state/steps/github.skipped"
 check "the apps step is stamped" test -e "$work/state/steps/apps"
@@ -335,7 +338,7 @@ ncheck "and stores nothing" grep -q 'otter-secret set' "$STUB_CALLS"
 # --redo offers a finished step again, and only that step.
 : >"$STUB_CALLS"
 check "--redo offers the picker again" run_wizard --yes --redo --step apps
-check "which installs again" contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+check "which installs again" contains "$STUB_CALLS" "otter-apps install --defaults --yes"
 ncheck "--redo on the picker alone does not pair" bare_pair "$STUB_CALLS"
 
 # ---------------------------------------------------------------------------
@@ -418,7 +421,7 @@ reset_machine
 PAIR_EXIT=1 run_wizard --yes >"$work/last.out" 2>&1
 ncheck "a failed pairing fails the wizard" test $? -eq 0
 check "the recovery line is printed" contains "$work/last.out" "sudo otter-pair"
-check "the picker still ran" contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+check "the picker still ran" contains "$STUB_CALLS" "otter-apps install --defaults --yes"
 ncheck "the pairing step is not stamped" test -e "$work/state/steps/pairing"
 ncheck "so the wizard runs again next boot" test -e "$work/state/done"
 
@@ -428,18 +431,27 @@ reset_machine
 mkdir -p "$work/state/steps"
 : >"$work/state/steps/pairing.skipped"
 check "a skipped pairing does not stop the wizard" run_wizard --yes
-check "the picker ran" contains "$STUB_CALLS" "otter-apps install --bundle essentials --yes"
+check "the picker ran" contains "$STUB_CALLS" "otter-apps install --defaults --yes"
 check "and the wizard finished" test -e "$work/state/done"
 check "the skip is mentioned" contains "$work/last.out" "skipped earlier"
 
 # ---------------------------------------------------------------------------
 # otter-apps missing is a clean skip, not a broken boot.
 reset_machine
-mv "$work/bin/otter-apps" "$work/otter-apps.off"
-check "a machine without otter-apps still finishes" run_wizard --yes --step apps
+# A machine without otter-apps still finishes, and says so. This test host is an
+# Otter client, so /usr/bin holds the real package and simply moving the stub
+# aside would run that instead - the lookup needs a PATH that carries everything
+# in /usr/bin except otter-apps.
+nobin=$work/nobin
+install -d -- "$nobin"
+for entry in /usr/bin/* /usr/local/bin/* "$work"/bin/*; do
+    [[ ${entry##*/} == otter-apps ]] && continue
+    ln -sf -- "$entry" "$nobin/" 2>/dev/null
+done
+check "a machine without otter-apps still finishes" \
+    env PATH="$nobin" "$wizard" --yes --step apps >"$work/last.out" 2>&1
 check "which is said out loud" contains "$work/last.out" "otter-apps is not installed"
 check "and stamped so it is not offered every boot" test -e "$work/state/steps/apps"
-mv "$work/otter-apps.off" "$work/bin/otter-apps"
 
 # ---------------------------------------------------------------------------
 printf '\n%s passed, %s failed\n' "$pass" "$fail"

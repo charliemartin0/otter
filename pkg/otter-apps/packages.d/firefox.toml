@@ -1,9 +1,10 @@
 # Firefox is in Arch's extra repository, signed by the distribution's own key.
-# That is the browser a client starts with, so it is on by default.
+# That is the browser a client starts with, so it is on by default, and it is in
+# both the daily set and the browser shelf: the one item two bundles name.
 name = "firefox"
 title = "Firefox"
 summary = "The browser, from the distribution's own repository."
-bundles = ["essentials"]
+bundles = ["essentials", "browsers"]
 sources = ["repo"]
 repo_packages = ["firefox"]
 default = true
