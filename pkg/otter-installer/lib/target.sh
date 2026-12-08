@@ -1087,6 +1087,20 @@ prepare_target() {
 
 # otter_root_parts -> one line per partition labelled otter-root:
 # /dev/vda2|12G|ext4|/mnt (the last field is its mountpoint, often empty)
+# disk_partitions <disk> -> one device path per partition, in table order.
+# It reads the same lsblk -P form as the rest of this file, so a front end that
+# renders lib/describe.sh's JSON and the console that asks the questions see the
+# same rows.
+disk_partitions() {
+    local line NAME='' TYPE='' PKNAME=''
+    while IFS= read -r line; do
+        eval "$line"
+        [[ ${TYPE:-} == part ]] || continue
+        [[ /dev/${PKNAME:-} == "$1" ]] || continue
+        printf '/dev/%s\n' "$NAME"
+    done < <(lsblk -P -no NAME,TYPE,PKNAME)
+}
+
 otter_root_parts() {
     local line NAME='' TYPE='' SIZE='' FSTYPE='' LABEL='' MOUNTPOINT=''
     while IFS= read -r line; do

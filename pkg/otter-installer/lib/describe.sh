@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# describe_json - this machine, as the installer sees it, as one JSON document.
+#
+# A front end (the graphical installer, a harness, a fleet script) shows the
+# same facts the console prints, and it must never decide any of them itself.
+# So this file serialises; it does not judge. Every string a person can act on
+# comes from lib/target.sh: a disk's or partition's refusal is target_problem's
+# sentence verbatim, an ESP's is esp_problem's / esp_room_problem's, and the
+# disk list is list_target_disks. If a rule changes there, a window that renders
+# this document changes with it.
+#
+# jq is required, and the live image carries it (packages.x86_64) for
+# tailscale's own JSON; require_tools names it when it is missing.
+#
+# The document is stable and additive: a consumer may ignore keys it does not
+# know, and "schema" moves only when an existing key changes meaning.
+
+DESCRIBE_SCHEMA=1
+
+# _describe_partitions <disk> -> one NDJSON object per partition, or nothing.
+_describe_partitions() {
+    local dev
+    while IFS= read -r dev; do
+        [[ -n $dev ]] || continue
+        device_attrs "$dev" || continue
+        local problem=''
+        problem=$(target_problem "$dev" 2>/dev/null || true)
+        jq -nc \
+            --arg dev "$dev" \
+            --arg size "${DEV_SIZE:-?}" \
+            --arg fstype "${DEV_FSTYPE:-}" \
+            --arg label "${DEV_LABEL:-}" \
+            --arg mountpoint "${DEV_MOUNTPOINT:-}" \
+            --arg parttype "${DEV_PARTTYPE:-}" \
+            --arg problem "$problem" \
+            --argjson esp "$(if is_esp_type "${DEV_PARTTYPE:-}"; then printf true; else printf false; fi)" \
+            '{dev: $dev, size: $size, fstype: $fstype, label: $label,
+              mountpoint: $mountpoint, parttype: $parttype, is_esp: $esp,
+              refusal: (if $problem == "" then null else $problem end)}'
+    done < <(disk_partitions "$1")
+}
+
+# _describe_disks -> NDJSON, one object per whole disk the installer can see.
+_describe_disks() {
+    local dev size model free problem parts have
+    while IFS='|' read -r dev size model free; do
+        [[ -n $dev ]] || continue
+        problem=$(target_problem "$dev" 2>/dev/null || true)
+        have=$(disk_free_bytes "$dev" 2>/dev/null || true)
+        parts=$(_describe_partitions "$dev" | jq -s -c '.')
+        jq -nc \
+            --arg dev "$dev" \
+            --arg size "${size:-?}" \
+            --arg model "${model:-?}" \
+            --arg free "${free:-none}" \
+            --argjson free_bytes "${have:-0}" \
+            --arg problem "$problem" \
+            --argjson partitions "$parts" \
+            '{dev: $dev, size: $size, model: $model, free: $free,
+              free_bytes: $free_bytes,
+              refusal: (if $problem == "" then null else $problem end),
+              partitions: $partitions}'
+    done < <(list_target_disks)
+}
+
+# _describe_esps -> NDJSON, one object per ESP on the machine, with the reasons
+# it cannot be used (if any) already rendered as the installer words them.
+_describe_esps() {
+    local dev size fstype label mountpoint problem room
+    while IFS='|' read -r dev size fstype label mountpoint; do
+        [[ -n $dev ]] || continue
+        problem=$(esp_problem "$dev" 2>/dev/null || true)
+        room=$(esp_room_problem "$dev" 2>/dev/null || true)
+        jq -nc \
+            --arg dev "$dev" \
+            --arg size "${size:-?}" \
+            --arg fstype "${fstype:-?}" \
+            --arg label "${label:-}" \
+            --arg mountpoint "${mountpoint:-}" \
+            --arg problem "$problem" \
+            --arg room "$room" \
+            '{dev: $dev, size: $size, fstype: $fstype, label: $label,
+              mountpoint: $mountpoint,
+              refusal: (if $problem == "" then null else $problem end),
+              room_refusal: (if $room == "" then null else $room end)}'
+    done < <(esp_candidates)
+}
+
+# describe_json -> the whole document on stdout, formatted for a person to read
+# in a terminal and still a single JSON value for a program to parse.
+describe_json() {
+    local firmware live disks esps roots
+    firmware=$(firmware_mode)
+    live=$(live_medium_disk || true)
+    disks=$(_describe_disks | jq -s -c '.')
+    esps=$(_describe_esps | jq -s -c '.')
+    roots=$(otter_root_parts | cut -d'|' -f1 | jq -R -s -c 'split("\n") | map(select(. != ""))')
+    jq -n \
+        --argjson schema "$DESCRIBE_SCHEMA" \
+        --arg firmware "$firmware" \
+        --arg live "$live" \
+        --argjson disks "$disks" \
+        --argjson esps "$esps" \
+        --argjson roots "$roots" \
+        '{schema: $schema,
+          firmware: $firmware,
+          live_medium: (if $live == "" then null else $live end),
+          disks: $disks,
+          esp_candidates: $esps,
+          otter_roots: $roots}'
+}

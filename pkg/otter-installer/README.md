@@ -359,6 +359,61 @@ is a candidate server.
 No host name, address or tailnet name is compiled into the installer beyond the
 host name its role default offers.
 
+## A front end over the same phases
+
+The graphical installer (Rune, `pkg/otter-installer-gui`) is a front end, not a
+second installer: it asks the questions, then runs this program with the answers
+as flags. Two interfaces exist so it never has to decide anything itself.
+
+**`--describe`** prints this machine as one JSON document and exits. It reads
+block devices and writes nothing; it needs no console (a front end asks before a
+person has answered anything) and no root beyond what reading the disks takes.
+
+```
+{
+  "schema": 1,
+  "firmware": "uefi",                     # the mode the install would use
+  "live_medium": "/dev/sdb" | null,        # the medium we booted from, if visible
+  "disks": [                               # exactly list_target_disks
+    {"dev": "/dev/vda", "size": "30G", "model": "QEMU HARDDISK",
+     "free": "20G", "free_bytes": 21474836480,
+     "refusal": null,                      # target_problem's sentence, or null
+     "partitions": [                       # in table order
+       {"dev": "/dev/vda1", "size": "1G", "fstype": "vfat", "label": "OTTER_ESP",
+        "mountpoint": "", "parttype": "c12a7328-…", "is_esp": true,
+        "refusal": null}]}],
+  "esp_candidates": [                      # exactly esp_candidates, with
+    {"dev": "/dev/vda1", "size": "1G", "fstype": "vfat", "label": "",        # esp_problem
+     "mountpoint": "", "refusal": null, "room_refusal": null}],              # and esp_room_problem
+  "otter_roots": ["/dev/vda2"]             # partitions labelled otter-root
+}
+```
+
+The guarantee that matters: **every refusal in this document is the sentence
+`lib/target.sh` would print**, not a re-wording. A front end that paraphrases a
+refusal is a front end that lies about somebody's disk, so `tests/run.sh` asserts
+equality against the function itself. The document is additive: a consumer may
+ignore keys it does not know, and `schema` moves only when an existing key
+changes meaning.
+
+**`--progress-fd N`** writes one JSON line per phase event to file descriptor N
+while the install runs, so a front end can follow what it started:
+
+```
+{"event":"phase","phase":"partition","state":"start","index":1,"count":6,"seconds":0,"exit":0}
+{"event":"phase","phase":"partition","state":"finished","index":1,"count":6,"seconds":12,"exit":0}
+{"event":"failed","phase":"configure","state":"failed","index":5,"count":6,"seconds":0,"exit":19}
+```
+
+A `finished` line's `seconds` is that phase's own duration; a `failed` line
+carries the failing phase and the process's exit status. Without the flag this is
+a no-op and the console output is exactly what it was. A caller that closes the
+descriptor does not disturb the install: a failed write is ignored.
+
+Both are shape-neutral, which is why they landed before the window: a Calamares
+module or a GTK app would consume the same two interfaces, and neither of them
+can drift from the phase machine, because neither of them is one.
+
 ## Tests
 
 `tests/run.sh` covers what can be wrong before a disk is touched: the

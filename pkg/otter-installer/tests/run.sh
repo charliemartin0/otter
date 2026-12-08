@@ -30,6 +30,8 @@ trap cleanup EXIT
 . "$lib/crypt.sh"
 # shellcheck source=/dev/null
 . "$lib/firmware.sh"
+# shellcheck source=/dev/null
+. "$lib/describe.sh"
 
 # The installer reads its package lists from /usr/share/otter/installer on an
 # ISO; the tests read the same files from the source tree.
@@ -1436,6 +1438,81 @@ else
     fail=$((fail + 1))
     printf 'FAIL takeover: the lock was not released after SIGKILL\n'
 fi
+
+# --- the front end's view: --describe and --progress-fd --------------------
+#
+# A window must show exactly what the console would decide, so these pin the
+# serialiser to the rules rather than to a copy of them: every refusal in the
+# document is target_problem's own sentence, the ESP list is esp_candidates',
+# and the JSON stays parseable. A front end that paraphrases a refusal is a
+# front end that lies about somebody's disk, which is why the assertion is an
+# equality against the function, not a substring against a wording someone
+# "tidied up".
+
+MACHINE[/dev/vda]=$(disk_line vda 1T)
+MACHINE[/dev/vda1]=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)
+MACHINE[/dev/vda2]=$(part_line vda2 900G crypto_LUKS '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 2)
+MACHINE[/dev/vda3]=$(part_line vda3 40G ext4 otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)
+MACHINE[/dev/vda4]=$(part_line vda4 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 4)
+BYTES[/dev/vda2]=$((900 * 1024 * 1024 * 1024))
+BYTES[/dev/vda3]=$((40 * 1024 * 1024 * 1024))
+LSBLK_OUT=$(printf '%s\n' \
+    "$(disk_line vda 1T)" \
+    "$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)" \
+    "$(part_line vda2 900G crypto_LUKS '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 2)" \
+    "$(part_line vda3 40G ext4 otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)" \
+    "$(part_line vda4 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 4)")
+DISK_FREE=500G
+disk_free_bytes() { printf '%s' $((500 * 1024 * 1024 * 1024)); }
+
+json=$(describe_json)
+
+expect_eq "describe: the document parses" "ok" "$(jq -e . >/dev/null 2>&1 <<<"$json" && printf ok)"
+expect_eq "describe: it names its schema" "1" "$(jq -r '.schema' <<<"$json")"
+expect_eq "describe: the firmware mode the install would use" "uefi" "$(jq -r '.firmware' <<<"$json")"
+expect_eq "describe: one whole disk" "1" "$(jq -r '.disks | length' <<<"$json")"
+expect_eq "describe: an untouched disk carries no refusal" "null" "$(jq -r '.disks[0].refusal' <<<"$json")"
+expect_eq "describe: the disk's free space in bytes" "536870912000" "$(jq -r '.disks[0].free_bytes' <<<"$json")"
+expect_eq "describe: four partitions" "4" "$(jq -r '.disks[0].partitions | length' <<<"$json")"
+expect_eq "describe: a partition's refusal is target_problem's sentence" \
+    "$(target_problem /dev/vda2 2>&1)" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda2") | .refusal' <<<"$json")"
+expect_in "describe: and it is the LUKS refusal" "LUKS" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda2") | .refusal' <<<"$json")"
+expect_eq "describe: the ESP is marked as one" "true" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda1") | .is_esp' <<<"$json")"
+expect_eq "describe: an installable partition carries no refusal" "null" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda3") | .refusal' <<<"$json")"
+expect_eq "describe: the machine's otter roots are named" "/dev/vda3" \
+    "$(jq -r '.otter_roots | join(",")' <<<"$json")"
+expect_eq "describe: the ESP candidates are esp_candidates'" "/dev/vda1" \
+    "$(jq -r '.esp_candidates[0].dev' <<<"$json")"
+expect_eq "describe: and carry no refusal of their own" "null" \
+    "$(jq -r '.esp_candidates[0].refusal' <<<"$json")"
+expect_eq "describe: disk_partitions follows the table's order" "/dev/vda1 /dev/vda2 /dev/vda3 /dev/vda4" \
+    "$(disk_partitions /dev/vda | tr '\n' ' ' | sed 's/ $//')"
+
+# --progress-fd: one JSON line per event, in order, and nothing at all when no
+# front end asked for it.
+pfile=$tmp/progress.jsonl
+exec 3>"$pfile"
+PROGRESS_FD=3
+progress_emit phase partition start 1 6 0
+progress_emit phase partition finished 1 6 12
+progress_emit failed bootloader failed 6 6 0 3
+exec 3>&-
+PROGRESS_FD=
+
+expect_eq "progress: one line per event" "3" "$(wc -l <"$pfile")"
+expect_eq "progress: the document parses" "ok" "$(jq -e -c . "$pfile" >/dev/null 2>&1 && printf ok)"
+expect_eq "progress: the first line names the phase and its place" "partition|start|1|6" \
+    "$(sed -n 1p "$pfile" | jq -r '[.phase, .state, .index, .count] | join("|")')"
+expect_eq "progress: a finished phase carries its seconds" "12" \
+    "$(sed -n 2p "$pfile" | jq -r '.seconds')"
+expect_eq "progress: a failure carries the exit status" "3" \
+    "$(sed -n 3p "$pfile" | jq -r '.exit')"
+expect_eq "progress: without --progress-fd it writes nothing" "" \
+    "$(progress_emit phase base start 2 6 0 2>&1)"
 
 printf '\n%s: %d passed, %d failed\n' "$(basename "$0")" "$pass" "$fail"
 (( fail == 0 ))
