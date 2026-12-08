@@ -408,6 +408,29 @@ rc=$?
 has 'prove=denied repo=someone/private' "even when gh itself is happy"
 has 'git ls-remote failed (exit 128)' "and the git refusal is quoted"
 
+# gh prints "as <login>" for a hosts.yml token and "account <login>" for a
+# keyring one; the first has no "account" word at all, and a grep for one used
+# to kill the whole function under pipefail (found on a VM, 2026-12-08).
+printf 'github.com\n  ✓ Logged in to github.com as charliemartin0 (/home/capy/.config/gh/hosts.yml)\n  ✓ Git operations for github.com configured to use https protocol.\n' >"$work/gh-status"
+printf 'charliemartin0/otter\n' >"$work/gh-repos"
+printf 'true\n' >"$work/gh-repo"
+"$holt" token --prove >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "a hosts.yml login (no 'account' word) still proves" || notok "a hosts.yml login still proves (exit $rc)"
+has 'logged in to github.com as charliemartin0' "and the login is named from 'as <login>'"
+
+# The repository pick prefers a private repository over an alphabetically
+# earlier public one: `unique` over the two lists did not, and a public
+# repository clones without a credential, so it would prove nothing.
+pick=$(sed -n "s/^REPO_PICK='\(.*\)'$/\1/p" "$holt")
+[[ -n $pick ]] || notok "the repository pick is a named jq program the tests can run"
+got=$(printf '%s' '[{"full_name":"a/Public","private":false},{"full_name":"a/private","private":true}]' | jq -r "$pick")
+[[ $got == "a/private" ]] && ok "the pick takes a private repository over an earlier public one" ||
+    notok "the pick takes a private repository over an earlier public one (got $got)"
+got=$(printf '%s' '[{"full_name":"b/Public","private":false},{"full_name":"a/Public","private":false}]' | jq -r "$pick")
+[[ $got == "a/Public" ]] && ok "and falls back to the first public one, which is refused later" ||
+    notok "and falls back to the first public one (got $got)"
+
 "$holt" token --prove --repo not-a-repo >"$work/out" 2>"$work/err"
 rc=$?
 [[ $rc == 2 ]] && ok "a --repo without OWNER/REPO is a usage error" || notok "a --repo without OWNER/REPO is a usage error (exit $rc)"

@@ -761,12 +761,22 @@ cmd_token_verify() {
 # the token can see. A public repository is refused: it clones without a
 # credential, so it would prove nothing about this one.
 
+# The jq program that picks the repository to prove: a private one first, since
+# a public repository clones without a credential and would prove nothing, then
+# a deterministic first for a token that can see no private repository at all
+# (the caller refuses that one). Each list is sorted, so two runs pick the same
+# repository. It is a named value so the package's tests can run it against a
+# fixture: put a private repository and an alphabetically earlier public one in
+# and the private one must win.
+REPO_PICK='([.[] | select(.private) | .full_name] | sort | .[0]) // ([.[] | .full_name] | sort | .[0]) // empty'
+
 # The first private repository this token can see, by name. gh/api prints null
-# for an empty result, which the caller turns into "none".
+# (no output above the jq) for an empty result, which the caller turns into
+# "none".
 github_repo_for_token() {
     as_agent env GIT_TERMINAL_PROMPT=0 podman exec "$container" \
         gh api 'user/repos?per_page=100&affiliation=owner,collaborator,organization_member' \
-        --jq '([.[] | select(.private)] + [.[]]) | map(.full_name) | unique | .[0] // empty' 2>/dev/null
+        --jq "$REPO_PICK" 2>/dev/null
 }
 
 # true|false for a repository this token can see; empty when it cannot see it.
@@ -816,7 +826,11 @@ cmd_token_prove() {
     github_auth_probe
     case $probe_class in
         ok)
-            account=$(grep -Eo 'account [^ ]+' <<<"$probe_out" | head -n1 | sed 's/^account //')
+            # gh prints "account <login>" for a keyring token and "as <login>"
+            # for a hosts.yml one. No match is normal, and under pipefail it
+            # made grep's exit 1 kill this function with no output at all.
+            account=$(grep -Eo '\b(account|as) [A-Za-z0-9_.-]+' <<<"$probe_out" |
+                head -n1 | sed -E 's/^(account|as) //' || true)
             printf '  %-10s %s\n' gh "auth status: logged in to github.com${account:+ as $account}"
             ;;
         rejected)
@@ -847,7 +861,7 @@ cmd_token_prove() {
         return 1
     fi
 
-    private=$(github_repo_private "$repo")
+    private=$(github_repo_private "$repo") || private=
     private=${private%%$'\r'}
     case $private in
         true) ;;
