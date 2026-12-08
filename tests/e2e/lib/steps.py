@@ -502,21 +502,28 @@ def step_github(ctx, step):
 
 
 def step_reboot(ctx, step):
-    """Reboot the guest and assert the first boot does not ask again.
+    """Power-cycle the guest and assert the first boot does not ask again.
 
-    The wizard holds the serial console with ``Before=serial-getty@ttyS0``, so a
-    second boot that asked anything would show the question before the login
-    prompt. That is what the console log between the two is checked for.
+    A cold boot (stop, start, attach) rather than `reboot` from inside: the
+    attach path is the one every other step uses, and the reboot-in-place path
+    has to fight qemu's chardev across the guest's reset. The wizard holds the
+    serial console with ``Before=serial-getty@ttyS0``, so a second boot that
+    asked anything would print the question before the login prompt - that is
+    what the console log between the two is checked for.
     """
     vm = ctx.vm(step["vm"])
     guest = ctx.session(vm)
     log = Path(guest.serial.logpath)
     before = log.stat().st_size if log.exists() else 0
-    ctx.sessions[vm.ident] = guest.reboot(timeout=step.get("timeout", 900))
+    guest.serial.close(note=False)
+    vm.stop()
+    vm.start(boot="c", iso=None, no_reboot=False)
+    ctx.sessions[vm.ident] = guestlib.attach(vm, ctx.run, ctx.password, user=ctx.user)
     text = log.read_text(errors="replace")[before:]
-    if any(ask in text for ask in guestlib.WIZARD_ASKED):
-        raise AssertionError(f"{vm.ident}: a second boot asked a first-boot question again")
-    return "rebooted; the first boot did not ask again"
+    asked = [ask for ask in guestlib.WIZARD_ASKED if ask in text]
+    if asked:
+        raise AssertionError(f"{vm.ident}: a second boot asked {asked[0]!r} again")
+    return "power-cycled; the first boot did not ask again"
 
 
 STEPS = {
