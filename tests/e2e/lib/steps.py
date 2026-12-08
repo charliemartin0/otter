@@ -413,7 +413,7 @@ def step_pair(ctx, step):
     if declared.search(detail):
         vm.stop()
         raise AssertionError(f"otter-pair gave up: {detail.decode(errors='replace')}")
-    serial.expect(SH, 120)
+    serial.expect(console.SH, 120)
     check = guest.run(
         f"OTTER_CRED_MARK={mark}; "
         "sudo -n test -f /var/lib/otter/kits/kit-1/home/dock/credential.json "
