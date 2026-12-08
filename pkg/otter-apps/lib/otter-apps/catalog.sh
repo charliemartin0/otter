@@ -337,7 +337,15 @@ source_label() {
     esac
 }
 
-bundle_items() { printf '%s\n' "${BUNDLE_ITEMS[$1]:-}"; }
+bundle_items() {
+    local items=${BUNDLE_ITEMS[$1]:-}
+    [[ -n $items ]] || return 0
+    # BUNDLE_ITEMS ends with a newline per item, so printing it with one more
+    # would hand a caller a final empty line - and `mapfile -t` then has an
+    # element that is the empty string, which no associative array will take as
+    # a key.
+    printf '%s\n' "${items%$'\n'}"
+}
 
 # bundle_known <name>: the picker needs it to reject a typo instead of
 # installing nothing.

@@ -589,7 +589,10 @@ check "an installed package is not replaced by a fallback" run_app install --bun
 check "and nothing is downloaded for it" not_contains "$STUB_CALLS" "curl -fL"
 
 # The picker needs a terminal; where there is a pty to borrow, drive it the way
-# a person would: open a bundle, select all of it, install, confirm.
+# a person would: open a bundle, toggle items by number, go back, install,
+# confirm. The selection is asserted from the "Ready to install" list - what the
+# person was shown - and against the packages the stubs recorded, so a selection
+# that is drawn one way and installed another fails here.
 if command -v script >/dev/null 2>&1; then
     printf '\n picker\n'
     wipe_state
@@ -598,7 +601,7 @@ if command -v script >/dev/null 2>&1; then
 #!/usr/bin/env bash
 export PATH=$work/bin:\$PATH
 export OTTER_APPS_LIB=$here/lib/otter-apps
-export OTTER_APPS_CATALOG=$here/packages.d
+export OTTER_APPS_CATALOG=\${PICK_CATALOG:-$here/packages.d}
 export OTTER_APPS_STATE=$work/state
 export OTTER_APPS_LOG=$work/log/apps.log
 export OTTER_APPS_LOCK=$work/apps.lock
@@ -609,10 +612,66 @@ export OTTER_APPS_NO_ROOT_CHECK=1
 exec $app picker
 EOF
     chmod 0755 "$work/pick"
+
+    # A five-item scratch catalog: the numbers these tests type belong to the
+    # test, not to a shipping catalog that gains and loses items.
+    five=$(scratch five)
+    for name in one two three four five; do
+        cat >"$five/$name.toml" <<EOF
+name = "$name"
+title = "Item $name"
+summary = "The $name item."
+bundles = ["five"]
+sources = ["repo"]
+repo_packages = ["pkg-$name"]
+EOF
+    done
+
+    # run_picker <keys>: one session, keys as a printf format ('1\n2\nb...').
+    run_picker() {
+        wipe_state
+        printf '%b' "$1" | PICK_CATALOG=$five script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
+    }
+
+    # shown: the items the picker said it would install, one per line. The pty
+    # hands back CRLF, so the carriage returns go before anything is matched.
+    shown() {
+        tr -d '\r' <"$work/last.out" |
+            sed -n '/^==> Ready to install$/,/^Install /p' |
+            sed -n 's/^  \([a-z0-9][a-z0-9-]*\) .*/\1/p' | LC_ALL=C sort
+    }
+    installed() { LC_ALL=C sort "$STUB_DIR/installed.pacman"; }
+
+    run_picker '1\n2\nb\ni\ny\n'
+    check "one toggle of five selects one item" test "$(shown)" = "four"
+    check "and the bundle line counts it" contains "$work/last.out" "1 of 5 selected"
+    check "and the install is that one item" test "$(installed)" = "pkg-four"
+
+    run_picker '1\n2\n1\n4\n1\n5\nb\ni\ny\n'
+    check "three toggles select three of five" test "$(shown)" = "$(printf 'four\nthree\ntwo')"
+    check "and the install is those three" test "$(installed)" = "$(printf 'pkg-four\npkg-three\npkg-two')"
+    check "the installed set is exactly what was shown" \
+        test "$(installed)" = "$(shown | sed 's/^/pkg-/')"
+
+    run_picker '1\na\n3\nb\ni\ny\n'
+    check "deselecting one after select-all leaves four" test "$(shown)" = "$(printf 'five\nfour\nthree\ntwo')"
+    check "and the deselected item stays out" not_contains "$STUB_DIR/installed.pacman" "pkg-one"
+
+    run_picker '1\na\nb\ni\ny\n'
+    check "select all still installs all five" test "$(installed)" = "$(printf 'pkg-five\npkg-four\npkg-one\npkg-three\npkg-two')"
+
+    run_picker '1\nn\nb\ni\nq\n'
+    check "an empty selection is refused, not installed" contains "$work/last.out" "nothing is selected"
+    check "and nothing is installed" test -z "$(installed)"
+
+    # The shipped catalog, whole bundle, one bundle only: the toggle in this
+    # picker must not reach an item the bundle it opened does not contain.
+    wipe_state
     printf '2\na\ni\ny\n' | script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
     check "the picker installs the bundle it was given" contains "$work/last.out" "Ready to install"
     check "and installs all of it" contains "$STUB_DIR/installed.pacman" "ripgrep"
     check "and the editor" contains "$STUB_DIR/installed.pacman" "zed"
+    check "and nothing from another bundle" not_contains "$STUB_DIR/installed.pacman" "obs-studio"
 fi
 
 printf '\n'
