@@ -6,9 +6,30 @@ proves = [
     "otter-secret list shows the entry and never the value, and a stored token is not asked for again",
     "a second boot runs no first-boot question at all",
 ]
-extends = "pair"
+# No tailnet key: the installer supports a server whose first boot owns the
+# join, and this scenario proves the kit's credential seam, not tailnet
+# identity. If OTTER_TS_SERVER_AUTH_KEY happens to be set it is used.
 interactive = true
-requires = ["OTTER_TS_SERVER_AUTH_KEY", "OTTER_GITHUB_TOKEN"]
+requires = ["OTTER_GITHUB_TOKEN"]
+
+[[vms]]
+id = "server"
+role = "server"
+hostname = "otter-server"
+
+[[steps]]
+do = "install"
+vm = "server"
+allow_no_key = true
+
+[[steps]]
+do = "boot"
+vm = "server"
+
+[[steps]]
+do = "pair"
+vm = "server"
+timeout = 900
 
 [[steps]]
 do = "github"

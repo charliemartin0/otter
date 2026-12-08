@@ -73,11 +73,21 @@ def _need_env(name):
 def step_install(ctx, step):
     vm = ctx.vm(step["vm"])
     key = None
+    no_key = bool(step.get("allow_no_key"))
     if vm.role == "server":
-        key = ctx.key(step.get("key", "env:OTTER_TS_SERVER_AUTH_KEY"))
-        ctx.run.add_secret(key)
+        ref = step.get("key", "env:OTTER_TS_SERVER_AUTH_KEY")
+        if no_key:
+            # Still use a key that happens to be in the environment, but do not
+            # require one: the installer is happy to leave the tailnet for the
+            # first boot.
+            key = os.environ.get(ref.split(":", 1)[-1]) or None
+        else:
+            key = ctx.key(ref)
+        if key:
+            ctx.run.add_secret(key)
     status = installer.install(vm, ctx.run, ctx.password, auth_key=key,
-                               admin=ctx.user, fresh=ctx.args.fresh, iso=vm.iso)
+                               admin=ctx.user, fresh=ctx.args.fresh, iso=vm.iso,
+                               require_key=not no_key)
     return status
 
 
