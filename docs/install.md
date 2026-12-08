@@ -4,7 +4,13 @@ The Otter live ISO boots to a text installer on tty1 and on the serial console.
 On the default path it asks **three questions**, installs in five named phases,
 and ends on a screen that says what the machine does on its first boot.
 
-The installer runs from the live environment and writes into a target disk
+The default target is a whole disk, which is erased and laid out as Otter's own.
+A machine that already runs something - the laptop you actually use - can take
+Otter **alongside** it instead: point the installer at a partition (or at some
+of a disk's free space) and nothing outside that partition is written. See
+[Installing alongside an existing system](#installing-alongside-an-existing-system).
+
+The installer runs from the live environment and writes into a target filesystem
 mounted at `/mnt`. It never installs itself onto the machine: the installed
 system boots on its own, and the ISO is only needed again for a repair.
 
@@ -22,22 +28,27 @@ there `otter-installer` installs on that console, and `otter-installer
 | **Role** | `server` |
 | **Host name** | `otter` for a server, `otter-client` for a client |
 
-The disk question carries the warning, because it is the one that cannot be
-undone:
+The disk question carries the warning, because a whole disk cannot be undone:
 
     ==> Target disk
 
       Everything on the disk you choose is erased: the partition table, any
       other operating system, every file on it. There is no undo.
 
-        1) /dev/vda   32G  QEMU HARDDISK
+        1) /dev/vda        32G  QEMU HARDDISK          free: 20G
+        2) /dev/nvme0n1     1T  SAMSUNG                free: none
+
+      To keep what is already on this machine, answer with a partition
+      (/dev/nvme0n1p5), or "<disk> <size>" to make one in a disk's free
+      space ("/dev/nvme0n1 40G"). Only that partition is written.
 
       Disk (number, or /dev/...; Enter for 1):
 
 There is no second "type ERASE" prompt: the default Enter accepts is the first
 disk, and the summary printed immediately afterwards names the disk again before
 anything is written. The live medium's own disk is never offered, and a disk
-with anything mounted is refused.
+with anything mounted is refused. The `free:` column is how much unallocated
+space each disk has, which is what an alongside install would use.
 
 The role decides what the machine is:
 
@@ -76,6 +87,141 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   [first-boot.md](first-boot.md).
 - **The bootloader** follows the firmware the ISO booted under (see below).
 
+## Installing alongside an existing system
+
+The default path takes a whole disk and erases it. A machine that already runs
+something gets the other path: name a **partition**, and Otter is installed into
+it while everything else - the other operating systems, their files, their boot
+entries - stays exactly as it was.
+
+    otter-installer --target /dev/nvme0n1p5
+
+or, at the question, answer with the partition instead of a number:
+
+    Disk (number, or /dev/...; Enter for 1): /dev/nvme0n1p5
+
+An alongside install is a **UEFI** install. It uses the EFI system partition the
+machine already boots from, because a new one would mean editing a partition
+table that belongs to the system already there. A BIOS/legacy console can only
+take a whole disk: a BIOS install writes the disk's master boot record, and that
+record is the existing system's.
+
+### What it writes, and what it does not
+
+The plan screen says it before anything happens. For a partition target:
+
+    ==> Plan
+      installs into /dev/nvme0n1p5 (40G, no filesystem), formatted ext4
+                   and labelled otter-root: it becomes this machine's Otter root
+      partition    the table on /dev/nvme0n1 is not changed: no partition is created,
+                   resized, moved or renumbered
+      esp          /dev/nvme0n1p1 (300M free) is used as it is, never formatted:
+                   adds /EFI/otter (one subdirectory of its own) and one
+                   loader entry; a firmware entry 'Otter' only when this ESP
+                   has no loader of its own to list the entry in
+      not touched  any other partition, on this disk or any other; your existing
+                   boot loader, its menu entries and its default entry; the live medium
+      firmware     UEFI: systemd-boot and the kernel in /EFI/otter on /dev/nvme0n1p1,
+                   one ext4 root in /dev/nvme0n1p5
+      ...
+
+With `--free 40G` instead of a partition, the plan says what the table gains:
+
+      installs into one new 40G partition in the free space on /dev/nvme0n1,
+                   formatted ext4 and labelled otter-root
+      partition    the table on /dev/nvme0n1 gains that one partition; every existing
+                   partition keeps its number, its start and its size
+
+Nothing is written before that screen, and its ten-second Ctrl-C window stops
+the run with every disk unchanged. (A whole-disk install keeps its shorter
+five-second window: it is the default path and nothing about it changed.)
+
+### The EFI system partition
+
+Otter adds three things to the ESP and nothing else:
+
+| Path on the ESP | What it is |
+| --- | --- |
+| `/EFI/otter/systemd-bootx64.efi` | Otter's own loader, in its own directory |
+| `/EFI/otter/<partition-uuid>/vmlinuz-<kernel>`, `initramfs-<kernel>.img` | this install's kernel and initramfs, one directory per Otter root so two roots on one ESP cannot overwrite each other |
+| `/loader/entries/otter-<partition-uuid>.conf` | the entry that starts them |
+
+`EFI/systemd` (another system's loader), `EFI/BOOT` (its firmware fallback) and
+`loader/loader.conf` (which entry is default and how long the menu waits) are
+left alone whenever the ESP already has a loader of its own, so the existing
+system's boot does not change. On an ESP that has never held a loader, Otter
+writes `loader.conf` too and becomes its default.
+
+Otter ends up in one of two boot menus, and the installer says which one when it
+finishes:
+
+- **The machine already boots a systemd-boot from that ESP** (Arch, CachyOS and
+  most systemd-boot distros): the entry joins that menu, `loader.conf` is left
+  alone, its default entry is unchanged, and nothing is added to the firmware.
+  Reboot and pick *Otter* in the menu you already use.
+- **The ESP has no systemd-boot of its own** (a GRUB or rEFInd system, or an ESP
+  that has never been used): Otter installs its own loader at
+  `/EFI/otter/systemd-bootx64.efi`, makes its own entry the default of its own
+  menu, and writes the firmware boot entry `Otter` pointing at it, so the
+  machine's boot menu (F12, F11 or whatever it offers) starts Otter directly.
+
+If the firmware refuses that entry, the install still finishes and says so on
+the console, with the exact command to add it by hand:
+
+    efibootmgr -c -d /dev/nvme0n1 -p 1 -L Otter -l '\EFI\otter\systemd-bootx64.efi'
+
+The ESP needs **100 MiB free** for the kernel, the initramfs and the loader.
+That is measured before the plan screen (read-only) and again before the kernel
+is written; an ESP with less is refused rather than filled. A 100 MB ESP that a
+Windows install filled is the usual case: free space on it, or name a second ESP
+with `--esp /dev/...`.
+
+### Which partitions may be a target
+
+Refused, before anything is written:
+
+| Partition | Why |
+| --- | --- |
+| anything with a filesystem on it | that is another system's data; `--wipe-partition` says you mean it |
+| LUKS, LVM, RAID, swap, ZFS | another system's storage, never destroyed even with `--wipe-partition` |
+| a mounted partition | something is using it |
+| an EFI system partition | that is the boot partition, not a root filesystem |
+| one on the live medium | that is the ISO you are running from |
+| under 8 GiB | too small for the base system and the role's packages |
+| free space that is not free, or not on a GPT disk | there is nothing to install into |
+
+A partition between 8 and 20 GiB installs and is warned about: a desktop client
+wants 20 GiB or more.
+
+### Installing into free space
+
+`--free SIZE` (with a disk as the target) creates one partition of that size in
+the disk's unallocated space. It is the safest of the three: the only change is
+one new partition.
+
+That is not a promise, it is a check. `sgdisk --pretend` rehearses the exact
+command in memory first, and the table it would produce is compared with the
+real one: every existing partition must keep its number, its start, its end, its
+type and its name, and exactly one new partition may appear. Only then is the
+command run, and the real table is compared again afterwards. A command that
+would move, resize or renumber anything is refused with the disk untouched.
+
+The partition goes in the first free region large enough. Two adjacent free
+gaps are not merged: if the disk's free space is fragmented, name a size that
+fits one region, or create the partition yourself and use `--target`.
+
+### Undoing it
+
+Nothing outside the new partition and the ESP paths above was written, so
+undoing it is deleting what was added: remove the partition (or the files on
+it), delete `/EFI/otter` and `/loader/entries/otter*.conf` from the ESP, and
+drop the firmware entry:
+
+    efibootmgr -v                    # find the BootNNNN line whose label is Otter
+    efibootmgr -b NNNN -B            # delete that entry
+
+The other system's bootloader was never touched, so nothing else needs undoing.
+
 ## The phases
 
 Every run installs in the same six steps, and each one is printed as it starts:
@@ -89,7 +235,7 @@ Every run installs in the same six steps, and each one is printed as it starts:
 
 | Phase | What it does |
 | --- | --- |
-| `partition` | GPT layout for the firmware mode, filesystems, mount at `/mnt` (and the ESP at `/mnt/boot`), and the install state file |
+| `partition` | the filesystems and the mount at `/mnt` (and the ESP at `/mnt/boot`), and the install state file: a whole-disk install writes a GPT layout first, an alongside install formats the partition it was given (or creates one in free space) and changes nothing else |
 | `base` | `pacman -Sy`, `pacstrap` of the base system, the `[otter]` repo staged onto the target, and the target's own pacman sources |
 | `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set, the device firmware and `otter-client` on a client |
 | `configure` | `/etc/fstab`, host name, locale and time zone, network stack, accounts (the agent user before the admin), sshd, the kit image, this host's `host.conf` and motd, the tailnet join when a key was supplied |
@@ -98,8 +244,11 @@ Every run installs in the same six steps, and each one is printed as it starts:
 
 Each finished phase is recorded on the target disk in `/.otter-install-state`:
 
-    version=2
+    version=3
+    target=/dev/vda2
+    target_mode=disk
     disk=/dev/vda
+    esp=/dev/vda1
     firmware=uefi
     role=server
     hostname=otter
@@ -109,8 +258,13 @@ Each finished phase is recorded on the target disk in `/.otter-install-state`:
     started=2026-12-07T11:02:10Z
     updated=2026-12-07T11:09:44Z
 
-The file holds no secret. It is what makes resume possible and what stops a
-second run from wiping a machine that already boots.
+`target` is the partition the install actually lives in and `target_mode` is
+how it was chosen (`disk`, `partition` or `space`); `disk` is the disk that
+partition is on and `esp` the EFI system partition it adds its loader to. An
+alongside install is one partition among several, and the file says which one
+rather than assuming the disk is the installer's. The file holds no secret. It
+is what makes resume possible and what stops a second run from wiping a machine
+that already boots.
 
 ## Device firmware (client role)
 
@@ -180,9 +334,9 @@ finished phases left it:
 
 `otter-installer --resume` (or simply running `otter-installer` again, or
 booting the ISO again and letting `/root/.bash_profile` start it) finds the
-disk by the `otter-root` filesystem label, reads the state file, and continues
-at the first phase that is not recorded. Finished phases are skipped and the
-disk is **not** wiped:
+root filesystem by the `otter-root` label - the *partition*, not the disk - reads
+the state file, and continues at the first phase that is not recorded. Finished
+phases are skipped and the target is **not** wiped:
 
     ==> Resuming
       An install is already started on /dev/vda, so nothing is wiped.
@@ -198,7 +352,13 @@ disk is **not** wiped:
       skip base: already finished on this disk
     ==>[3/6] packages - the role packages
 
-A resume asks nothing: the disk, role and host name come from the state file.
+If more than one partition on the machine carries an `otter-root` label, the
+installer refuses to guess and lists them; name the one to continue with:
+
+    otter-installer --resume --target /dev/nvme0n1p5
+
+A resume asks nothing else: the target, role and host name come from the state
+file.
 Passing `--role`, `--hostname` or `--admin-user` with a value the install was
 not planned with is refused, because a resume continues one plan rather than
 editing it. Use `--force` to start again from scratch.
@@ -256,7 +416,14 @@ how the idempotency of a finished phase is tested:
 answers taken from the defaults instead of the console:
 
     otter-installer --auto                     # first disk, server, otter
-    otter-installer --auto --disk /dev/nvme0n1 --role client --hostname desk
+    otter-installer --auto --target /dev/nvme0n1 --role client --hostname desk
+    otter-installer --auto --target /dev/nvme0n1p5 --esp /dev/nvme0n1p1 --role client
+
+`--disk` is the old name of `--target` and still works.
+
+An alongside install needs the ESP named when the machine has more than one:
+`--auto` will not guess between two EFI system partitions. On a machine with a
+single one it is used automatically.
 
 `--auto` never reads stdin. There is no prompt and no reboot countdown: the
 machine reboots as soon as the summary is printed. `--no-reboot` keeps it in the
@@ -294,6 +461,12 @@ boot will work with.
 | Entry | `/boot/loader/entries/otter.conf` | `/boot/grub/grub.cfg` |
 | Packages | `efibootmgr` | `grub` |
 
+An alongside install is the UEFI column with two differences: it does not
+create partition 1 (it uses the ESP that exists, and adds `/EFI/otter` to it
+rather than `/boot`'s root), and the loader entry points at
+`/EFI/otter/vmlinuz-<pkgbase>` instead of `/vmlinuz-<pkgbase>`. A BIOS console
+cannot do an alongside install at all: GRUB's `i386-pc` install writes the MBR.
+
 The kernel and initramfs are built the same way in both modes
 (`/boot/vmlinuz-<pkgbase>`, `/boot/initramfs-<pkgbase>.img`, from CachyOS's
 `linux-cachyos`, which ships no mkinitcpio preset), and both entries pass
@@ -308,16 +481,22 @@ install on an ESP with no loader, fails at install time instead of at boot.
 
 ## Recovery
 
-- **Lost the initial password.** Mount the installed disk from the live ISO and
-  read `/root/otter-initial-password`:
+- **Lost the initial password.** Mount the installed root from the live ISO and
+  read `/root/otter-initial-password` (the partition is the one the install
+  reported, `/dev/vda2` for a whole-disk install):
 
       mount /dev/vda2 /mnt && cat /mnt/root/otter-initial-password
+
+- **Which partition is Otter's?** `blkid -L otter-root` prints it, wherever it
+  was installed.
 
 - **A phase failed and you rebooted.** Boot the ISO again (UEFI entry or legacy,
   the same mode as the install) and run `otter-installer --resume`.
 - **The bootloader is wrong or missing.** `otter-installer --phase bootloader`
   re-runs the kernel/initramfs/loader step from the state file.
-- **Start over.** `otter-installer --force` wipes the disk and installs again.
+- **Start over.** `otter-installer --force` installs again from scratch: a whole
+  disk is wiped, an alongside install formats only its own partition. With
+  `--target` it goes back into the same target without asking.
 
 ## See also
 
