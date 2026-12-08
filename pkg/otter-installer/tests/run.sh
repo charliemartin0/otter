@@ -126,17 +126,30 @@ expect_eq "client firmware: the server's BIOS base list carries none of it" "" \
     "$(base_packages bios | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
 
 # --- the two loader entries ------------------------------------------------
+# The console line is role-aware (CHA-163): a laptop with a display must not be
+# told to log on a serial port, or systemd starts serial-getty@ttyS0 against a
+# device with no terminal and agetty restart-loops every boot.
+ROLE=server
 uefi_entry=$(boot_entry 7.3.7-2 1111-2222)
 expect_in "systemd-boot: kernel on the ESP root" "linux   /vmlinuz-7.3.7-2" "$uefi_entry"
 expect_in "systemd-boot: initramfs on the ESP root" "initrd  /initramfs-7.3.7-2.img" "$uefi_entry"
 expect_in "systemd-boot: root by UUID" "root=UUID=1111-2222 rw" "$uefi_entry"
-expect_in "systemd-boot: serial console for a headless machine" "console=ttyS0,115200n8" "$uefi_entry"
+expect_in "systemd-boot: serial console for a headless server" "console=ttyS0,115200n8" "$uefi_entry"
 
 grub=$(grub_entry 7.3.7-2 1111-2222)
 expect_in "GRUB: menu entry" 'menuentry "Otter"' "$grub"
 expect_in "GRUB: kernel under /boot on the root filesystem" "linux /boot/vmlinuz-7.3.7-2" "$grub"
 expect_in "GRUB: initramfs under /boot" "initrd /boot/initramfs-7.3.7-2.img" "$grub"
 expect_in "GRUB: root by UUID" "root=UUID=1111-2222 rw" "$grub"
+expect_in "GRUB: the server keeps its serial console" "console=ttyS0,115200n8" "$grub"
+
+ROLE=client
+client_uefi=$(boot_entry 7.3.7-2 1111-2222)
+expect_not_in "systemd-boot: a client has no serial console" "console=ttyS0" "$client_uefi"
+expect_in "systemd-boot: a client still boots to its display" "console=tty0" "$client_uefi"
+client_grub=$(grub_entry 7.3.7-2 1111-2222)
+expect_not_in "GRUB: a client has no serial console" "console=ttyS0" "$client_grub"
+expect_in "GRUB: a client still boots to its display" "console=tty0" "$client_grub"
 
 # --- generated credentials -------------------------------------------------
 password=$(generate_password)

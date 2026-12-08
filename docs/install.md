@@ -507,9 +507,13 @@ cannot do an alongside install at all: GRUB's `i386-pc` install writes the MBR.
 
 The kernel and initramfs are built the same way in both modes
 (`/boot/vmlinuz-<pkgbase>`, `/boot/initramfs-<pkgbase>.img`, from CachyOS's
-`linux-cachyos`, which ships no mkinitcpio preset), and both entries pass
-`console=tty0 console=ttyS0,115200n8` so a headless machine is reachable on
-serial.
+`linux-cachyos`, which ships no mkinitcpio preset), and the console line is
+role-aware: a **server** passes `console=tty0 console=ttyS0,115200n8` so a
+headless machine is reachable on serial, while a **client** passes only
+`console=tty0`. A client is a laptop with a display and no serial port, and a
+`console=ttyS0` there makes systemd start `serial-getty@ttyS0` against a port
+with nothing behind it, which agetty then restart-loops every boot. The live
+ISO keeps both consoles on purpose — that is what makes a VM test reachable.
 
 The `bootloader` phase asserts what it installed: the kernel and initramfs
 exist, the loader's own files exist, partition 1 is a BIOS boot partition in
