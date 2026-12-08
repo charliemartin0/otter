@@ -32,6 +32,12 @@ dosfstools
 e2fsprogs
 jq
 
+# btrfs-progs is not on the install path: the root this installer creates is
+# ext4. It is here because the medium is also the rescue environment for the
+# system a person installs beside, and on a btrfs machine the first step is
+# btrfs itself - check, shrink, repair. Installing next to omarchy starts there.
+btrfs-progs
+
 # The tailnet join and, for a server, the kit image build happen in this
 # environment while the target is still a mount, writing into the target's
 # state directories. That is why the live ISO carries podman and tailscale:
