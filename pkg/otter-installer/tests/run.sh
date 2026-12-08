@@ -35,6 +35,11 @@ SHARE=$here/../files
 
 TARGET=$tmp/target
 mkdir -p "$TARGET"
+# role.sh's role functions are testable in isolation: its top-level statements
+# only name the tailscale socket paths, so a scratch RUN_DIR is enough.
+RUN_DIR=$tmp
+# shellcheck source=/dev/null
+. "$lib/role.sh"
 
 expect_eq() {
     local what=$1 want=$2 got=$3
@@ -124,6 +129,31 @@ expect_eq "client firmware: the server's UEFI base list carries none of it" "" \
     "$(base_packages uefi | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
 expect_eq "client firmware: the server's BIOS base list carries none of it" "" \
     "$(base_packages bios | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
+
+# --- the role package sets -------------------------------------------------
+# #109: a fresh client had no gh, so the git flow the docs describe could not
+# run on the machine we ship. The sets are asserted by name; losing a line has
+# to fail by name.
+expect_eq "role packages: the client's set" \
+    "git
+ripgrep
+fd
+otter-client
+otter-apps
+otter-update
+otter-wifi
+github-cli" "$(client_role_packages)"
+expect_eq "role packages: the server's set" \
+    "git
+ripgrep
+fd
+otter-holt
+otter-raft
+otter-secret
+otter-first-boot
+otter-apps
+otter-update
+github-cli" "$(server_role_packages)"
 
 # --- the server's firmware (#74) -------------------------------------------
 # A server is headless, and until #74 the installer read that as "no firmware at

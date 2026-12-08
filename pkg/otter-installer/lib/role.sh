@@ -258,6 +258,17 @@ join_if_scripted() {
 # ---------------------------------------------------------------------------
 # The server role: steps 1-7 of pkg/otter-holt/README.md, in its order.
 
+# The server's role packages, in one place so the installer's test suite can
+# assert the list by name. github-cli is on it because a server's kit clones
+# private repositories and a person at its console may need to push (CHA-166);
+# it is a distro package, not one of ours.
+server_role_packages() {
+    printf '%s\n' \
+        git ripgrep fd \
+        otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update \
+        github-cli
+}
+
 server_install_holt() {
     # git, ripgrep and fd are role packages, not catalog items: a kit clones
     # repositories and an agent searches them, so the machine every role installs
@@ -273,10 +284,12 @@ server_install_holt() {
     # and an [otter] dependency there fails the build. otter-update is the
     # machine's maintenance command (docs/updates.md) and owns the kit image
     # rebuild, so the server role is exactly where it belongs.
-    in_target <<'EOF'
+    local -a pkgs=()
+    mapfile -t pkgs < <(server_role_packages)
+    in_target <<EOF
 set -euo pipefail
-pacman -S --noconfirm --needed git ripgrep fd otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
-pacman -Q git ripgrep fd otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
+pacman -S --noconfirm --needed ${pkgs[*]}
+pacman -Q ${pkgs[*]}
 EOF
     [[ -x $TARGET/usr/bin/otter-apps ]] ||
         die "otter-apps is not executable in the target: the first boot would have no picker to offer"
@@ -288,7 +301,9 @@ EOF
         die "otter-pair is not executable in the target: the machine would boot with no way to pair it"
     [[ -x $TARGET/usr/bin/otter-update ]] ||
         die "otter-update is not executable in the target: the machine could not check for or apply updates"
-    info "role packages: git, ripgrep, fd, otter-holt, otter-raft, otter-secret, otter-first-boot, otter-apps and otter-update"
+    [[ -x $TARGET/usr/bin/gh ]] ||
+        die "gh is not executable in the target: a machine at this console could not push or open a pull request"
+    info "role packages: ${pkgs[*]} (the otter-* ones from [otter], the rest from the mirrors)"
 }
 
 # Step 4: build the kit image as the agent user, with the target's agent home
@@ -430,6 +445,15 @@ cleanup_live_mounts() {
 # /etc/otter/host.conf records only that tag (this host's identity) plus this
 # machine's own tailnet name.
 
+# The client's role packages. github-cli is here because a fresh client is a
+# machine a person (or an agent) works on, and the documented git flow needs
+# `gh` (CHA-166). It is a distro package, not one of ours; authentication is
+# still the person's `gh auth login`, never a token written for them.
+client_role_packages() {
+    printf '%s\n' git ripgrep fd \
+        otter-client otter-apps otter-update otter-wifi github-cli
+}
+
 client_install_packages() {
     # git, ripgrep and fd are the same three the server role installs: a client
     # that can clone a repository and search it is the client this product
@@ -440,12 +464,14 @@ client_install_packages() {
     # catalog a server's first boot offers); otter-update is the maintenance
     # command both roles own. They are role tools, so they sit on the role's
     # package line rather than in the desktop session's package list.
-    in_target <<'EOF'
+    local -a pkgs=()
+    mapfile -t pkgs < <(client_role_packages)
+    in_target <<EOF
 set -euo pipefail
-pacman -S --noconfirm --needed git ripgrep fd otter-client otter-apps otter-update otter-wifi
-pacman -Q git ripgrep fd otter-client otter-apps otter-update otter-wifi
+pacman -S --noconfirm --needed ${pkgs[*]}
+pacman -Q ${pkgs[*]}
 EOF
-    info "git, ripgrep, fd, otter-client, otter-apps, otter-update and otter-wifi installed into the target"
+    info "role packages: ${pkgs[*]} (the otter-* ones from [otter], the rest from the mirrors)"
 }
 
 # Discovery and the SSH bound are only real if the two programs they need
@@ -459,6 +485,8 @@ client_assert_install() {
         die "otter-update is not executable in the target: the machine could not check for or apply updates"
     in_target_sh 'test -x /usr/bin/otter-wifi' ||
         die "otter-wifi is not executable in the target: this machine could not join a wireless network"
+    in_target_sh 'test -x /usr/bin/gh' ||
+        die "gh is not executable in the target: a fresh machine could not push or open a pull request"
     [[ -f $TARGET/etc/ssh/ssh_config.d/50-otter.conf ]] ||
         die "the target has no /etc/ssh/ssh_config.d/50-otter.conf: ssh would not be bounded"
     grep -q '^Include /etc/ssh/ssh_config.d/\*.conf' "$TARGET/etc/ssh/ssh_config" ||
@@ -487,6 +515,7 @@ Otter client - role: client, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   wifi      nmcli device wifi list   (or the network applet in the panel)
   bluetooth sudo bluetoothctl        (pair from a console; no panel applet yet)
   updates   sudo otter-update apply
+  github    gh auth login            (GitHub CLI; it stores no token for you)
   health    otter-client doctor
   config    /etc/otter/host.conf
 
