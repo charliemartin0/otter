@@ -299,6 +299,7 @@ expect_eq "state: no temporary file is left behind" "" \
 declare -A MACHINE=()
 declare -A BYTES=()
 LIVE=
+LIVE_PART=
 WIPE_PARTITION=0
 FW=uefi
 ROOT_PART='' ESP_PART='' TARGET_MODE=disk
@@ -307,6 +308,9 @@ block_attrs() { printf '%s' "${MACHINE[$1]:-}"; }
 device_bytes() { printf '%s' "${BYTES[$1]:-$((30 * 1024 * 1024 * 1024))}"; }
 is_block_device() { [[ -n ${MACHINE[$1]:-} ]]; }
 live_medium_disk() { printf '%s' "${LIVE:-}"; }
+live_medium_part() { printf '%s' "${LIVE_PART:-}"; }
+live_in_ram() { return "${LIVE_RAM:-1}"; }
+live_medium_in_ram() { return "${LIVE_RAM:-1}"; }
 lsblk() { printf '%s\n' "${LSBLK_OUT:-}"; }
 sgdisk() { printf '%s\n' "${SG_TABLE:-}"; return "${SG_RC:-0}"; }
 list_target_disks() { printf '/dev/vda|30G|QEMU HARDDISK|%s\n' "${DISK_FREE:-none}"; }
@@ -358,10 +362,12 @@ expect_rc "target: a partition below the floor is refused" 1 $?
 expect_in "target: and names the floor" "8G" "$out"
 
 LIVE=/dev/sda
+LIVE_PART=/dev/sda
 MACHINE[/dev/sda1]=$(part_line sda1 20G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' sda 1)
 BYTES[/dev/sda1]=$((20 * 1024 * 1024 * 1024))
 expect_rc "target: the live medium's own partition is never a target" 1     "$(target_problem /dev/sda1 >/dev/null 2>&1; echo $?)"
 LIVE=
+LIVE_PART=
 
 MACHINE[/dev/vdb]=$(disk_line vdb 30G)
 target_problem /dev/vdb >/dev/null 2>&1
@@ -394,8 +400,10 @@ expect_rc "esp: a Linux filesystem type is not an ESP" 1 $?
 
 LSBLK_OUT=$(part_line sda1 512M vfat ESP "$ESP_TYPE" '' sda 1)
 LIVE=/dev/sda
-expect_eq "esp: the live medium's ESP is never offered" "" "$(esp_candidates)"
+LIVE_PART=/dev/sda
+expect_eq "esp: a whole-disk medium's ESP is never offered" "" "$(esp_candidates)"
 LIVE=
+LIVE_PART=
 
 LSBLK_OUT=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)$'\n'$(part_line vdb1 512M vfat ESP "$ESP_TYPE" '' vdb 1)
 expect_eq "esp: a disk can be named to narrow the list" "/dev/vda1|512M|vfat|ESP|" "$(esp_candidates /dev/vda)"
@@ -512,6 +520,70 @@ expect_eq "plan: a partition is described by its size and what is on it" "12G, n
 MACHINE[/dev/vda4]=$(part_line vda4 200G ext4 home 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 4)
 BYTES[/dev/vda4]=$((200 * 1024 * 1024 * 1024))
 expect_eq "plan: and its label when it has one" "200G, ext4, label 'home'" "$(describe_partition /dev/vda4)"
+
+# --- a reinstall on a disk that already holds Otter (#128, otter#90) --------
+#
+# The machine that matters: one disk with the ESP (p1), another system's LUKS
+# root (p2), the FAT32 partition holding the live ISO (p3) and the Otter root
+# being replaced (p4). The ISO is booted from p3, so the live medium is a
+# partition of the disk the install will write - which the old whole-disk
+# exclusion turned into "no target at all".
+ESP_FOREIGN=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+ESP_TYPE_LOWER=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+
+MACHINE[/dev/nvme0n1]=$(disk_line nvme0n1 953.9G)
+MACHINE[/dev/nvme0n1p1]=$(part_line nvme0n1p1 2G vfat '' "$ESP_TYPE_LOWER" '' nvme0n1 1)
+MACHINE[/dev/nvme0n1p2]=$(part_line nvme0n1p2 882G crypto_LUKS '' "$ESP_FOREIGN" '' nvme0n1 2)
+MACHINE[/dev/nvme0n1p3]=$(part_line nvme0n1p3 2G vfat OTTERISO "$ESP_FOREIGN" '' nvme0n1 3)
+MACHINE[/dev/nvme0n1p4]=$(part_line nvme0n1p4 60G ext4 otter-root "$ESP_FOREIGN" '' nvme0n1 4)
+BYTES[/dev/nvme0n1p4]=$((60 * 1024 * 1024 * 1024))
+LIVE=/dev/nvme0n1
+LIVE_PART=/dev/nvme0n1p3
+LSBLK_OUT=$(part_line nvme0n1p1 2G vfat '' "$ESP_TYPE_LOWER" '' nvme0n1 1)$'\n'\
+$(part_line nvme0n1p2 882G crypto_LUKS '' "$ESP_FOREIGN" '' nvme0n1 2)$'\n'\
+$(part_line nvme0n1p3 2G vfat OTTERISO "$ESP_FOREIGN" '' nvme0n1 3)$'\n'\
+$(part_line nvme0n1p4 60G ext4 otter-root "$ESP_FOREIGN" '' nvme0n1 4)
+list_target_disks() { printf '/dev/nvme0n1|953.9G|Micron 1024GB|none|medium=yes\n'; }
+
+# The ESP on the same disk as the medium is the machine's own ESP: an install
+# booted from p3 must offer p1, or an alongside install has no boot partition.
+expect_eq "reinstall: the ESP beside the medium's partition is offered" \
+    "/dev/nvme0n1p1|2G|vfat||" "$(esp_candidates)"
+
+# The medium itself is refused; the partition beside it is a normal target.
+out=$(target_problem /dev/nvme0n1p3)
+expect_rc "reinstall: the live medium's own partition is refused" 1 $?
+expect_in "reinstall: and says what it is" "live medium" "$out"
+
+target_problem /dev/nvme0n1p4 >/dev/null 2>&1
+expect_rc "reinstall: the existing Otter root is a target with no --wipe-partition" 0 $?
+expect_eq "reinstall: described by its label, which is the evidence it is ours" \
+    "60G, ext4, label 'otter-root'" "$(describe_partition /dev/nvme0n1p4)"
+
+# The whole disk is the reinstall, and it is refused while the session still
+# reads its packages from that disk: that is the brick, not a warning.
+out=$(target_problem /dev/nvme0n1 2>&1)
+expect_rc "reinstall: erasing the disk the ISO is on is refused while the ISO is not in RAM" 1 $?
+expect_in "reinstall: and names the way through" "copytoram=y" "$out"
+LIVE_RAM=0
+out=$(target_problem /dev/nvme0n1 2>&1)
+expect_rc "reinstall: with the ISO in RAM the whole disk is a target" 0 $?
+LIVE_RAM=
+
+# What the plan screen prints before it writes: every partition, named.
+inv=$(disk_erase_inventory /dev/nvme0n1)
+expect_in "reinstall: the inventory names the ESP" "/dev/nvme0n1p1|2G|vfat|EFI system partition" "$inv"
+expect_in "reinstall: the other system's encryption" "/dev/nvme0n1p2|882G|crypto_LUKS|an encrypted filesystem" "$inv"
+expect_in "reinstall: the ISO it booted from" "the installer ISO this session booted from" "$inv"
+expect_in "reinstall: and the root being replaced" "/dev/nvme0n1p4|60G|ext4|an Otter root (unencrypted)" "$inv"
+
+# A partition that is not on this disk is not in its inventory.
+MACHINE[/dev/sdb1]=$(part_line sdb1 20G ext4 data "$ESP_FOREIGN" '' sdb 1)
+LSBLK_OUT="$LSBLK_OUT"$'\n'$(part_line sdb1 20G ext4 data "$ESP_FOREIGN" '' sdb 1)
+expect_not_in "reinstall: another disk's partitions are not part of the erasure" "/dev/sdb1" "$(disk_erase_inventory /dev/nvme0n1)"
+
+LIVE=
+LIVE_PART=
 
 # --- a shared ESP's own loader and menu ------------------------------------
 

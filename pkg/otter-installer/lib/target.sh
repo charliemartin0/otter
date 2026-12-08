@@ -20,17 +20,66 @@
 # Both are GPT, both have the ext4 root labelled otter-root: a resume finds the
 # root by that label rather than by remembering a device name.
 
-# The live medium's own disk is never offered as a target. Always succeeds: a
-# caller under 'set -e' must not die because the live medium is a CD-ROM with
-# no parent disk (the normal case in a VM).
-live_medium_disk() {
-    local src pk=
+# The device the live session booted from, and the disk that carries it.
+#
+# Two shapes exist. A USB stick or CD whose whole device is the medium (the ISO
+# written to it, or a CD-ROM with no parent disk at all), and a partition on a
+# disk that also holds the machine's own systems - which is how Otter has been
+# reinstalled: the ISO on its own FAT partition, next to the root it installs.
+# Both functions always succeed: a caller under 'set -e' must not die because
+# the medium cannot be described (the normal case in a VM).
+live_medium_part() {
+    local src
     src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
-    if [[ -n $src ]]; then
-        pk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n1 || true)
-    fi
-    [[ -n $pk ]] && printf '/dev/%s' "$pk"
+    [[ -n $src ]] && printf '%s' "$src"
     return 0
+}
+
+live_medium_disk() {
+    local src pk type
+    src=$(live_medium_part)
+    [[ -n $src ]] || return 0
+    pk=$(lsblk -no PKNAME -- "$src" 2>/dev/null | head -n1 || true)
+    if [[ -n $pk ]]; then
+        printf '/dev/%s' "$pk"
+        return 0
+    fi
+    # A medium with no parent is its own disk (the ISO dd'd onto a stick): the
+    # disk still has to be known, or that stick is offered as an install target.
+    type=$(lsblk -no TYPE -- "$src" 2>/dev/null | head -n1 || true)
+    [[ $type == disk ]] && printf '%s' "$src"
+    return 0
+}
+
+# 0 when this live session no longer depends on its medium: archiso's copytoram
+# copied the ISO into RAM, or what bootmnt serves is a loop device or tmpfs.
+# That is the difference between "the disk can be erased" and "it cannot".
+live_medium_in_ram() {
+    local src fstype
+    [[ -d /run/archiso/copytoram ]] && return 0
+    src=$(live_medium_part)
+    [[ -n $src ]] || return 1
+    fstype=$(findmnt -no FSTYPE /run/archiso/bootmnt 2>/dev/null || true)
+    [[ $fstype == tmpfs ]] && return 0
+    [[ $src == /dev/loop* ]] && return 0
+    [[ $src != /dev/* && -d /run/archiso ]] && return 0
+    return 1
+}
+
+# on_live_medium <dev> -> 0 when that device is the medium itself, or sits on the
+# medium's disk while the medium is that whole disk. A partition on the medium's
+# *disk* is not on the medium: only the medium's own bytes are the session.
+on_live_medium() {
+    local dev=$1 med disk
+    med=$(live_medium_part)
+    [[ -n $med ]] || return 1
+    [[ $dev == "$med" ]] && return 0
+    disk=$(live_medium_disk)
+    if [[ -n $disk && $med == "$disk" ]]; then
+        device_attrs "$dev" || return 1
+        [[ /dev/$DEV_PKNAME == "$disk" ]] && return 0
+    fi
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -148,18 +197,29 @@ disk_in_list() {
     list_target_disks | cut -d'|' -f1 | grep -qxF -- "$1"
 }
 
-# list_target_disks -> one line per whole disk: /dev/vda|12G|QEMU HARDDISK|61.2G
-# The last field is the disk's unallocated space ("none" when it has none): the
-# number a person needs to know to install alongside rather than over.
+# list_target_disks -> one line per whole disk:
+#   /dev/vda|12G|QEMU HARDDISK|61.2G|medium=no
+# The fourth field is the disk's unallocated space ("none" when it has none):
+# the number a person needs to know to install alongside rather than over. The
+# fifth says whether this disk carries the live session - which is offered only
+# when the medium is a partition of it, because a whole disk install there is
+# the reinstall that has no other way in (and it is refused while the session
+# still reads from that disk: target_problem).
 list_target_disks() {
-    local live line NAME SIZE MODEL TYPE free
+    local live med line NAME SIZE MODEL TYPE free medium
     live=$(live_medium_disk)
+    med=$(live_medium_part)
     while IFS= read -r line; do
         eval "$line"
         [[ ${TYPE:-} == disk ]] || continue
-        [[ -n $live && /dev/$NAME == "$live" ]] && continue
+        medium=no
+        if [[ -n $live && /dev/$NAME == "$live" ]]; then
+            # The medium is this whole disk (a stick, a CD): it is not a target.
+            [[ -n $med && $med == "$live" ]] && continue
+            medium=yes
+        fi
         free=$(disk_free_size "/dev/$NAME" || true)
-        printf '/dev/%s|%s|%s|%s\n' "$NAME" "${SIZE:-?}" "${MODEL:-?}" "${free:-none}"
+        printf '/dev/%s|%s|%s|%s|medium=%s\n' "$NAME" "${SIZE:-?}" "${MODEL:-?}" "${free:-none}" "$medium"
     done < <(lsblk -P -dno NAME,SIZE,MODEL,TYPE)
 }
 
@@ -219,15 +279,18 @@ disk_free_size() {
 # /dev/vda1|512M|vfat|ESP|/boot/efi
 #
 # With no arguments every partition lsblk reports is considered; with devices
-# only their own partitions are. The live medium's ESP is never offered.
+# only their own partitions are. A medium that is a partition of the machine's
+# own disk (the ISO on p3, the machine's ESP on p1) does not hide that disk's
+# ESP: only the medium's own device, and anything on a whole-disk medium, is
+# never offered. That exclusion used to be the whole disk, which is why an
+# install booted from the disk it installs to found no ESP at all (otter#90).
 esp_candidates() {
-    local line NAME='' TYPE='' SIZE='' FSTYPE='' LABEL='' PARTTYPE='' MOUNTPOINT='' PKNAME='' live wanted d
-    live=$(live_medium_disk)
+    local line NAME='' TYPE='' SIZE='' FSTYPE='' LABEL='' PARTTYPE='' MOUNTPOINT='' PKNAME='' wanted d
     while IFS= read -r line; do
         eval "$line"
         [[ ${TYPE:-} == part ]] || continue
         is_esp_type "${PARTTYPE:-}" || continue
-        [[ -n $live && /dev/${PKNAME:-} == "$live" ]] && continue
+        on_live_medium "/dev/${NAME:-}" && continue
         if (($#)); then
             wanted=0
             for d in "$@"; do
@@ -277,7 +340,7 @@ esp_free_bytes() {
 # cannot. The type is read from the partition table, so a vfat partition that
 # is not an ESP is still refused: the firmware would not trust it.
 esp_problem() {
-    local dev=$1 live
+    local dev=$1
     if [[ $dev != /dev/* ]]; then
         printf '%s is not a device name (it should look like /dev/vda1)\n' "$dev"
         return 1
@@ -290,7 +353,6 @@ esp_problem() {
         printf '%s cannot be read: lsblk reports nothing for it\n' "$dev"
         return 1
     fi
-    live=$(live_medium_disk)
     if [[ $DEV_TYPE != part ]]; then
         printf '%s is not a partition\n' "$dev"
         return 1
@@ -299,7 +361,7 @@ esp_problem() {
         printf '%s is not an EFI system partition (its type is not the ESP type)\n' "$dev"
         return 1
     fi
-    if [[ -n $live && /dev/$DEV_PKNAME == "$live" ]]; then
+    if on_live_medium "$dev"; then
         printf '%s is on the live medium\n' "$dev"
         return 1
     fi
@@ -335,6 +397,81 @@ describe_partition() {
 }
 
 # ---------------------------------------------------------------------------
+# What a whole-disk install destroys. A person is about to lose every partition
+# on the disk, and "erased completely" is not the same sentence as "this disk
+# holds your other system, your Otter root and the ISO you booted from". The
+# list is evidence from the table, not a promise, and the plan screen prints it
+# before anything is written.
+
+# esp_holds_otter <esp-part> -> 0 when that ESP carries EFI/otter, which is what
+# makes an encrypted partition beside it this machine's own root rather than
+# somebody else's. Best effort: a filesystem that cannot be mounted read-only
+# (a dirty one) answers "not known" rather than being forced.
+esp_holds_otter() {
+    local part=$1 dir
+    dir=$(mktemp -d "${RUN_DIR:-/tmp}/esp-otter.XXXXXX") || return 1
+    if mount -t vfat -o ro -- "$part" "$dir" 2>/dev/null; then
+        [[ -d $dir/EFI/otter ]]
+        local found=$?
+        umount -- "$dir" 2>/dev/null || true
+        rmdir -- "$dir" 2>/dev/null || true
+        return $found
+    fi
+    rmdir -- "$dir" 2>/dev/null || true
+    return 1
+}
+
+# partition_role <partition> -> what that partition is, in the words a person
+# needs before it is erased.
+partition_role() {
+    local dev=$1 ours=0
+    if is_esp_type "${DEV_PARTTYPE:-}"; then
+        printf 'EFI system partition'
+        return
+    fi
+    if [[ $DEV_LABEL == OTTERISO ]]; then
+        printf 'the installer ISO%s' "$([[ -n $(live_medium_part) && $dev == "$(live_medium_part)" ]] && printf ' this session booted from')"
+        return
+    fi
+    if [[ $DEV_LABEL == otter-root ]]; then
+        printf 'an Otter root (unencrypted)'
+        return
+    fi
+    case $DEV_FSTYPE in
+        crypto_LUKS)
+            printf 'an encrypted filesystem'
+            ;;
+        LVM2_member | linux_raid_member | zfs_member)
+            printf 'part of another system (%s)' "$DEV_FSTYPE"
+            ;;
+        swap) printf 'a swap partition' ;;
+        '') printf 'no filesystem' ;;
+        *)
+            if [[ $DEV_LABEL == *[Oo]tter* ]]; then
+                printf "an Otter filesystem (label '%s')" "$DEV_LABEL"
+            else
+                printf 'a %s filesystem%s' "$DEV_FSTYPE" "${DEV_LABEL:+, label '$DEV_LABEL'}"
+            fi
+            ;;
+    esac
+}
+
+# disk_erase_inventory <disk> -> one line per partition on it:
+#   /dev/nvme0n1p2|882G|crypto_LUKS|an encrypted filesystem
+# The third field is the filesystem, for a caller that wants to be terse; the
+# fourth is what partition_role says it is.
+disk_erase_inventory() {
+    local disk=$1 line NAME='' TYPE='' SIZE='' FSTYPE='' LABEL='' PARTTYPE='' MOUNTPOINT='' PKNAME=''
+    while IFS= read -r line; do
+        eval "$line"
+        [[ ${TYPE:-} == part ]] || continue
+        [[ ${PKNAME:-} == "${disk##*/}" ]] || continue
+        device_attrs "/dev/${NAME:-}" || continue
+        printf '%s|%s|%s|%s\n' "/dev/${NAME:-}" "${DEV_SIZE:-?}" "${DEV_FSTYPE:-none}" "$(partition_role "/dev/${NAME:-}")"
+    done < <(lsblk -P -no NAME,TYPE,SIZE,FSTYPE,LABEL,PARTTYPE,MOUNTPOINT,PKNAME)
+}
+
+# ---------------------------------------------------------------------------
 # Whether a device can be a target at all, and why not.
 #
 # Nothing here writes: it is the same evidence the prompts and the plan screen
@@ -343,7 +480,7 @@ describe_partition() {
 
 # target_problem <dev> -> prints the reason and fails when there is one.
 target_problem() {
-    local dev=$1 live parent bytes
+    local dev=$1 live med parent bytes
     if [[ $dev != /dev/* ]]; then
         printf '%s is not a device name (it should look like /dev/vda or /dev/nvme0n1p5)\n' "$dev"
         return 1
@@ -357,8 +494,13 @@ target_problem() {
         return 1
     fi
     live=$(live_medium_disk)
+    med=$(live_medium_part)
     case $DEV_TYPE in
         disk)
+            if [[ -n $live && $dev == "$live" && -n $med && $med == "$live" ]]; then
+                printf '%s is the live medium itself: it cannot be the install target\n' "$dev"
+                return 1
+            fi
             if ! disk_in_list "$dev"; then
                 printf '%s is not a whole disk this installer can see (a partition, or the live medium?)\n' "$dev"
                 return 1
@@ -367,11 +509,23 @@ target_problem() {
                 printf '%s has partitions mounted; refusing to touch it\n' "$dev"
                 return 1
             fi
+            # Erasing the table of the disk the live session reads from removes
+            # the medium mid-install: pacstrap then dies with the disk already
+            # gone. That is a refusal, never a warning.
+            if [[ -n $live && $dev == "$live" ]] && ! live_medium_in_ram; then
+                printf '%s carries this live session (the ISO on %s), and the ISO is not in RAM: erasing the table would remove the medium the install is reading from, part-way through.\n    Boot the ISO with copytoram=y, install from a USB stick, or name the existing partition with --target: a partition target writes nothing outside itself\n' \
+                    "$dev" "$(live_medium_part)"
+                return 1
+            fi
             ;;
         part)
             parent=$DEV_PKNAME
-            if [[ -n $live && /dev/$parent == "$live" ]]; then
-                printf '%s is on the live medium: it cannot be the install target\n' "$dev"
+            # Only the medium's own device is refused. A partition beside it on
+            # the same disk is a normal target - that is the reinstall that has
+            # no USB (otter#90) - because nothing outside the partition is
+            # written.
+            if on_live_medium "$dev"; then
+                printf '%s is the live medium (or is on a medium that is its whole disk): it cannot be the install target\n' "$dev"
                 return 1
             fi
             if [[ -n $DEV_MOUNTPOINT ]]; then
@@ -823,7 +977,7 @@ base_packages() {
         base linux-cachyos mkinitcpio e2fsprogs dosfstools \
         archlinux-keyring cachyos-keyring \
         systemd-sysvcompat sudo nano less openssh tailscale jq \
-        otter-release otter-tailnet
+        otter-release otter-tailnet otter-verify
     case $fw in
         uefi) printf 'efibootmgr\n' ;;
         bios) printf 'grub\n' ;;
