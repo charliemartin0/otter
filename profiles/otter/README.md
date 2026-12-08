@@ -96,7 +96,14 @@ VERSION_ID="0.1.0"
 It ships `/etc/os-release` and nothing else — no dependencies, so it costs the
 image 313 bytes and still exercises the whole path (build → repo → pacstrap →
 installed artifact on the booted ISO). systemd picks it up at boot: the console
-greets `Welcome to Otter 0.1.0 (live)!` instead of the base distro's name.
+greets `Welcome to Otter 0.1.0!` instead of the base distro's name.
+
+The package's identity is the *installed* one: `PRETTY_NAME="Otter 0.1.0"`,
+never `(live)`. What makes a medium live is the medium, so
+`airootfs/root/customize_airootfs.sh` appends the marker after pacstrap
+(`Otter 0.1.0 (live)` on the ISO's console), and the package's own build fails
+if `(live)` appears in the file it installs (CHA-162). A package ships what
+every machine has; every machine but the ISO is not a live medium.
 
 `/etc/os-release` rather than `/usr/lib/os-release` on purpose: os-release
 consumers read `/etc` first, and `filesystem` owns `/usr/lib/os-release`, so

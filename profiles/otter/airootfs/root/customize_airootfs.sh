@@ -15,3 +15,16 @@ for moddir in /usr/lib/modules/*/; do
         -c /etc/mkinitcpio.conf.d/archiso.conf \
         -g "/boot/initramfs-${pkgbase}.img"
 done
+
+# The medium says it is one; the package says what an installed machine is
+# (CHA-162). otter-release ships "/etc/os-release" with the neutral identity,
+# and this hook runs after pacstrap, so the live marker cannot be overwritten
+# by the package it describes. mkarchiso appends IMAGE_ID/IMAGE_VERSION later,
+# which is why only the two human-readable lines are touched.
+live_version=$(sed -n 's/^VERSION_ID="\(.*\)"$/\1/p' /etc/os-release)
+[[ -n $live_version ]] ||
+    { echo "ERROR: /etc/os-release has no VERSION_ID to mark this medium live with" >&2; exit 1; }
+sed -i -e "s|^PRETTY_NAME=.*|PRETTY_NAME=\"Otter ${live_version} (live)\"|" \
+    -e "s|^VERSION=.*|VERSION=\"${live_version} (live image)\"|" /etc/os-release
+grep -qxF "PRETTY_NAME=\"Otter ${live_version} (live)\"" /etc/os-release ||
+    { echo "ERROR: the live medium still does not identify as live" >&2; exit 1; }
