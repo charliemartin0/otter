@@ -936,7 +936,21 @@ EOF
 KERNEL=
 KERNEL_DIR= # inside the target: /boot for a whole disk, /boot/EFI/otter/<uuid> alongside
 BOOT_ENTRY_WAY= # alongside only: "shared" (the machine's own menu lists Otter) or "firmware"
-BOOT_CONSOLE='console=tty0 console=ttyS0,115200n8'
+
+# The installed machine's kernel command line. A server is headless and is
+# driven over serial, so it boots with both consoles. A client has a display and
+# no serial port; a `console=ttyS0` there makes systemd's getty generator start
+# serial-getty@ttyS0 on a port with no terminal behind it, and agetty
+# restart-loops the journal every boot (CHA-163). The live ISO keeps both
+# consoles - that is what makes a VM test reachable - and this is only what the
+# installed machine boots with.
+boot_console() {
+    if [[ ${ROLE:-} == server ]]; then
+        printf 'console=tty0 console=ttyS0,115200n8'
+    else
+        printf 'console=tty0'
+    fi
+}
 
 kern_subdir() {
     if alongside; then
@@ -1003,7 +1017,7 @@ boot_entry() {
     printf 'title   Otter\n'
     printf 'linux   %svmlinuz-%s\n' "$prefix" "$kernel"
     printf 'initrd  %sinitramfs-%s.img\n' "$prefix" "$kernel"
-    printf 'options root=UUID=%s rw %s\n' "$uuid" "$BOOT_CONSOLE"
+    printf 'options root=UUID=%s rw %s\n' "$uuid" "$(boot_console)"
 }
 
 # The GRUB entry. Here /boot is a directory on the root filesystem, so GRUB's
@@ -1012,7 +1026,7 @@ boot_entry() {
 grub_entry() {
     local kernel=$1 uuid=$2
     printf 'menuentry "Otter" {\n'
-    printf '    linux /boot/vmlinuz-%s root=UUID=%s rw %s\n' "$kernel" "$uuid" "$BOOT_CONSOLE"
+    printf '    linux /boot/vmlinuz-%s root=UUID=%s rw %s\n' "$kernel" "$uuid" "$(boot_console)"
     printf '    initrd /boot/initramfs-%s.img\n' "$kernel"
     printf '}\n'
 }
