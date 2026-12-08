@@ -1,0 +1,33 @@
+# otter-installer: the firmware a server needs, which is Wi-Fi and nothing else.
+#
+# A server is headless: no GPU to accelerate, no Bluetooth radio to pair. Until
+# #74 it also had no Wi-Fi, because this installer gave a server target
+# systemd-networkd and one wired DHCP file (files/20-wired.network). A server in
+# a cupboard with no ethernet socket therefore could not join the network - so
+# it could not pair, could not be reached, and could not be installed.
+#
+# What that needs is the same Wi-Fi families a client gets, and only those:
+#
+#   intel      iwlwifi (the commonest mini-PC and laptop card). The package also
+#              carries the i915/xe GPU blobs; that is the price of Intel Wi-Fi,
+#              not a mistake in this list.
+#   atheros    ath10k, ath11k, ath12k
+#   broadcom   brcmfmac
+#   mediatek   mt76, rt2x00
+#   realtek    rtw88, rtw89
+#
+# The GPU families (amdgpu, nvidia), the unsorted leftovers (other) and
+# Bluetooth stay off a server: they are a client's business, and the lists are
+# separate for that reason - client-firmware.packages is the other half.
+# assert_server_firmware (lib/firmware.sh) fails the install if the Wi-Fi half
+# is missing, so a server that boots with no cable still comes up.
+linux-firmware-atheros
+linux-firmware-broadcom
+linux-firmware-intel
+linux-firmware-mediatek
+linux-firmware-realtek
+
+# The channel and power limits per country, which cfg80211 reads before it will
+# let a Wi-Fi device transmit. An optional dependency of the kernel for the same
+# reason linux-firmware is, so it has to be named. Pulls in `iw`.
+wireless-regdb

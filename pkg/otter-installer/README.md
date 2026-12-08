@@ -188,8 +188,12 @@ Wi-Fi. `linux-firmware` is an *optional* dependency of the kernel on Arch, so
 the list has to name Arch's per-vendor splits explicitly; `assert_client_firmware`
 then resolves the target's own `iwlwifi` firmware names against
 `/usr/lib/firmware` (zstd-compressed, so `x.ucode.zst` counts) and checks the
-GPU and Wi-Fi families are on disk. `server_assert_no_firmware` is the other
-half: a server target that carries one of those packages fails the install. It checks that what it just installed is the thing that will
+GPU and Wi-Fi families are on disk. `assert_server_firmware` is the other half,
+rewritten by #74: a server target must carry the Wi-Fi families and
+`regulatory.db` - a headless machine in a cupboard with no socket joins Wi-Fi or
+it cannot be reached at all - and must not carry a Bluetooth daemon, which it has
+no hardware for. The two lists are separate files for exactly that reason.
+`assert_client_install` checks that what it just installed is the thing that will
 boot: the CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf`
 exists, and the target's `/etc/ssh/ssh_config` actually includes
 `ssh_config.d` — the last one is what makes a plain `ssh <server>` bounded
@@ -197,8 +201,11 @@ instead of hanging.
 
 `lib/desktop.sh` is split along the phase line: `install_client_desktop_packages`
 downloads and installs the set (in `packages`), and `configure_client_desktop`
-enables `sddm.service`, sets `graphical.target` and switches the target's
-network to NetworkManager (in `configure`). `assert_client_desktop` then checks
+enables `sddm.service` and sets `graphical.target` (in `configure`). The network
+stack is no longer part of it: both roles get NetworkManager, configured once by
+`configure_network_manager` (lib/network.sh) in the `configure` phase, and a
+server gets `networkmanager` and `otter-wifi` installed by
+`install_server_network` in `packages` (otter#74). `assert_client_desktop` then checks
 the pieces a boot to the desktop needs — `startplasma-wayland`,
 `/usr/share/wayland-sessions/plasma.desktop`, `display-manager.service` →
 `sddm.service`, `graphical.target`, NetworkManager enabled — and stops with the

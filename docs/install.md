@@ -320,10 +320,19 @@ Arch's per-vendor splits rather than the `linux-firmware` meta package:
 
 That is **about 414 MiB installed and 396 MiB downloaded** per client, on top of
 the desktop. The meta package it replaces is 419 MiB, so the split is not about
-the size: the list says what a client is for, one family can be dropped without
-arguing with a meta package, and a **server installs none of it** - it is a
-wired, headless machine with no firmware work to do, and the installer fails the
-install if a server target ever gets one of these packages.
+the size: the list says what a client is for, and one family can be dropped without
+arguing with a meta package.
+
+A **server installs the Wi-Fi half of it and nothing else** (otter#74,
+[`files/server-firmware.packages`](../pkg/otter-installer/files/server-firmware.packages)):
+`linux-firmware-intel`, `-atheros`, `-broadcom`, `-mediatek`, `-realtek` and
+`wireless-regdb`. A server is headless - no GPU to accelerate, no Bluetooth radio
+to pair - but it is not exempt from the network: a machine in a cupboard with no
+ethernet socket has to join Wi-Fi, or it cannot pair, cannot be reached and
+cannot be installed. `linux-firmware-intel` carries the `i915`/`xe` GPU blobs as
+well; that is the price of Intel Wi-Fi, not a mistake. `assert_server_firmware`
+fails the install if that half is missing, and fails it as well if a Bluetooth
+daemon, which a headless machine has no use for, reached the target.
 
 The installer does not stop at installing packages: it resolves the firmware
 names the *target's own* `iwlwifi` module asks kmod for against
@@ -356,6 +365,17 @@ Two things are deliberately not here:
   What no VM can answer is whether *your* card's driver, firmware blob,
   regulatory domain or WPA3 mode work. The image proves the software path; the
   card proves itself on real hardware.
+
+- **A server with no cable.** Both roles run NetworkManager, so the same
+  `otter-wifi` command works on an installed server as on the live ISO: it scans,
+  takes a number, and reads the passphrase with echo off. A server installed over
+  Wi-Fi comes up on that network by itself, because the installer carries the
+  profile onto the disk whichever role it installs. There is no `.network` file
+  to hand-edit any more: NetworkManager brings up a DHCP connection for an
+  ethernet device on its own, and the motd of an installed server names the
+  command:
+
+        sudo otter-wifi connect
 - **The KDE Bluetooth applet.** `bluedevil` is not in the desktop set, so a
   client's Bluetooth is usable from a console (`bluetoothctl`) and not from the
   panel. Adding it is a one-line change to `files/desktop.packages`.

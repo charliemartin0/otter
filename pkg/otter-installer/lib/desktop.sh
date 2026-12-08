@@ -62,21 +62,9 @@ configure_client_desktop() {
     in_target <<'EOF'
 set -euo pipefail
 
-# NetworkManager owns the client's network: a laptop's wifi, VPNs and the
-# Plasma applet are all NetworkManager's, and a client left on
-# systemd-networkd would boot with a network applet that can see nothing. The
-# server keeps systemd-networkd - this is the one place the two roles' network
-# stacks differ.
-systemctl disable systemd-networkd.service systemd-networkd.socket >/dev/null 2>&1 || true
-rm -f /etc/systemd/network/20-wired.network
-install -d -m 0755 /etc/NetworkManager/conf.d
-cat >/etc/NetworkManager/conf.d/10-otter.conf <<'CONF'
-[main]
-# systemd-resolved is enabled on both roles; let NetworkManager hand DNS to it
-# instead of racing it for /etc/resolv.conf.
-dns=systemd-resolved
-CONF
-systemctl enable NetworkManager.service >/dev/null
+# NetworkManager owns the client's network - but it is not the client's alone:
+# configure_network_manager (lib/network.sh) configures it for both roles since
+# #74, so what is left here is what only a desktop has.
 
 # Bluetooth hardware is on every laptop, and bluez is on the client's firmware
 # list (lib/firmware.sh) for that reason: the daemon has to start, or a client

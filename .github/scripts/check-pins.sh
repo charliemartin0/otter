@@ -165,6 +165,9 @@ check_client_set() {
 
 check_client_set desktop "$repo_root/pkg/otter-installer/files/desktop.packages"
 check_client_set firmware "$repo_root/pkg/otter-installer/files/client-firmware.packages"
+# The server's Wi-Fi firmware (#74): a name that left the repos would fail a
+# server install after the disk was wiped, exactly as it would a client's.
+check_client_set "server firmware" "$repo_root/pkg/otter-installer/files/server-firmware.packages"
 
 if (( ${#problems[@]} > 0 )); then
     {

@@ -145,3 +145,87 @@ assert_wifi_install() {
     done
     return 0
 }
+
+# ---------------------------------------------------------------------------
+# The installed machine's own network stack, which since #74 is one stack for
+# both roles.
+#
+# Until #74 a server kept systemd-networkd and files/20-wired.network: no cable,
+# no network, no install. The client proved NetworkManager on real hardware
+# first (a Wi-Fi laptop, otter#101), and the same stack on a server buys the one
+# thing a cupboard machine needs - a link with no cable - plus one set of failure
+# modes to document and one command (`otter-wifi`) that a person learns on the
+# live ISO and finds again on the installed machine.
+
+# The server's network packages. otter-wifi is a role tool, not an optdepend, on
+# both roles: a machine whose only way onto the network is wireless has to have
+# the command that gets it there, and otter-first-boot only recommends it.
+server_network_packages() {
+    printf 'networkmanager\n'
+    printf 'otter-wifi\n'
+}
+
+install_server_network() {
+    local -a pkgs=()
+    mapfile -t pkgs < <(server_network_packages)
+    ((${#pkgs[@]})) || die "the server network package list is empty"
+
+    info "network: ${pkgs[*]} - a server with no ethernet socket can join Wi-Fi"
+    in_target <<EOF
+set -euo pipefail
+
+# Same reason as the desktop and firmware steps: a fresh keyring that does not
+# trust a signing key yet fails as "signature ... is unknown trust".
+pacman-key --init >/dev/null 2>&1 || true
+pacman-key --populate archlinux cachyos >/dev/null 2>&1 || true
+
+attempt=1
+while :; do
+    if pacman -S --noconfirm --needed ${pkgs[*]}; then
+        break
+    fi
+    attempt=\$((attempt + 1))
+    if (( attempt > 3 )); then
+        echo "ERROR: the network packages still fail to install after 3 attempts" >&2
+        exit 1
+    fi
+    echo "  network packages: attempt \$((attempt - 1)) failed; clearing the cache and retrying (\$attempt/3)"
+    pacman -Scc --noconfirm >/dev/null 2>&1 || true
+    sleep 3
+done
+pacman -Q ${pkgs[*]}
+EOF
+
+    [[ -x $TARGET/usr/bin/nmcli ]] ||
+        die "nmcli is not in the server target: nothing would bring a link up at boot"
+    [[ -x $TARGET/usr/bin/otter-wifi ]] ||
+        die "otter-wifi is not in the server target: a machine with no cable could not join a network"
+}
+
+# configure_network_manager: the target's only network stack, whatever its role.
+#
+# A client needed this from the start (a laptop's Wi-Fi and its Plasma applet are
+# NetworkManager's); a server needed it from #74. Wired is unchanged in practice:
+# NetworkManager brings up a DHCP connection for an ethernet device on its own,
+# which is why no .network file is written any more.
+configure_network_manager() {
+    in_target <<'EOF'
+set -euo pipefail
+
+systemctl disable systemd-networkd.service systemd-networkd.socket >/dev/null 2>&1 || true
+rm -f /etc/systemd/network/20-wired.network
+
+install -d -m 0755 /etc/NetworkManager/conf.d
+cat >/etc/NetworkManager/conf.d/10-otter.conf <<'CONF'
+[main]
+# systemd-resolved is enabled on both roles; let NetworkManager hand DNS to it
+# instead of racing it for /etc/resolv.conf.
+dns=systemd-resolved
+CONF
+
+systemctl enable NetworkManager.service >/dev/null
+# A resume may re-run this phase after a machine was left half-configured: the
+# enabled links are idempotent, the profile directory is not.
+install -d -m 0700 /etc/NetworkManager/system-connections
+EOF
+}
