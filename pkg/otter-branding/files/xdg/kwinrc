@@ -1,0 +1,9 @@
+# /etc/xdg/kwinrc - the system-wide KWin default, below the person's own
+# ~/.config/kwinrc.
+#
+# Two-finger scrolling down moves the content down, the way a touch device
+# does. Nothing in the distro expressed a preference before; a person who wants
+# the opposite flips it in System Settings -> Mouse & Touchpad, and their own
+# file then wins over this one.
+[Input]
+NaturalScroll=true

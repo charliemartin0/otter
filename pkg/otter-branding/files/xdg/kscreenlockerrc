@@ -1,0 +1,13 @@
+# /etc/xdg/kscreenlockerrc - the system-wide lock-screen default, below the
+# person's own ~/.config/kscreenlockerrc.
+#
+# The lock screen is a separate wallpaper from the session (#110): with no
+# config at all it falls back to Breeze's default, so the branding stopped at
+# the login screen. These are the screen-locking KCM's own keys; Security &
+# Privacy -> Screen Locking -> Appearance still overrides them per user.
+[Greeter]
+WallpaperPlugin=org.kde.image
+
+[Greeter][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Otter/contents/images/01-charles-francois-daubigny-the-hamlet-of-optevoz.jpg
+PreviewImage=file:///usr/share/wallpapers/Otter/contents/images/01-charles-francois-daubigny-the-hamlet-of-optevoz.jpg

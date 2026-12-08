@@ -1,6 +1,9 @@
 [kdeglobals][KDE]
 widgetStyle=Breeze
 SingleClick=true
+# The global theme itself, so `otter-branding apply` selects it for the new
+# user as well as writing its keys (#110).
+LookAndFeelPackage=org.otter.desktop
 
 [kdeglobals][General]
 ColorScheme=Otter

@@ -1,0 +1,9 @@
+# /etc/xdg/kdeglobals - the system-wide Plasma default, below the person's own
+# ~/.config/kdeglobals. This is a fallback, not a lock: choose another global
+# theme in System Settings and the person's file wins from then on.
+#
+# LookAndFeelPackage here is what makes a fresh user's very first session the
+# Otter theme. Without it the package ships org.otter.desktop and Plasma starts
+# on Breeze anyway, because "which theme" is a config value nobody set (#110).
+[KDE]
+LookAndFeelPackage=org.otter.desktop
