@@ -4,9 +4,11 @@
 #
 # The installer itself needs root and a disk, which makepkg must not have; what
 # is testable without either is the part that is expensive to debug in a VM:
-# the firmware-to-layout decision, the two loader entry formats, and the phase
-# bookkeeping that decides whether a second run resumes or wipes. makepkg runs
-# this through check() on every build, including scripts/build-repo.sh in CI.
+# the firmware-to-layout decision, the two loader entry formats, the phase
+# bookkeeping that decides whether a second run resumes or wipes, and - since
+# #81 - which devices may be a target at all and what an alongside install
+# would write to them. makepkg runs this through check() on every build,
+# including scripts/build-repo.sh in CI.
 set -uo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -181,6 +183,285 @@ expect_eq "phases: the cleared failure is on the disk" "failed=" \
 state_save
 expect_eq "state: no temporary file is left behind" "" \
     "$(find "$TARGET" -maxdepth 1 -name '*.tmp*' -printf '%f\n')"
+
+# --- targets: a disk, a partition, or free space ---------------------------
+#
+# One lsblk line per device describes a machine; that is all the installer
+# reads to decide what a device is, so it is all a test has to answer.
+declare -A MACHINE=()
+declare -A BYTES=()
+LIVE=
+WIPE_PARTITION=0
+FW=uefi
+ROOT_PART='' ESP_PART='' TARGET_MODE=disk
+
+block_attrs() { printf '%s' "${MACHINE[$1]:-}"; }
+device_bytes() { printf '%s' "${BYTES[$1]:-$((30 * 1024 * 1024 * 1024))}"; }
+is_block_device() { [[ -n ${MACHINE[$1]:-} ]]; }
+live_medium_disk() { printf '%s' "${LIVE:-}"; }
+lsblk() { printf '%s\n' "${LSBLK_OUT:-}"; }
+sgdisk() { printf '%s\n' "${SG_TABLE:-}"; return "${SG_RC:-0}"; }
+list_target_disks() { printf '/dev/vda|30G|QEMU HARDDISK|%s\n' "${DISK_FREE:-none}"; }
+disk_is_busy() { return "${DISK_BUSY:-1}"; }
+
+disk_line() { printf 'NAME="%s" TYPE="disk" SIZE="%s"' "$1" "$2"; }
+part_line() {
+    printf 'NAME="%s" TYPE="part" SIZE="%s" FSTYPE="%s" LABEL="%s" PARTTYPE="%s" MOUNTPOINT="%s" PKNAME="%s" PARTN="%s"' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8"
+}
+ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+
+MACHINE[/dev/vda]=$(disk_line vda 30G)
+MACHINE[/dev/vda3]=$(part_line vda3 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)
+BYTES[/dev/vda3]=$((12 * 1024 * 1024 * 1024))
+
+target_problem /dev/vda3 >/dev/null 2>&1
+expect_rc "target: an empty partition is a target" 0 $?
+
+MACHINE[/dev/vda4]=$(part_line vda4 200G ext4 home 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 4)
+BYTES[/dev/vda4]=$((200 * 1024 * 1024 * 1024))
+out=$(target_problem /dev/vda4)
+expect_rc "target: a partition with somebody's filesystem on it is refused" 1 $?
+expect_in "target: and it names the way through" "--wipe-partition" "$out"
+WIPE_PARTITION=1
+target_problem /dev/vda4 >/dev/null 2>&1
+expect_rc "target: --wipe-partition is the explicit way through" 0 $?
+WIPE_PARTITION=0
+
+MACHINE[/dev/vda5]=$(part_line vda5 200G crypto_LUKS '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 5)
+out=$(WIPE_PARTITION=1 target_problem /dev/vda5 2>&1)
+expect_rc "target: a LUKS container is refused even with --wipe-partition" 1 $?
+expect_in "target: and says why" "LUKS" "$out"
+WIPE_PARTITION=0
+
+MACHINE[/dev/vda6]=$(part_line vda6 200G ext4 '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 /mnt vda 6)
+BYTES[/dev/vda6]=$((200 * 1024 * 1024 * 1024))
+expect_rc "target: a mounted partition is refused" 1 "$(target_problem /dev/vda6 >/dev/null 2>&1; echo $?)"
+
+MACHINE[/dev/vda7]=$(part_line vda7 512M vfat ESP "$ESP_TYPE" '' vda 7)
+expect_rc "target: an EFI system partition is not a root filesystem" 1     "$(target_problem /dev/vda7 >/dev/null 2>&1; echo $?)"
+
+MACHINE[/dev/vda8]=$(part_line vda8 4G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 8)
+BYTES[/dev/vda8]=$((4 * 1024 * 1024 * 1024))
+out=$(target_problem /dev/vda8)
+expect_rc "target: a partition below the floor is refused" 1 $?
+expect_in "target: and names the floor" "8G" "$out"
+
+LIVE=/dev/sda
+MACHINE[/dev/sda1]=$(part_line sda1 20G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' sda 1)
+BYTES[/dev/sda1]=$((20 * 1024 * 1024 * 1024))
+expect_rc "target: the live medium's own partition is never a target" 1     "$(target_problem /dev/sda1 >/dev/null 2>&1; echo $?)"
+LIVE=
+
+MACHINE[/dev/vdb]=$(disk_line vdb 30G)
+target_problem /dev/vdb >/dev/null 2>&1
+expect_rc "target: a whole disk this installer cannot see is refused" 1 $?
+target_problem /dev/vda >/dev/null 2>&1
+expect_rc "target: a whole disk in the list is still a target" 0 $?
+
+DISK_BUSY=0
+expect_rc "target: a disk with something mounted on it is refused" 1     "$(target_problem /dev/vdb >/dev/null 2>&1; echo $?)"
+DISK_BUSY=1
+
+MACHINE[/dev/vdc]=$'NAME="vdc" TYPE="disk"'
+expect_rc "target: a device lsblk does not describe is refused" 1     "$(target_problem /dev/vdz >/dev/null 2>&1; echo $?)"
+
+MACHINE[/dev/vdd]=$(part_line vdd 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vdd 1)
+out=$(target_problem /dev/vdd1)
+expect_rc "target: a device name that is not a block device is refused" 1 $?
+expect_in "target: and says what it is not" "not a block device" "$out"
+
+# --- the ESP ---------------------------------------------------------------
+
+LSBLK_OUT=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)$'\n'$(part_line vda3 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)
+expect_eq "esp: only partitions typed as an ESP are offered" "/dev/vda1|512M|vfat|ESP|" "$(esp_candidates)"
+
+LSBLK_OUT=$(part_line sda1 512M vfat ESP "$ESP_TYPE" '' sda 1)
+LIVE=/dev/sda
+expect_eq "esp: the live medium's ESP is never offered" "" "$(esp_candidates)"
+LIVE=
+
+LSBLK_OUT=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)$'\n'$(part_line vdb1 512M vfat ESP "$ESP_TYPE" '' vdb 1)
+expect_eq "esp: a disk can be named to narrow the list" "/dev/vda1|512M|vfat|ESP|" "$(esp_candidates /dev/vda)"
+
+MACHINE[/dev/vda1]=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)
+esp_problem /dev/vda1 >/dev/null 2>&1
+expect_rc "esp: a typed ESP on another disk is usable" 0 $?
+
+MACHINE[/dev/vda9]=$(part_line vda9 512M vfat data 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 9)
+expect_rc "esp: vfat that is not an ESP is refused" 1 "$(esp_problem /dev/vda9 >/dev/null 2>&1; echo $?)"
+
+ROOT_PART=/dev/vda1
+expect_rc "esp: the root partition cannot also be the ESP" 1 "$(esp_problem /dev/vda1 >/dev/null 2>&1; echo $?)"
+ROOT_PART=
+
+ESP_PART=
+MACHINE[/dev/vda1]=""
+expect_rc "esp: an ESP on the live medium is refused" 1 "$(esp_problem /dev/vda1 >/dev/null 2>&1; echo $?)"
+
+# --- free space ------------------------------------------------------------
+
+proof_table() {
+    printf 'Disk /dev/vda: 20971520 sectors, 10.0 GiB\n'
+    printf 'Sector size (logical): 512 bytes\n'
+    printf 'Total free space is %s sectors (20.0 GiB)\n' "${1:-41943040}"
+    printf '\n'
+    printf 'Number  Start (sector)    End (sector)  Size       Code  Name\n'
+    printf '   1            2048         1050623   512.0 MiB   EF00  HOST ESP\n'
+    printf '   2         1050624         9439231   4.0 GiB     8300  HOST ROOT\n'
+}
+
+SG_TABLE=$(proof_table)
+expect_eq "free space: the table's free sectors" 41943040 "$(gpt_free_sectors /dev/vda)"
+expect_eq "free space: in bytes" 21474836480 "$(disk_free_bytes /dev/vda)"
+expect_eq "free space: and as a person reads it" "20G" "$(disk_free_size /dev/vda)"
+
+SG_TABLE=$(printf 'Disk /dev/vda: 2097152 sectors, 1024.0 MiB\nSector size (logical): 512 bytes\n')
+expect_rc "free space: a table with no free line reports none" 1 "$(disk_free_bytes /dev/vda >/dev/null; echo $?)"
+
+SG_TABLE=$(proof_table)
+free_space_problem /dev/vda 12G >/dev/null 2>&1
+expect_rc "free space: a size that fits is accepted" 0 $?
+free_space_problem /dev/vda 24G >/dev/null 2>&1
+expect_rc "free space: a size the disk does not have is refused" 1 $?
+free_space_problem /dev/vda 40G >/dev/null 2>&1
+expect_rc "free space: more than the disk has is refused" 1 $?
+free_space_problem /dev/vda 4G >/dev/null 2>&1
+expect_rc "free space: below the install floor is refused" 1 $?
+out=$(free_space_problem /dev/vda lots)
+expect_rc "free space: something that is not a size is refused" 1 $?
+expect_in "free space: and the message says what a size looks like" "40G" "$out"
+
+SG_TABLE=
+expect_rc "free space: a disk with no GPT table has no free space to offer" 1     "$(free_space_problem /dev/vda 12G >/dev/null 2>&1; echo $?)"
+
+expect_eq "sizes: 40G is binary gigabytes" 42949672960 "$(size_to_bytes 40G)"
+expect_eq "sizes: 512M" 536870912 "$(size_to_bytes 512M)"
+expect_rc "sizes: 'lots' is not a size" 1 "$(size_to_bytes lots >/dev/null; echo $?)"
+expect_eq "sizes: bytes as a person reads them" "5.5G" "$(human_size 5905580032)"
+expect_eq "sizes: whole units carry no decimal" "40G" "$(human_size 42949672960)"
+
+# --- the rehearsal that keeps a free-space install additive ----------------
+
+before=$(proof_table)
+after=$(printf 'Disk /dev/vda: 20971520 sectors, 10.0 GiB\nSector size (logical): 512 bytes\n\nNumber  Start (sector)    End (sector)  Size       Code  Name\n   1            2048         1050623   512.0 MiB   EF00  HOST ESP\n   2         1050624         9439231   4.0 GiB     8300  HOST ROOT\n   3         9439232        15730687   3.0 GiB     8300  OTTER root\n')
+partition_table_is_additive "$before" "$after" 3
+expect_rc "free space: one new partition is the only change" 0 $?
+
+moved=$(printf 'Number  Start (sector)    End (sector)  Size       Code  Name\n   1            2048         1050623   512.0 MiB   EF00  HOST ESP\n   2         1050624         9439231   4.0 GiB     8300  HOST ROOT\n   3        15730688        22024191   3.0 GiB     8300  OTTER root\n')
+partition_table_is_additive "$moved" "$after" 3
+expect_rc "free space: a rehearsal that moves anything is refused" 1 $?
+
+retitled=$(printf 'Number  Start (sector)    End (sector)  Size       Code  Name\n   1            2048         1050623   512.0 MiB   EF00  HOST ESP\n   2         1050624         9439231   4.0 GiB     8300  OTTER root\n   3         9439232        15730687   3.0 GiB     8300  OTTER root\n')
+partition_table_is_additive "$before" "$retitled" 3
+expect_rc "free space: a rehearsal that renames an existing partition is refused" 1 $?
+
+two=$(printf 'Number  Start (sector)    End (sector)  Size       Code  Name\n   1            2048         1050623   512.0 MiB   EF00  HOST ESP\n   2         1050624         9439231   4.0 GiB     8300  HOST ROOT\n   3         9439232        15730687   2.9 GiB     8300  OTTER root\n   4        15730688        22024191   3.0 GiB     8300  OTTER root\n')
+partition_table_is_additive "$before" "$two" 3
+expect_rc "free space: two new partitions are refused" 1 $?
+
+partition_table_is_additive "$before" "$after" 4
+expect_rc "free space: a new partition in the wrong slot is refused" 1 $?
+
+partition_table_is_additive "$before" "$before" 3
+expect_rc "free space: no new partition at all is refused" 1 $?
+
+# --- what an alongside install says it will write -------------------------
+
+expect_eq "boot layout: a whole disk puts the kernel on the ESP root" "boot" "$(kern_subdir)"
+expect_eq "boot layout: an alongside install keeps it in its own directory" \
+    "boot/EFI/otter/1111-2222" "$(TARGET_MODE=partition ROOT_PARTUUID=1111-2222 kern_subdir)"
+expect_eq "boot entry: the ESP root for a whole disk" "/" "$(kernel_entry_prefix)"
+expect_eq "boot entry: our directory on a shared ESP" "/EFI/otter/1111-2222/" \
+    "$(TARGET_MODE=space ROOT_PARTUUID=1111-2222 kernel_entry_prefix)"
+expect_eq "boot entry: a whole disk keeps the plain name" "otter.conf" "$(entry_name)"
+expect_eq "boot entry: two roots on one ESP do not share a file" "otter-1111-2222.conf" \
+    "$(TARGET_MODE=partition ROOT_PARTUUID=1111-2222 entry_name)"
+
+shared=$(TARGET_MODE=partition ROOT_PARTUUID=1111-2222 ROOT_PART=/dev/vda3 ESP_PART=/dev/vda1 \
+    boot_entry 7.3.7-2 1111-2222 /EFI/otter/1111-2222/)
+expect_in "boot entry: names the kernel in our directory" "linux   /EFI/otter/1111-2222/vmlinuz-7.3.7-2" "$shared"
+expect_in "boot entry: and the initramfs beside it" "initrd  /EFI/otter/1111-2222/initramfs-7.3.7-2.img" "$shared"
+expect_in "boot entry: root by UUID" "root=UUID=1111-2222 rw" "$shared"
+
+TARGET_MODE=partition ROOT_PART=/dev/vda3 ESP_PART=/dev/vda1 FW=uefi
+expect_in "plan: an alongside install names the ESP it adds to" "/dev/vda1" "$(plan_firmware_summary uefi)"
+expect_in "plan: and never promises an ESP of its own" "/EFI/otter" "$(plan_firmware_summary uefi)"
+TARGET_MODE=disk
+expect_in "plan: a whole disk still names its own ESP" "1 GiB EFI system partition" "$(plan_firmware_summary uefi)"
+
+MACHINE[/dev/vda3]=$(part_line vda3 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)
+expect_eq "plan: a partition is described by its size and what is on it" "12G, no filesystem" \
+    "$(describe_partition /dev/vda3)"
+MACHINE[/dev/vda4]=$(part_line vda4 200G ext4 home 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 4)
+BYTES[/dev/vda4]=$((200 * 1024 * 1024 * 1024))
+expect_eq "plan: and its label when it has one" "200G, ext4, label 'home'" "$(describe_partition /dev/vda4)"
+
+# --- a shared ESP's own loader and menu ------------------------------------
+
+esp=$(mktemp -d "$tmp/esp.XXXXXX")
+esp_has_own_loader "$esp"
+expect_rc "shared ESP: an ESP with only our files on it has no loader of its own" 1 $?
+mkdir -p "$esp/loader/entries"
+printf 'title Otter\n' >"$esp/loader/entries/otter.conf"
+esp_has_own_loader "$esp"
+expect_rc "shared ESP: our own entry is not another system's loader" 1 $?
+printf 'title Arch\n' >"$esp/loader/entries/arch.conf"
+esp_has_own_loader "$esp"
+expect_rc "shared ESP: another system's entry means its menu is not ours to change" 0 $?
+rm -rf "$esp/loader/entries" "$esp/loader/loader.conf"
+mkdir -p "$esp/EFI/systemd"
+: >"$esp/EFI/systemd/systemd-bootx64.efi"
+esp_has_own_loader "$esp"
+expect_rc "shared ESP: another system's systemd-boot is not ours to reconfigure" 0 $?
+printf 'default arch.conf\n' >"$esp/loader/loader.conf"
+esp_has_own_loader "$esp"
+expect_rc "shared ESP: an existing loader.conf is left alone" 0 $?
+
+# --- resume finds partitions, and refuses to guess ------------------------
+
+LSBLK_OUT=$(part_line vda2 20G ext4 otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 2)$'\n'$(part_line vdb2 20G ext4 otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vdb 2)
+expect_eq "resume: every otter root on the machine is a candidate" \
+    "/dev/vda2
+/dev/vdb2" "$(resume_candidates)"
+
+LSBLK_OUT=$(part_line vda2 20G ext4 otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 2)
+expect_eq "resume: one otter root among other partitions" "/dev/vda2" "$(resume_candidates)"
+
+# --- the state file, version 3 --------------------------------------------
+
+TARGET_MODE=partition ROOT_PART=/dev/vda3 ESP_PART=/dev/vda1 DISK=/dev/vda
+FW=uefi ROLE=client HOSTNAME=desk ADMIN_USER=desk COMPLETED=(partition) FAILED_PHASE=''
+INSTALL_STARTED=2026-12-08T00:00:00Z
+state_save
+expect_in "state: records the partition, not only the disk" "target=/dev/vda3" "$(cat "$TARGET/$STATE_FILE_NAME")"
+expect_in "state: records how the target was chosen" "target_mode=partition" "$(cat "$TARGET/$STATE_FILE_NAME")"
+expect_in "state: records the shared ESP" "esp=/dev/vda1" "$(cat "$TARGET/$STATE_FILE_NAME")"
+expect_in "state: and the disk that partition is on" "disk=/dev/vda" "$(cat "$TARGET/$STATE_FILE_NAME")"
+
+ROOT_PART='' ESP_PART='' TARGET_MODE='' DISK='' FW='' ROLE='' HOSTNAME='' ADMIN_USER='' COMPLETED=()
+state_load
+expect_rc "state: an alongside install loads back" 0 $?
+expect_eq "state: the target comes back" /dev/vda3 "$ROOT_PART"
+expect_eq "state: the target mode comes back" partition "$TARGET_MODE"
+expect_eq "state: the ESP comes back" /dev/vda1 "$ESP_PART"
+
+# A version 2 file (written before alongside installs existed) is a disk.
+printf 'version=2\ndisk=/dev/vdb\nfirmware=uefi\nrole=server\nhostname=otter\nadmin_user=otter\ncompleted=\nfailed=\nstarted=\nupdated=\n' \
+    >"$TARGET/$STATE_FILE_NAME"
+ROOT_PART='' ESP_PART='' TARGET_MODE='' DISK='' FW='' ROLE='' HOSTNAME='' COMPLETED=()
+state_load
+expect_rc "state: a version 2 file still loads" 0 $?
+expect_eq "state: and is read as a whole-disk install" disk "$TARGET_MODE"
+expect_eq "state: whose target is that disk's root partition" /dev/vdb2 "$ROOT_PART"
+
+# A whole-disk v3 file names the partition it installed into.
+root_part_copy=$ROOT_PART
+DISK=/dev/vdb ROOT_PART='' ESP_PART='' TARGET_MODE=disk
+FW=uefi ROLE=server HOSTNAME=otter ADMIN_USER=otter COMPLETED=()
+state_save
+expect_in "state: a whole-disk install records its root partition" "target=/dev/vdb2" "$(cat "$TARGET/$STATE_FILE_NAME")"
+ROOT_PART=$root_part_copy
 
 printf '\n%s: %d passed, %d failed\n' "$(basename "$0")" "$pass" "$fail"
 (( fail == 0 ))
