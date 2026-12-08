@@ -1392,13 +1392,25 @@ EOF
     in_target_sh 'visudo -cf /etc/sudoers >/dev/null' ||
         die "the sudoers drop-in for wheel does not validate"
 
+    # A client carries qemu-desktop (#111). The kvm group is what makes
+    # /dev/kvm usable without sudo; systemd's sysusers creates it at boot, but
+    # the target has not booted yet, so make it here if it is absent.
+    if [[ ${ROLE:-} == client ]]; then
+        arch-chroot "$TARGET" sh -c '
+            getent group kvm >/dev/null || groupadd --system kvm
+            usermod -aG kvm "$1"' sh "$user" ||
+            die "cannot add $user to the kvm group: /dev/kvm would need sudo"
+    fi
+
     if [[ -n $keyfile ]]; then
         uid=$(awk -F: -v u="$user" '$1 == u { print $3 }' "$TARGET/etc/passwd")
         gid=$(awk -F: -v u="$user" '$1 == u { print $4 }' "$TARGET/etc/passwd")
         install -d -o "$uid" -g "$gid" -m 0700 "$TARGET/home/$user/.ssh"
         install -o "$uid" -g "$gid" -m 0600 "$keyfile" "$TARGET/home/$user/.ssh/authorized_keys"
     fi
-    info "admin: $user uid $(awk -F: -v u="$user" '$1 == u { print $3 }' "$TARGET/etc/passwd"), wheel (sudo), root password locked"
+    local groups="wheel (sudo)"
+    [[ ${ROLE:-} == client ]] && groups+=", kvm (/dev/kvm)"
+    info "admin: $user uid $(awk -F: -v u="$user" '$1 == u { print $3 }' "$TARGET/etc/passwd"), $groups, root password locked"
 }
 
 configure_sshd() {

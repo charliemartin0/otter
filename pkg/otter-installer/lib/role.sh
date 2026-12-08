@@ -447,11 +447,19 @@ cleanup_live_mounts() {
 
 # The client's role packages. github-cli is here because a fresh client is a
 # machine a person (or an agent) works on, and the documented git flow needs
-# `gh` (CHA-166). It is a distro package, not one of ours; authentication is
+# `gh` (#109). It is a distro package, not one of ours; authentication is
 # still the person's `gh auth login`, never a token written for them.
+#
+# qemu-desktop and edk2-ovmf are here because a client is the machine Otter is
+# tested *from* (#111): qemu-desktop runs x86_64 guests, while qemu-full would
+# drag every emulated architecture and triple the installed size, and every
+# Otter VM test boots UEFI, which needs OVMF from edk2-ovmf. No libvirt and no
+# virt-manager: a management layer is a separate decision, and QEMU alone boots
+# an ISO.
 client_role_packages() {
     printf '%s\n' git ripgrep fd \
-        otter-client otter-apps otter-update otter-wifi github-cli
+        otter-client otter-apps otter-update otter-wifi github-cli \
+        qemu-desktop edk2-ovmf
 }
 
 client_install_packages() {
@@ -487,6 +495,10 @@ client_assert_install() {
         die "otter-wifi is not executable in the target: this machine could not join a wireless network"
     in_target_sh 'test -x /usr/bin/gh' ||
         die "gh is not executable in the target: a fresh machine could not push or open a pull request"
+    in_target_sh "id -nG $(printf %q "$ADMIN_USER") | grep -qw kvm" ||
+        die "the admin is not in the kvm group: /dev/kvm would need sudo for every VM test"
+    in_target_sh 'test -x /usr/bin/qemu-system-x86_64' ||
+        die "qemu-system-x86_64 is not in the target: this client could not boot the ISO it came from"
     [[ -f $TARGET/etc/ssh/ssh_config.d/50-otter.conf ]] ||
         die "the target has no /etc/ssh/ssh_config.d/50-otter.conf: ssh would not be bounded"
     grep -q '^Include /etc/ssh/ssh_config.d/\*.conf' "$TARGET/etc/ssh/ssh_config" ||
