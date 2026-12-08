@@ -605,5 +605,51 @@ expect_rc "network: a profile pinning live permissions fails the install" 1 $?
 expect_in "network: and names the reason" "pins permissions=" "$(cat "$tmp/out")"
 rm -rf "$TARGET/etc/NetworkManager"
 
+# --- the takeover phase gate (otter#100) ------------------------------------
+#
+# --takeover may take the console from another installer, and it may kill it
+# when that one is blocked at a question. It must never do that during a phase
+# that writes a disk, so the gate is checked against every phase name there is.
+for phase in partition base packages configure bootloader; do
+    ( phase_is_work "$phase" )
+    expect_rc "takeover: never takes the console during '$phase'" 0 $?
+done
+for phase in '' done summary; do
+    ( phase_is_work "$phase" )
+    expect_rc "takeover: a question or a finished run ('${phase:-no marker}') is not a work phase" 1 $?
+done
+
+# Why the escalation exists, proven rather than assumed: a holder that does not
+# die of SIGTERM keeps the lock, so the polite ask alone can never release it,
+# and only SIGKILL does. (In the guest the holder is a shell blocked in the
+# `read` of its own question; that a live bash may or may not deliver TERM there
+# is exactly why the escalation cannot rely on it.)
+(
+    exec 9>"$tmp/takeover.lock"
+    flock -n 9 || exit 0
+    trap '' TERM
+    while :; do sleep 0.2; done
+) &
+holder=$!
+sleep 0.4
+kill -TERM "$holder" 2>/dev/null || true
+sleep 0.5
+if kill -0 "$holder" 2>/dev/null; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1))
+    printf 'FAIL takeover: SIGTERM ended the lock holder; the escalation premise is wrong\n'
+fi
+kill -KILL "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+# The holder's own child (the sleep in its loop) inherits the descriptor, so the
+# lock is only free once that child is gone too.
+sleep 1
+if flock -n "$tmp/takeover.lock" /bin/true 2>/dev/null; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1))
+    printf 'FAIL takeover: the lock was not released after SIGKILL\n'
+fi
 printf '\n%s: %d passed, %d failed\n' "$(basename "$0")" "$pass" "$fail"
 (( fail == 0 ))

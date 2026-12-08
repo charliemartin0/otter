@@ -184,12 +184,10 @@ acquire_lock() {
         exit 1
     fi
 
-    case $phase in
-        partition* | base* | packages* | configure* | bootloader*)
-            die "refusing to take over: the other installer (pid ${other:-?}) is already in phase $phase.
+    if phase_is_work "$phase"; then
+        die "refusing to take over: the other installer (pid ${other:-?}) is already in phase $phase.
     Do not interrupt it. If it has really hung, reboot the live ISO."
-            ;;
-    esac
+    fi
 
     local i
     if [[ -z $other ]]; then
@@ -209,6 +207,25 @@ acquire_lock() {
         if flock -n 9; then
             printf '%s\n' "$$" >"$PIDFILE"
             say "took over from pid $other on ${other_tty:-another console}"
+            return 0
+        fi
+        sleep 0.1
+    done
+
+    # SIGTERM reaches a shell only when the builtin it is blocked in returns, and
+    # a question is a `read`: an installer sitting at one cannot be asked to
+    # leave politely, so it keeps the lock and --takeover gives up. Escalating is
+    # safe here and only here - the phase gate above proved no disk is being
+    # written. Without it a serial-only console cannot install at all: the live
+    # image starts the installer on tty1, ttyS0 cannot reach tty1, and
+    # --takeover is the documented way to move the install (otter#100).
+    say "the installer on ${other_tty:-another console} is at a question, which cannot be"
+    say "interrupted politely, and it holds the install lock. Taking the console from it."
+    kill -KILL "$other" 2>/dev/null || true
+    for i in $(seq 1 50); do
+        if flock -n 9; then
+            printf '%s\n' "$$" >"$PIDFILE"
+            say "took over from pid $other on ${other_tty:-another console} (it was at a question)"
             return 0
         fi
         sleep 0.1
