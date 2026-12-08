@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 
 from . import identity, installer
 
@@ -331,8 +332,17 @@ def step_pair(ctx, step):
     vm = ctx.vm(step["vm"])
     guest = ctx.session(vm)
     serial = guest.serial
-    paired = guest.run("sudo -n test -f /var/lib/otter/kits/kit-1/dock/credential.json && echo already-paired", timeout=60)
-    if "already-paired" in paired.output:
+    # The console echoes the line it is sent, so a marker written literally in
+    # the command matches its own echo and a fresh disk reads as cached. The
+    # marker is built from a shell variable: the transcript holds the variable
+    # name, only the shell's own output holds the value.
+    mark = uuid.uuid4().hex[:8]
+    paired = guest.run(
+        f"OTTER_CACHED_MARK={mark}; "
+        "sudo -n test -f /var/lib/otter/kits/kit-1/dock/credential.json "
+        '&& echo "OTTER-CACHED-$OTTER_CACHED_MARK"',
+        timeout=60)
+    if f"OTTER-CACHED-{mark}" in paired.output:
         ctx.state[f"paired:{vm.ident}"] = True
         return "already paired (cached disk)"
     timeout = float(step.get("timeout", os.environ.get("PAIR_TIMEOUT", "900")))
