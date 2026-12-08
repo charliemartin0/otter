@@ -470,6 +470,8 @@ Otter client - role: client, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   servers   otter-client find          (members carrying $(role_tag server))
   connect   otter-client ssh [name]    bounded; /etc/ssh/ssh_config.d/50-otter.conf
   apps      sudo otter-apps        (browsers, chat clients, the Capy app)
+  wifi      nmcli device wifi list   (or the network applet in the panel)
+  bluetooth sudo bluetoothctl        (pair from a console; no panel applet yet)
   updates   sudo otter-update apply
   health    otter-client doctor
   config    /etc/otter/host.conf
