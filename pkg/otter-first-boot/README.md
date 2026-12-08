@@ -6,19 +6,27 @@ What an installed Otter server does the first time it boots, at the console:
    a fresh code if the first one expires, and one line at the end that says what
    the machine is (`paired as otter-1 (device_…) · kit running · reachable at
    otter-1.ts.net`).
-2. **apps** — `otter-apps install --bundle essentials --yes`, the picker's
+2. **github** — the kit's GitHub token, read with the echo off and stored
+   through `otter-secret set github-token`, then proved inside the kit with
+   `otter-holt token --prove` (`gh auth status` and a `git ls-remote` of a
+   private repository). A token that cannot clone a private repository is
+   removed again. A device thread's workspace is a clone, so without it a
+   paired server cannot run one (#80).
+3. **apps** — `otter-apps install --bundle essentials --yes`, the picker's
    non-interactive path. `otter-apps` is a separate package; the step skips
    cleanly when it is not installed.
 
-Neither step is required to finish booting. A person who skips pairing, or whose
-approval never lands, gets a healthy machine: `holt.service` parks at
+None of the steps is required to finish booting. A person who skips pairing, or
+whose approval never lands, gets a healthy machine: `holt.service` parks at
 `pairing-needed`, `/etc/motd` and `systemctl status holt` both name the command,
-and both steps can be run again at any time.
+and every step can be run again at any time.
 
 ```
 sudo otter-pair                     pair, or re-pair after a revoke
 sudo otter-pair --status            is this machine paired, and how does it look
-sudo otter-first-boot --redo        offer both steps again
+sudo otter-secret set github-token  store the kit's token (hidden prompt, verified)
+sudo otter-first-boot --redo        offer all three steps again
+sudo otter-first-boot --step github just the GitHub token
 sudo otter-first-boot --step apps   just the picker
 ```
 
@@ -65,15 +73,24 @@ directory belongs to `otter-agent`, and `otter-holt pair-run` drops to it.
 
 ## otter-first-boot
 
-The wizard. It runs the two steps in order and stamps each one it finishes:
+The wizard. It runs the three steps in order and stamps each one it finishes:
 
 | path | meaning |
 | --- | --- |
 | `/var/lib/otter/first-boot/steps/pairing` | this kit was paired |
 | `/var/lib/otter/first-boot/steps/pairing.skipped` | a person said no |
+| `/var/lib/otter/first-boot/steps/github` | the kit has a token (or could not be proved yet, with no kit running) |
+| `/var/lib/otter/first-boot/steps/github.skipped` | a person said no, or `--yes` had no token to give |
 | `/var/lib/otter/first-boot/steps/apps` | the picker was offered |
 | `/var/lib/otter/first-boot/steps/apps.skipped` | a person said no |
 | `/var/lib/otter/first-boot/done` | nothing left to offer; the console units stop starting |
+
+The GitHub step is skipped rather than answered by `--yes`: a token has no
+default, and inventing one would be a credential nobody chose. Interactive, it
+prompts with the echo off; Enter and `skip` both leave nothing stored and print
+`sudo otter-secret set github-token`, and a stored token is never asked for
+again (the step reads `otter-holt token --state` first). `--redo` re-opens it,
+where Enter keeps the stored token.
 
 A second boot therefore neither re-pairs nor re-offers the picker. A *failed*
 pairing is deliberately not stamped and does not write `done`: the machine boots
@@ -141,11 +158,12 @@ default 90 s would kill the wizard in the middle of that.
 
 ## Testing
 
-`tests/run.sh` runs the whole program against stub `otter-holt`, `systemctl`,
-`tailscale`, `otter-apps` and `otter-pair` commands and canned dock transcripts:
-the parse, the QR and the text block, a fresh code after an expiry, the
-confirmation keystroke, a refusal, an already-paired machine doing nothing, and
-the wizard's stamps and order. `makepkg`'s `check()` runs it, so a transcript the
+`tests/run.sh` runs the whole program against stub `otter-holt`, `otter-secret`,
+`systemctl`, `tailscale`, `otter-apps` and `otter-pair` commands and canned dock
+transcripts: the parse, the QR and the text block, a fresh code after an expiry,
+the confirmation keystroke, a refusal, an already-paired machine doing nothing,
+the GitHub step (stored through `otter-secret`, proved inside the kit, removed
+when the proof fails, never printed), and the wizard's stamps and order. `makepkg`'s `check()` runs it, so a transcript the
 parser cannot read fails the ISO build.
 
 What that cannot prove is a real approval: that needs a person and the Capy app,

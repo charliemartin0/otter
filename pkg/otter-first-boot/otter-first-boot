@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # otter-first-boot - what an installed Otter server does the first time it boots.
 #
-# Two steps, in this order, on the console:
+# Three steps, in this order, on the console:
 #
 #   pairing   otter-pair: the QR, the link and the code, retried with a fresh
 #             code, approved by a person in the Capy app
+#   github    the kit's GitHub token, read with the echo off, stored through
+#             otter-secret (which verifies it before replacing anything), and
+#             then proved inside the kit: gh auth status, and a git ls-remote
+#             of a private repository. A token that cannot do that is removed
+#             again - a device thread's workspace is a clone (#80)
 #   apps      otter-apps install --bundle essentials --yes: the picker's
 #             non-interactive path (the picker itself is another package)
 #
@@ -56,15 +61,17 @@ die() {
 
 usage() {
     cat <<EOF
-usage: $prog [--yes] [--redo] [--step pair|apps] [--console TTY]
+usage: $prog [--yes] [--redo] [--step pair|github|apps] [--console TTY]
 
-The first boot of an installed Otter server: pair this machine with Capy, then
-install the essentials from the app picker. Run it again at any time; it skips
-what is already done.
+The first boot of an installed Otter server: pair this machine with Capy, give
+its kit the GitHub token that clones repositories, then install the essentials
+from the app picker. Run it again at any time; it skips what is already done.
 
-  --yes            answer every question with its default (for automation)
+  --yes            answer every question with its default (for automation; the
+                   GitHub token has no default, so this skips that step)
   --redo           offer the steps again even when they are stamped done
   --step pair      run only the pairing step
+  --step github    run only the GitHub token step
   --step apps      run only the app picker step
   --console TTY    what a console unit runs: exit quietly when another console
                    is already running the wizard, or when there is nothing left
@@ -181,7 +188,214 @@ step_pair() {
 }
 
 # ---------------------------------------------------------------------------
-# Step 2: the app picker
+# Step 2: the kit's GitHub token
+#
+# A device thread's workspace is a clone, so a kit with no token cannot run one
+# (#80). The token goes through otter-secret, which checks it against
+# github.com before it replaces anything, writes it 0600 for the agent user,
+# and restarts the kit so the running container sees it. Then this proves it
+# the way the failure happened - otter-holt token --prove runs gh auth status
+# and a git ls-remote of a private repository inside the kit - and a token that
+# cannot do that is removed again rather than kept: a person should meet the
+# problem here, not at their first thread.
+
+github_token_present() {
+    local state=
+    command -v otter-holt >/dev/null 2>&1 || return 1
+    state=$(otter-holt token --state 2>/dev/null) || state=
+    [[ $(sed -n 's/^stored=//p' <<<"$state") == present ]]
+}
+
+# Take back a token this step just stored. Removing the file is not enough on
+# its own: the running kit's gh copy is only rewritten at container start, so the
+# kit is restarted to stop it using a token that is known not to work.
+github_discard_token() {
+    otter-holt token --remove >/dev/null 2>&1 || true
+    if systemctl is-active holt.service >/dev/null 2>&1; then
+        systemctl restart holt.service >/dev/null 2>&1 || true
+    fi
+}
+
+github_skipped_note() {
+    say ""
+    info "github: skipped. Threads on this machine cannot clone a private"
+    info "repository until a token is stored. Store one at any time with:"
+    info ""
+    info "    sudo otter-secret set github-token"
+    info ""
+}
+
+step_github() {
+    local stored=no had=no token= value= rc=0 proof= line=
+
+    if ! command -v otter-holt >/dev/null 2>&1; then
+        info "github: otter-holt is not installed on this machine, so there is no kit to give a token"
+        stamp github
+        return 0
+    fi
+    if github_token_present; then stored=yes; fi
+
+    if [[ $stored == yes ]] && ((!redo)); then
+        info "github: this kit already has a token (sudo otter-secret list shows it, never the value)"
+        stamp github
+        rm -f -- "$steps/github.skipped"
+        return 0
+    fi
+    if ((!redo)); then
+        if step_done github; then
+            info "github: done"
+            return 0
+        fi
+        if step_skipped github; then
+            info "github: skipped earlier - run 'sudo otter-secret set github-token' when you are ready"
+            return 0
+        fi
+    fi
+
+    if ! command -v otter-secret >/dev/null 2>&1; then
+        warn "otter-secret is not installed, so this machine cannot store the token safely."
+        warn "It is part of the server role: 'sudo pacman -Syu otter-secret', then"
+        warn "'sudo otter-first-boot --redo'."
+        stamp_skipped github
+        failed=1
+        return 1
+    fi
+
+    say ""
+    say "  ${B}GitHub access${N}"
+    say ""
+    say "  Agents on this machine clone repositories from the kit, and this is"
+    say "  the token they clone with. A fine-grained token with 'contents: read'"
+    say "  on those repositories is enough; it is written 0600 for the kit and"
+    say "  nowhere else."
+    say ""
+
+    if ((yes)); then
+        stamp_skipped github
+        github_skipped_note
+        return 0
+    fi
+
+    if [[ $stored == yes ]]; then
+        say "  A token is already stored. Paste a new one to replace it, or press"
+        say "  Enter to keep the stored one."
+        printf '  GitHub token (input is not echoed; Enter keeps the stored one): ' >&2
+    else
+        printf '  GitHub token (input is not echoed; Enter or "skip" leaves it for later): ' >&2
+    fi
+    token=
+    # -s keeps the value off the screen; stdin rather than /dev/tty for the same
+    # reason the other prompts use it - the console units give this process the
+    # tty as its stdin.
+    IFS= read -rsr token || token=
+    printf '\n' >&2
+    token=${token%$'\r'}
+
+    case $token in
+        '')
+            if [[ $stored == yes ]]; then
+                info "github: the stored token is kept"
+                stamp github
+                return 0
+            fi
+            stamp_skipped github
+            github_skipped_note
+            return 0
+            ;;
+        [Ss] | [Ss][Kk][Ii][Pp])
+            token=
+            stamp_skipped github
+            github_skipped_note
+            return 0
+            ;;
+    esac
+
+    value=$token
+    token=
+    if github_token_present; then had=yes; fi
+
+    # The value travels on stdin and only on stdin: never an argument, never a
+    # variable anything else can see, never a line in this program's output.
+    set +e
+    printf '%s\n' "$value" | otter-secret set github-token
+    rc=$?
+    value=
+    set -e
+
+    if ((rc != 0)); then
+        # otter-secret refuses a token github.com rejects before writing it; if
+        # it failed after writing, take it back out rather than leave the kit
+        # holding one that is known not to work.
+        if [[ $had == no ]] && github_token_present; then
+            github_discard_token
+        fi
+        failed=1
+        say ""
+        warn "github: the token was not accepted, and nothing is stored."
+        warn "Mint a fresh fine-grained token with 'contents: read' on the repositories"
+        warn "your agents clone, and try again:"
+        warn ""
+        warn "    sudo otter-secret set github-token"
+        warn ""
+        return 1
+    fi
+
+    set +e
+    proof=$(otter-holt token --prove 2>&1)
+    rc=$?
+    set -e
+
+    if ! grep -q '^prove=' <<<"$proof"; then
+        # An otter-holt older than this step: the token is stored and
+        # github.com accepted it, and the in-kit proof waits for an upgrade.
+        warn "github: this otter-holt cannot prove the token inside the kit."
+        warn "Run 'sudo pacman -Syu otter-holt', then 'sudo otter-holt token --prove'."
+        stamp github
+        return 0
+    fi
+
+    say ""
+    while IFS= read -r line; do
+        [[ $line == prove=* ]] && continue
+        [[ -n $line ]] && say "$line"
+    done <<<"$proof"
+    say ""
+
+    if ((rc == 0)); then
+        info "github: verified inside the kit - agents clone with this token"
+        stamp github
+        rm -f -- "$steps/github.skipped"
+        return 0
+    fi
+    if ((rc == 3)); then
+        # The kit is not running (pairing was skipped or has not landed yet),
+        # so there is nothing to prove it with. The token is stored and already
+        # checks out against github.com; 'otter-holt token --prove' is the
+        # proof once the kit runs.
+        info "github: the kit is not running, so it could not be proved inside it"
+        info "the token is stored; after 'sudo otter-pair': sudo otter-holt token --prove"
+        stamp github
+        return 0
+    fi
+
+    # A token that gh accepts but that cannot read a private repository is the
+    # exact failure this step exists to prevent, so it does not stay stored.
+    github_discard_token
+    if [[ $had == no ]]; then
+        warn "github: that token cannot clone a private repository, so it was not kept. Nothing is stored."
+    else
+        warn "github: that token cannot clone a private repository. It replaced the stored one and was removed."
+    fi
+    warn "Mint one with 'contents: read' on the repositories your agents clone, then:"
+    warn ""
+    warn "    sudo otter-secret set github-token"
+    warn ""
+    failed=1
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Step 3: the app picker
 
 step_apps() {
     if step_done apps && ((!redo)); then
@@ -240,8 +454,9 @@ banner() {
     say ""
     say "${B}Otter first boot${N} - $(host_name)"
     say ""
-    say "  Two things left: pair this machine with Capy, then choose its apps."
-    say "  Both can be done later; this machine boots and answers ssh either way."
+    say "  Three things left: pair this machine with Capy, give its kit the"
+    say "  GitHub token agents clone with, then choose its apps. All three can be"
+    say "  done later; this machine boots and answers ssh either way."
 }
 
 next_steps() {
@@ -257,6 +472,11 @@ next_steps() {
     else
         info "not paired yet: sudo otter-pair"
     fi
+    if github_token_present; then
+        info "github:  token stored for the kit (sudo otter-holt token --prove re-checks it)"
+    else
+        info "github:  sudo otter-secret set github-token"
+    fi
     info "health:  sudo systemctl status holt"
     info "apps:    sudo otter-apps        (change what the picker installed)"
     info "clients: sudo otter-raft add-client"
@@ -270,6 +490,7 @@ next_steps() {
 settle() {
     local open=0
     if ! step_done pairing && ! step_skipped pairing; then open=1; fi
+    if ! step_done github && ! step_skipped github; then open=1; fi
     if ! step_done apps && ! step_skipped apps; then open=1; fi
     if ((open)); then
         return 0
@@ -282,9 +503,11 @@ wizard() {
     banner
     case $only in
         pair) step_pair ;;
+        github) step_github ;;
         apps) step_apps ;;
         *)
             step_pair || true
+            step_github || true
             step_apps || true
             ;;
     esac
@@ -347,7 +570,7 @@ main() {
             --yes | -y) yes=1 ;;
             --redo) redo=1 ;;
             --step)
-                [[ $# -ge 2 ]] || die "--step needs pair or apps"
+                [[ $# -ge 2 ]] || die "--step needs pair, github or apps"
                 only=$2
                 shift
                 ;;
@@ -364,8 +587,8 @@ main() {
         shift
     done
     case $only in
-        '' | pair | apps) ;;
-        *) die "--step must be pair or apps, not '$only'" ;;
+        '' | pair | github | apps) ;;
+        *) die "--step must be pair, github or apps, not '$only'" ;;
     esac
 
     # tests/run.sh drives this as a plain user against stubs; the commands it

@@ -378,7 +378,7 @@ server_enable_holt() {
     [[ -L $TARGET/etc/systemd/system/getty.target.wants/otter-first-boot.service ]] ||
         die "otter-first-boot.service is not enabled: nothing would offer pairing at the first boot"
     info "holt.service enabled (it starts at boot and parks itself until the kit is paired)"
-    info "otter-first-boot enabled: the first boot pairs at the console, then offers the apps"
+    info "otter-first-boot enabled: the first boot pairs at the console, gives the kit its GitHub token, then offers the apps"
 }
 
 # Step 6 is no longer the installer's.
@@ -389,7 +389,8 @@ server_enable_holt() {
 # console back afterwards - that run had to pair by hand. The installed machine
 # now pairs at its first boot, where the network is up, the machine already
 # boots, and a failed approval costs nothing: otter-first-boot runs otter-pair
-# (QR, link and code, a fresh code on expiry, one success line) and then the app
+# (QR, link and code, a fresh code on expiry, one success line), asks for the
+# kit's GitHub token and proves it inside the kit, and then offers the app
 # picker. Nothing is offered here, and nothing here can fail.
 server_motd() {
     install -d -m 0755 "$TARGET/etc"
@@ -397,7 +398,8 @@ server_motd() {
 Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
 
   pairing   sudo otter-pair        (the kit is parked at pairing-needed until then)
-  wizard    sudo otter-first-boot --redo   (pairing, then the app picker)
+  github    sudo otter-secret set github-token   (the token the kit's agents clone with)
+  wizard    sudo otter-first-boot --redo   (pairing, the GitHub token, then the app picker)
   tailnet   sudo tailscale up --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE") --ssh
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   secrets   sudo otter-secret list         (what this machine stores; never a value)

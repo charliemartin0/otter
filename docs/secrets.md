@@ -18,6 +18,13 @@ holds the kit's token, `otter-raft` holds the raft's credentials - so this tool
 reaches that behaviour instead of keeping a second copy of it. `otter-holt token`
 and `otter-raft rotate-credentials` keep working and write the same files.
 
+The first boot asks for the kit's `github-token` itself (`docs/first-boot.md`):
+it stores the value through `otter-secret set github-token` and then proves it
+inside the kit with `otter-holt token --prove` - `gh auth status` and a
+`git ls-remote` of a private repository. A token that fails that proof is
+removed again, because a token `gh` accepts and a clone does not is exactly the
+failure (#80) the step exists to prevent.
+
 ## The rule
 
 A credential's **value** only ever travels one way: **stdin**.
@@ -70,7 +77,14 @@ both verify before they replace:
   first, from a `0600` curl config so it never reaches curl's argv. A `401`
   means the token is expired, revoked or mistyped: **nothing is changed**. A
   rate limit or an unreachable github.com is a warning, not a refusal - the
-  kit's own check after the restart decides, and says so.
+  kit's own check after the restart decides, and says so. That check is
+  `gh auth status`, which a fine-grained token can pass while still not being
+  scoped to the repository an agent clones, so `otter-holt token --prove` adds
+  the missing half: it clones (`git ls-remote`) a private repository through
+  the kit's credential helper, inside the kit, and refuses the proof when that
+  repository is public (it would clone without a credential) or invisible to
+  the token. The repository is `--repo OWNER/REPO`, `OTTER_HOLT_PROBE_REPO` in
+  `/etc/otter/holt.conf`, or the first private one the token can see.
 - **`tailscale-oauth`**: `otter-raft` exchanges the new client for an access
   token with exactly the scopes and tag it will use, and refuses to replace the
   stored client if that fails.
@@ -171,6 +185,9 @@ rotation real, the guard on removal, and one list.
 | `could not reach github.com to check the value` | no route from the host | the value is stored; the kit's own check decides, and the rotation says whether it worked |
 | `STALE (restart)` in `list` | the kit is running with the gh copy it made at start | `sudo otter-secret rotate github-token`, which restarts the kit and checks |
 | `loaded=no-container` | no kit container is running (unpaired, stopped, or crashed) | `sudo otter-holt doctor`, `sudo otter-pair` |
+| `prove=denied` from `otter-holt token --prove` | the token is valid but cannot clone the repository it was proved against | mint a fine-grained token with `contents: read` on the repositories the agents work in, then `sudo otter-secret rotate github-token` |
+| `prove=public` | the repository named for the proof is public, so cloning it needs no credential | prove against a private one: `sudo otter-holt token --prove --repo OWNER/REPO`, or pin `OTTER_HOLT_PROBE_REPO` |
+| `prove=no-container` | the kit is not running, so there is nothing to prove the token inside | pair first (`sudo otter-pair`), then `sudo otter-holt token --prove` |
 | `the kit image predates the credentials seam` | the image was built before the token path existed | `sudo otter-holt rebuild && sudo systemctl restart holt` |
 | `refusing to remove it silently` | a running service needs it | re-run with `--force` if that is what you want |
 | `a consumer is recorded for …` | your own credential has a recorded consumer | remove with `--force`, or leave it |

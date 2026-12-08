@@ -2,8 +2,8 @@
 
 pkgname=otter-first-boot
 pkgver=0.1.0
-pkgrel=2
-pkgdesc='Otter first boot: pair this machine with Capy, then install the essentials'
+pkgrel=3
+pkgdesc='Otter first boot: pair this machine with Capy, give its kit a GitHub token, then install the essentials'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
 license=('custom')
@@ -12,15 +12,18 @@ license=('custom')
 # alone means typing 55 characters at a console. util-linux is `flock` and
 # `mkfifo`.
 #
-# otter-holt and otter-apps are optdepends, not depends. otter-holt owns the
-# container run otter-pair drives (uid mapping, kit state paths, image name),
-# and otter-apps is the picker step; both are installed by the installer on the
-# same machine and neither can be a build dependency, because scripts/build-repo.sh
-# builds packages in name order against the host's pacman, which has no [otter]
-# repo. Each command says in words what is missing instead.
+# otter-holt, otter-secret and otter-apps are optdepends, not depends.
+# otter-holt owns the container run otter-pair drives (uid mapping, kit state
+# paths, image name) and proves the GitHub token inside the kit; otter-secret is
+# the verified path that stores that token; otter-apps is the picker step. All
+# three are installed by the installer on the same machine and none can be a
+# build dependency, because scripts/build-repo.sh builds packages in name order
+# against the host's pacman, which has no [otter] repo. Each command says in
+# words what is missing instead.
 depends=('bash' 'jq' 'qrencode' 'util-linux')
 optdepends=(
     'otter-holt: the container run otter-pair drives (sudo otter-holt pair-run)'
+    'otter-secret: stores and verifies the kit GitHub token (sudo otter-secret set github-token)'
     'otter-apps: the app picker step (sudo otter-apps install --bundle essentials --yes)'
 )
 
@@ -29,9 +32,11 @@ optdepends=(
 
 # The wizard's UI is proven against stub commands in a temporary PATH: the
 # transcript parse, the QR and text block, a fresh code after an expiry, the
-# confirmation keystroke, a refusal, and the idempotence of both steps. The real
-# pairing is proven in a VM (reports/AGEN-S2.md); it needs a human approval in
-# the Capy app and cannot be a build step.
+# confirmation keystroke, a refusal, the GitHub token step (stored through
+# otter-secret, proved inside the kit, removed when the proof fails) and the
+# idempotence of all three steps. The real pairing is proven in a VM
+# (reports/AGEN-S2.md); it needs a human approval in the Capy app and cannot be
+# a build step.
 check() {
     cd "$startdir"
     bash tests/run.sh
