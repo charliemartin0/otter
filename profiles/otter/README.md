@@ -53,6 +53,18 @@ target is still a mount, writing into the target's own state directories. The
 installed machine owns the results and does not depend on the live environment
 having done it that way.
 
+**The live environment installs over a wired connection only.** It carries no
+device firmware of its own (no `linux-firmware-*` anywhere in
+`packages.x86_64`) and no Wi-Fi manager: systemd-networkd brings up a DHCP wired
+interface, and there is no NetworkManager and no `iwd`. A laptop with no
+ethernet port needs a USB dongle or a phone tether for the install itself; the
+*installed* client has its Wi-Fi firmware (otter#79). Making the live image
+usable over Wi-Fi takes a connection manager (`iwd` is 2 MiB) **and** the Wi-Fi
+firmware families (intel, atheros, broadcom, mediatek, realtek: about 254 MiB
+installed), so the ISO would grow from 567 MB to about 820 MB. That is a live
+stack decision this unit deliberately does not make; it is the second half of
+#79.
+
 ## The distro's own packages
 
 The distro's own packages are PKGBUILDs under `pkg/`, built with `makepkg` and
