@@ -1,18 +1,22 @@
 # shellcheck shell=bash
 # otter-installer: the install's plan and its phase bookkeeping.
 #
-# The plan and the list of finished phases live *on the target disk*, at
-# /.otter-install-state, not in the live environment: the live environment is
-# a tmpfs that a reboot erases, and the point of the file is that booting the
-# ISO again against the same disk can finish an interrupted install instead of
-# wiping it. It is also what stops a re-run from erasing a machine that already
-# boots.
+# The plan and the list of finished phases live *on the target root filesystem*,
+# at /.otter-install-state, not in the live environment: the live environment
+# is a tmpfs that a reboot erases, and the point of the file is that booting
+# the ISO again against the same target can finish an interrupted install
+# instead of wiping it. It is also what stops a re-run from erasing a machine
+# that already boots.
+#
+# Since #81 the file names the *partition* the install went into, not only a
+# disk: an alongside install is one partition among several on somebody else's
+# disk, and a resume must not depend on that disk still being the installer's.
 #
 # The file holds no secret. The admin password is in
 # /root/otter-initial-password on the target (0600), outside the state file.
 
 STATE_FILE_NAME=.otter-install-state
-STATE_VERSION=2
+STATE_VERSION=3
 
 # Ordered, and the order is the install: partition has to exist before base can
 # be pacstrapped into it, packages before their configuration, and the
@@ -80,12 +84,18 @@ phase_mark_done() {
 # Written whole rather than appended: a phase list that is rewritten from the
 # in-memory array cannot accumulate duplicates when a phase runs twice.
 state_save() {
-    local path tmp
+    local path tmp target=${ROOT_PART:-}
+    # A version 2-era caller names only the disk; the target it installed into
+    # was that disk's partition 2, which is what a reader should see.
+    [[ -z $target && -n ${DISK:-} ]] && target=$(part_path "$DISK" 2)
     path=$(state_path)
     tmp=$path.tmp
     {
         printf 'version=%s\n' "$STATE_VERSION"
+        printf 'target=%s\n' "$target"
+        printf 'target_mode=%s\n' "${TARGET_MODE:-disk}"
         printf 'disk=%s\n' "${DISK:-}"
+        printf 'esp=%s\n' "${ESP_PART:-}"
         printf 'firmware=%s\n' "${FW:-}"
         printf 'role=%s\n' "${ROLE:-}"
         printf 'hostname=%s\n' "${HOSTNAME:-}"
@@ -107,7 +117,10 @@ state_load() {
     path=$(state_path)
     # Cleared first: a caller that tried one disk and fell through to another
     # must not read the first disk's identity out of leftover globals.
+    ROOT_PART=
+    TARGET_MODE=disk
     DISK=
+    ESP_PART=
     FW=
     ROLE=
     HOSTNAME=
@@ -120,7 +133,10 @@ state_load() {
 
     while IFS='=' read -r key value; do
         case $key in
+            target) ROOT_PART=$value ;;
+            target_mode) TARGET_MODE=$value ;;
             disk) DISK=$value ;;
+            esp) ESP_PART=$value ;;
             firmware) FW=$value ;;
             role) ROLE=$value ;;
             hostname) HOSTNAME=$value ;;
@@ -131,6 +147,17 @@ state_load() {
         esac
     done <"$path"
 
+    # A version 2 file (written before an alongside install existed) names
+    # only the disk: it was the whole-disk layout, so that is what it is.
+    if [[ -z $ROOT_PART ]]; then
+        [[ -n $DISK ]] || return 1
+        ROOT_PART=$(part_path "$DISK" 2)
+        TARGET_MODE=disk
+    fi
+    case $TARGET_MODE in
+        disk | partition | space) ;;
+        *) TARGET_MODE=disk ;;
+    esac
     [[ -n $DISK && -n $FW && -n $ROLE && -n $HOSTNAME ]] || return 1
     STATE_LOADED=1
     return 0
