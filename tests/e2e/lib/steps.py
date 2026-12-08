@@ -357,8 +357,12 @@ def step_pair(ctx, step):
         ctx.state[f"paired:{vm.ident}"] = True
         return "already paired (cached disk)"
     timeout = float(step.get("timeout", os.environ.get("PAIR_TIMEOUT", "900")))
-    serial.note("pairing: a person approves the code in Capy; this console waits")
-    serial.send("sudo otter-holt pair")
+    serial.note("pairing: a person approves the code in Capy; --yes answers otter-pair's own [Y/n]")
+    # --yes answers otter-pair's local confirmation, not the Capy approval: no
+    # program on this machine can approve its own code. Answering the prompt by
+    # keystroke is what a previous run got wrong (the console tty has ICRNL off,
+    # so `y\r` never ended the read and a real approval sat unread).
+    serial.send("sudo otter-holt pair --yes")
     try:
         serial.expect(r"(?:" + r"\[sudo\] password for [^:]*: " + r")", 20)
         serial.send(ctx.password, secret=True)
@@ -381,48 +385,35 @@ def step_pair(ctx, step):
     if link:
         print(f">>> {link}", flush=True)
 
-    seen = ""
+    # Wait for an outcome, and announce any fresh code otter-pair draws when one
+    # expires - an approval is the one thing this harness cannot retry cheaply.
+    seen = {code}
+    code_rx = re.compile(rb"Code\s+(?:\x1b\[[0-9;]*m)*([A-Z0-9]{4}-[A-Z0-9]{4})")
+    outcome = re.compile(rb"paired as|already paired|Pairing declined|nothing was saved|"
+                         rb"codes expired|cannot be approved")
+    declared = re.compile(rb"Pairing declined|nothing was saved|codes expired|cannot be approved")
     deadline = time.time() + timeout
-    select = re.compile(rb"(?:\xe2\x97\x8b|\xe2\x97\x8f|\xe2\x9d\xaf)[^\n]{0,30}(?:Yes|No)")
-    # otter-pair asks `[Y/n]` on stdin once the approval lands; an earlier flow
-    # had dock ask with an inline select. Wait for whichever appears and answer
-    # that one, instead of waiting for the shape this harness remembers.
-    prompt = re.compile(rb"Accept it here and save the pairing\? \[Y/n\]: ")
-    already = re.compile(rb"This machine is already paired; nothing to do")
+    detail = b""
     while time.time() < deadline:
         serial._pump(1.0)
-        tail = serial.buf[-3000:]
-        if prompt.search(tail):
-            seen = "prompt"
+        for fresh in code_rx.findall(serial.buf[-4000:]):
+            fresh = fresh.decode()
+            if fresh not in seen:
+                seen.add(fresh)
+                ctx.run.note(f"PAIRING CODE {fresh} (a previous code expired)")
+                print(f"\n>>> NEW CODE {fresh} (the previous one expired)", flush=True)
+        found = outcome.search(serial.buf[-3000:])
+        if found:
+            detail = found.group(0)
             break
-        if select.search(tail):
-            seen = "select"
-            break
-        if already.search(tail):
-            seen = "already"
-            break
-    if not seen:
+    if not detail:
         vm.stop()
-        raise AssertionError(f"no approval and no pairing confirmation within {timeout:.0f}s; the VM was powered "
-                             f"off from {vm.pidfile.name}. The code was {code}.")
-    if seen == "already":
-        serial.note("otter-holt pair reports this machine is already paired; the credential is the proof below")
-    elif seen == "prompt":
-        serial.note("otter-pair asks [Y/n]: Yes is the default")
-        serial._write(b"y\r")
-    else:
-        serial.note("dock's inline select: move left to Yes, then Enter")
-        serial._write(b"\x1b[D")
-        time.sleep(1.5)
-        serial._write(b"\r")
-    serial.expect(r"Paired|paired|Connected|Pairing declined|Error|error", 240)
-    time.sleep(5)
-    serial.intr()
-    try:
-        serial.expect(r"\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+ [^\]]*\][$#] ", 120)
-    except TimeoutError:
+        raise AssertionError(f"no approval and no pairing outcome within {timeout:.0f}s; the VM was powered "
+                             f"off from {vm.pidfile.name}. The last code was {sorted(seen)[-1]}.")
+    if declared.search(detail):
         vm.stop()
-        raise AssertionError("paired, but dock held the console; the VM was powered off from its pidfile")
+        raise AssertionError(f"otter-pair gave up: {detail.decode(errors='replace')}")
+    serial.expect(SH, 120)
     check = guest.run(
         f"OTTER_CRED_MARK={mark}; "
         "sudo -n test -f /var/lib/otter/kits/kit-1/home/dock/credential.json "
