@@ -478,9 +478,12 @@ def step_github(ctx, step):
     if token[:12] in listing.output:
         raise AssertionError(f"{vm.ident}: otter-secret list printed a prefix of the token")
 
-    uid = guest.run("id -u otter-agent", timeout=60).output.strip()
-    if not uid.isdigit():
-        raise AssertionError(f"{vm.ident}: otter-agent has no uid: {uid!r}")
+    # The guest echoes the command it is sent, so the uid is the last line that
+    # is nothing but digits, not "the output".
+    raw = guest.run("id -u otter-agent", timeout=60).output
+    uid = next((line.strip() for line in reversed(raw.splitlines()) if line.strip().isdigit()), "")
+    if not uid:
+        raise AssertionError(f"{vm.ident}: otter-agent has no uid: {raw!r}")
     as_agent = f"sudo -n env XDG_RUNTIME_DIR=/run/user/{uid} runuser -u otter-agent --"
 
     gh = guest.run(f"{as_agent} podman exec kit gh auth status", timeout=180)
