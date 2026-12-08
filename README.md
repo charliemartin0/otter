@@ -71,3 +71,7 @@ otter-client ssh           # the client's path to the server, proven by the sess
 
 `docs/status.md` lists the checks, the exit codes (0 healthy, 1 something to fix,
 2 not installed as part of a raft) and the failures worth knowing about.
+
+## License
+
+GPL-3.0 — see [LICENSE](LICENSE).

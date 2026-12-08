@@ -52,7 +52,7 @@ which checks they could not read and exit `1`.
 | `tag` | `tag:raft-client (the record and the tailnet agree)` | as on the server |
 | `server` | `<server>.ts.net (online, tag:raft-server)` | the resolver: every member carrying the tag; a recorded preference (`otter-client prefer NAME`) picks one, otherwise the first online one, and several online members warn |
 | `path` | `tailscale: root@<server>.ts.net - reachable, tailscale ssh` | the resolver dials **exactly** what `otter-client ssh` would, including the preference (docs/multi-client.md) |
-| `identity` | `root from 100.110.81.59 (the server's SSH_CLIENT)` | the same round trip, read from the server's `SSH_CLIENT` |
+| `identity` | `root from 100.64.0.2 (the server's SSH_CLIENT)` | the same round trip, read from the server's `SSH_CLIENT` |
 | `package` | `otter-client 0.1.0-3 (current)` | installed version against the sync databases |
 
 ### Why the identity line exists
