@@ -163,8 +163,18 @@ the role expects, the installer says so and names the fix.
 ## Roles
 
 **client** — the `otter-client` package from `[otter]`, the desktop from
-`files/desktop.packages`, `/etc/otter/host.conf`, and the motd a person at the
-console reads. It checks that what it just installed is the thing that will
+`files/desktop.packages`, the device firmware from
+`files/client-firmware.packages` (`lib/firmware.sh`), `/etc/otter/host.conf`,
+and the motd a person at the console reads.
+
+The firmware step is the one a VM cannot justify: virtio needs no firmware, so
+every pre-#79 run passed while an installed client on real hardware had no
+Wi-Fi. `linux-firmware` is an *optional* dependency of the kernel on Arch, so
+the list has to name Arch's per-vendor splits explicitly; `assert_client_firmware`
+then resolves the target's own `iwlwifi` firmware names against
+`/usr/lib/firmware` (zstd-compressed, so `x.ucode.zst` counts) and checks the
+GPU and Wi-Fi families are on disk. `server_assert_no_firmware` is the other
+half: a server target that carries one of those packages fails the install. It checks that what it just installed is the thing that will
 boot: the CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf`
 exists, and the target's `/etc/ssh/ssh_config` actually includes
 `ssh_config.d` — the last one is what makes a plain `ssh <server>` bounded
@@ -253,13 +263,16 @@ host name its role default offers.
 
 `tests/run.sh` covers what can be wrong before a disk is touched: the
 firmware-to-layout decision, both loader entry formats (systemd-boot paths are
-relative to the ESP, GRUB's to the root filesystem), the generated password, the
-default host names, the state file/phases — including that marking a phase twice
-records it once and that the next phase after a partial run is the right one —
-and, since #81, which devices may be a target at all, the free-space rehearsal's
-additive check, and the rule that decides whether a shared ESP's `loader.conf`
-is ours to write. A whole machine is described by one stubbed `block_attrs` line
-per device, so all of it runs as an unprivileged user with no disks. It needs no root, no disk and no network, and `makepkg` runs it through
+relative to the ESP, GRUB's to the root filesystem), the client's firmware
+package list by name (a line lost there is a client with no Wi-Fi, and no VM run
+would notice), the generated password, the default host names, the state
+file/phases — including that marking a phase twice records it once and that the
+next phase after a partial run is the right one — and, since #81, which devices
+may be a target at all, the free-space rehearsal's additive check, and the rule
+that decides whether a shared ESP's `loader.conf` is ours to write. A whole
+machine is described by one stubbed `block_attrs` line per device, so all of it
+runs as an unprivileged user with no disks. It needs no root, no disk and no
+network, and `makepkg` runs it through
 `check()` on every build, so `scripts/build-repo.sh` (and the ISO job in CI)
 runs it.
 
