@@ -823,7 +823,7 @@ base_packages() {
         base linux-cachyos mkinitcpio e2fsprogs dosfstools \
         archlinux-keyring cachyos-keyring \
         systemd-sysvcompat sudo nano less openssh tailscale jq \
-        otter-release
+        otter-release otter-tailnet
     case $fw in
         uefi) printf 'efibootmgr\n' ;;
         bios) printf 'grub\n' ;;

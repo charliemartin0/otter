@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# otter-tailnet - the one program that talks to tailscaled.
+#
+# Nothing else in Otter runs `tailscale status`, `up`, `set` or `down`: the
+# graphical installer's tailnet panel, the first-boot wizard and the control
+# panel all render the five states this program reports, and act by calling its
+# verbs. That is the same rule as `otter-installer --describe`: a UI shows a
+# state it was given, it never paraphrases one.
+#
+#   otter-tailnet status   [--json]
+#   otter-tailnet up       [--authkey-file F] [--login-server URL] [--hostname N]
+#                          [--advertise-tags T] [--advertise-routes R]
+#                          [--accept-routes] [--ssh] [--timeout SECS] [--json]
+#   otter-tailnet down     [--json]
+#   otter-tailnet netcheck [--json]
+#
+# The five states of `status`:
+#
+#   absent      tailscale or tailscaled is not installed on this machine
+#   needs_login not on a tailnet: `reason` says why (logged_out, stopped,
+#               starting), and `auth_url` carries the login URL when tailscaled
+#               has one
+#   running     on a tailnet: node name, tailnet IP, tailnet name
+#   expired     the node's key expired; it needs a new login (or an auth key)
+#   error       tailscaled said something the person can act on; `message` is
+#               its own sentence
+#
+# `status` starts tailscaled when it is not running, because a fresh machine
+# has the unit enabled but not started, and a panel that only reports "absent"
+# because nobody started the daemon is a panel that lies.
+#
+# No subcommand ever puts a secret in argv: an auth key is passed to tailscale
+# as `--auth-key=file:<path>`, so tailscale itself reads the file and the key
+# never appears in this program's command line, its output or its logs.
+set -uo pipefail
+
+prog=otter-tailnet
+SOCKET=${OTTER_TAILNET_SOCKET:-/var/run/tailscale/tailscaled.sock}
+POLL=${OTTER_TAILNET_POLL:-1}
+JSON=0
+COMMAND=
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
+die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 2; }
+
+usage() {
+    cat <<'EOF'
+usage: otter-tailnet <status|up|down|netcheck> [options]
+
+  status   print the machine's tailnet state: absent, needs_login, running,
+           expired or error. Starts tailscaled when it is not running.
+  up       join a tailnet: prints the login URL to approve (as JSON events with
+           --json) and returns when the node is running or the attempt fails.
+  down     leave the tailnet, keeping the node's identity.
+  netcheck report the network's UDP and DERP reachability before anyone logs in.
+
+  --json                 machine-readable: one JSON document (status, down,
+                         netcheck) or one JSON event per line (up)
+  --socket PATH          tailscaled socket (default /var/run/tailscale/tailscaled.sock)
+  --authkey-file FILE    an auth key, read by tailscale itself (--auth-key=file:)
+  --login-server URL     a Headscale or other control server
+  --hostname NAME        the name this node takes on the tailnet
+  --advertise-tags TAGS  comma-separated tags (from the auth key's policy)
+  --advertise-routes R   comma-separated subnet routes to advertise
+  --accept-routes        accept routes advertised by other nodes
+  --ssh                  enable Tailscale SSH
+  --timeout SECS         how long `up` waits for an approval (default 900)
+EOF
+}
+
+# --- the daemon -------------------------------------------------------------
+
+have_tools() {
+    command -v tailscale >/dev/null 2>&1 &&
+        { command -v tailscaled >/dev/null 2>&1 || systemctl list-unit-files tailscaled.service >/dev/null 2>&1; }
+}
+
+ts() { tailscale --socket="$SOCKET" "$@"; }
+
+daemon_running() {
+    [[ -S $SOCKET ]] && return 0
+    systemctl is-active --quiet tailscaled 2>/dev/null
+}
+
+# daemon_ensure -> 0 when tailscaled answers, 1 when it could not be started.
+# A failure here is not an error of the person's: it is reported as the state
+# `error` with tailscaled's own words.
+daemon_ensure() {
+    daemon_running && return 0
+    systemctl start tailscaled >/dev/null 2>&1 || true
+    local i
+    for i in $(seq 1 100); do
+        daemon_running && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+# --- state ------------------------------------------------------------------
+
+# tailscale_status_json -> the daemon's own document, or nothing.
+tailscale_status_json() { ts status --json 2>/dev/null; }
+
+# classify <json> -> prints "state|reason|auth_url|node|ip|tailnet|dns|message"
+classify() {
+    local json=$1
+    printf '%s' "$json" | jq -r '
+        (.BackendState // "unknown") as $b
+        | (.Self.HostName // "") as $node
+        | (.Self.TailscaleIPs // []) as $ips
+        | (.CurrentTailnet.Name // .MagicDNSSuffix // "") as $tailnet
+        | (.Self.DNSName // "") as $dns
+        | (.AuthURL // "") as $auth
+        | (.Self.Expired // false) as $expired
+        | (.Self.KeyExpiry // "") as $expiry
+        | if $b == "Running" then
+              ["running", "", $auth, $node, ($ips[0] // ""), $tailnet, ($dns | rtrimstr(".")), ""]
+          elif $b == "NeedsLogin" then
+              (if ($expired == true) or ($expiry != "" and ($expiry | fromdateiso8601? // 9999999999) < now)
+               then ["expired", "key_expired", $auth, $node, "", $tailnet, ($dns | rtrimstr(".")), "this node'"'"'s key has expired"]
+               else ["needs_login", "logged_out", $auth, $node, "", $tailnet, ($dns | rtrimstr(".")), "not on a tailnet"]
+               end)
+          elif $b == "Stopped" then
+              ["needs_login", "stopped", $auth, $node, "", $tailnet, ($dns | rtrimstr(".")), "the tailnet connection is down"]
+          elif $b == "Starting" or $b == "NoState" then
+              ["needs_login", "starting", $auth, $node, "", $tailnet, ($dns | rtrimstr(".")), "tailscaled is starting"]
+          else
+              ["error", "", $auth, $node, "", $tailnet, ($dns | rtrimstr(".")),
+               ("tailscaled reports state " + $b)]
+          end
+        | map(tostring) | join("\u001f")'
+}
+
+state_fields() { IFS=$'\x1f' read -r F_STATE F_REASON F_URL F_NODE F_IP F_TAILNET F_DNS F_MESSAGE <<<"$1"; }
+
+print_state() {
+    local json=${1:-0}
+    if ((json)); then
+        jq -nc \
+            --arg state "$F_STATE" --arg reason "$F_REASON" --arg url "$F_URL" \
+            --arg node "$F_NODE" --arg ip "$F_IP" --arg tailnet "$F_TAILNET" \
+            --arg dns "$F_DNS" --arg message "$F_MESSAGE" \
+            '{state: $state}
+             + (if $reason == "" then {} else {reason: $reason} end)
+             + (if $url == "" then {} else {auth_url: $url} end)
+             + (if $node == "" then {} else {node: $node} end)
+             + (if $ip == "" then {} else {ip: $ip} end)
+             + (if $tailnet == "" then {} else {tailnet: $tailnet} end)
+             + (if $dns == "" then {} else {dns_name: $dns} end)
+             + (if $message == "" then {} else {message: $message} end)'
+        return
+    fi
+    case $F_STATE in
+        running) say "on the tailnet: ${F_NODE:-?} (${F_IP:-no address})${F_TAILNET:+ in $F_TAILNET}" ;;
+        needs_login)
+            case $F_REASON in
+                stopped) say "the tailnet connection is down; connect again to bring it back" ;;
+                starting) say "tailscaled is starting" ;;
+                *) say "not on a tailnet" ;;
+            esac
+            [[ -n $F_URL ]] && say "approve this machine at: $F_URL"
+            ;;
+        expired)
+            say "the node's key expired: press Connect to log in again, or join with a fresh auth key"
+            ;;
+        absent) say "$F_MESSAGE" ;;
+        error) say "$F_MESSAGE" ;;
+        *) say "${F_STATE}: ${F_MESSAGE}" ;;
+    esac
+}
+
+do_status() {
+    local json=$1 json_text classified
+    if ! have_tools; then
+        F_STATE=absent F_REASON= F_URL= F_NODE= F_IP= F_TAILNET= F_DNS=
+        F_MESSAGE="tailscale is not installed on this machine"
+        print_state "$json"
+        return 0
+    fi
+    if ! daemon_ensure; then
+        F_STATE=error F_REASON= F_URL= F_NODE= F_IP= F_TAILNET= F_DNS=
+        F_MESSAGE="tailscaled did not start: $(systemctl status tailscaled 2>&1 | tail -n 1)"
+        print_state "$json"
+        return 1
+    fi
+    json_text=$(tailscale_status_json)
+    if [[ -z $json_text ]]; then
+        F_STATE=error F_REASON= F_URL= F_NODE= F_IP= F_TAILNET= F_DNS=
+        F_MESSAGE="tailscaled did not answer on $SOCKET"
+        print_state "$json"
+        return 1
+    fi
+    classified=$(classify "$json_text")
+    state_fields "$classified"
+    print_state "$json"
+    [[ $F_STATE == error ]] && return 1
+    return 0
+}
+
+# --- verbs ------------------------------------------------------------------
+
+# netcheck: run it before anyone types, so a blocked UDP or an unreachable DERP
+# is reported before a login attempt, not after it fails.
+do_netcheck() {
+    local json=$1 out udp ipv4 ipv6 derp portmap
+    have_tools || { say "tailscale is not installed on this machine"; return 2; }
+    out=$(ts netcheck 2>&1) || true
+    udp=$(sed -n 's/^[[:space:]]*\* UDP: //p' <<<"$out" | head -n1)
+    ipv4=$(sed -n 's/^[[:space:]]*\* IPv4: //p' <<<"$out" | head -n1)
+    ipv6=$(sed -n 's/^[[:space:]]*\* IPv6: //p' <<<"$out" | head -n1)
+    derp=$(sed -n 's/^[[:space:]]*\* Nearest DERP: //p' <<<"$out" | head -n1)
+    portmap=$(sed -n 's/^[[:space:]]*\* PortMapping: //p' <<<"$out" | head -n1)
+    if [[ -z $udp ]]; then
+        # No report block: the probe itself failed (no network, or no control
+        # plane reachable). Say that, with the last line tailscale printed.
+        if ((json)); then
+            jq -nc --arg message "$(tail -n 1 <<<"$out")" '{ok: false, message: $message}'
+        else
+            say "the network check failed: $(tail -n 1 <<<"$out")"
+        fi
+        return 1
+    fi
+    if ((json)); then
+        jq -nc --arg udp "$udp" --arg ipv4 "$ipv4" --arg ipv6 "$ipv6" --arg derp "$derp" --arg portmap "$portmap" \
+            '{ok: true, udp: ($udp == "true"), ipv4: $ipv4, ipv6: $ipv6,
+              derp: (if $derp == "" then null else $derp end),
+              port_mapping: (if $portmap == "" then null else $portmap end)}'
+    else
+        say "UDP: ${udp:-unknown}"
+        [[ -n $ipv4 ]] && say "IPv4: $ipv4"
+        [[ -n $ipv6 ]] && say "IPv6: $ipv6"
+        [[ -n $derp ]] && say "nearest DERP: $derp"
+    fi
+    [[ $udp == true ]] && return 0
+    return 1
+}
+
+# up: start the login, hand out the URL, and wait for the node to be running.
+# Every event is one JSON line, so a GUI reads the URL the moment tailscaled
+# produces it instead of scraping a stream.
+do_up() {
+    local json=$1 timeout=${2:-900} authkey_file=${3:-} login_server=${4:-}
+    local hostname=${5:-} tags=${6:-} routes=${7:-} accept_routes=${8:-0} ssh=${9:-0}
+    local -a args=(up)
+    local deadline last_url='' log rc classified
+
+    have_tools || { emit_event error "tailscale is not installed on this machine"; return 2; }
+    daemon_ensure || { emit_event error "tailscaled did not start"; return 1; }
+
+    if [[ -n $authkey_file ]]; then
+        [[ -r $authkey_file ]] || { emit_event error "cannot read the auth key file $authkey_file"; return 2; }
+        # tailscale reads the file itself: the key is never in this argv.
+        args+=(--auth-key="file:$authkey_file")
+    fi
+    [[ -n $login_server ]] && args+=(--login-server="$login_server")
+    [[ -n $hostname ]] && args+=(--hostname="$hostname")
+    [[ -n $tags ]] && args+=(--advertise-tags="$tags")
+    [[ -n $routes ]] && args+=(--advertise-routes="$routes")
+    ((accept_routes)) && args+=(--accept-routes)
+    ((ssh)) && args+=(--ssh)
+
+    log=$(mktemp)
+    # shellcheck disable=SC2064
+    trap "rm -f '$log'" RETURN
+
+    ts "${args[@]}" >"$log" 2>&1 &
+    local child=$!
+    deadline=$(($(date +%s) + timeout))
+    while :; do
+        classified=$(classify "$(tailscale_status_json)" 2>/dev/null || true)
+        state_fields "${classified:-error|||||||tailscaled is not answering}"
+        case $F_STATE in
+            running)
+                emit_event state running
+                ((json)) || say "on the tailnet: ${F_NODE:-?} (${F_IP:-no address})${F_TAILNET:+ in $F_TAILNET}"
+                return 0
+                ;;
+            expired)
+                emit_event error "the node's key expired; join again with a fresh auth key"
+                return 1
+                ;;
+            needs_login)
+                if [[ -n $F_URL && $F_URL != "$last_url" ]]; then
+                    last_url=$F_URL
+                    emit_url "$F_URL"
+                    ((json)) || say "approve this machine at: $F_URL"
+                fi
+                ;;
+        esac
+        if ! kill -0 "$child" 2>/dev/null; then
+            wait "$child"
+            rc=$?
+            if ((rc != 0)); then
+                emit_event error "$(classify_up_failure "$log")"
+                ((json)) || say "the login failed: $(classify_up_failure "$log")"
+                return "$rc"
+            fi
+            # The child exited happily and the node is still not running: report
+            # the state we actually observed, not a success we did not see.
+            classified=$(classify "$(tailscale_status_json)" 2>/dev/null || true)
+            state_fields "${classified:-error|||||||tailscaled is not answering}"
+            [[ $F_STATE == running ]] || { emit_event error "tailscale exited without joining"; return 1; }
+        fi
+        (($(date +%s) >= deadline)) && {
+            kill "$child" 2>/dev/null || true
+            emit_event error "no approval within ${timeout}s; nothing was changed"
+            return 1
+        }
+        sleep "$POLL"
+    done
+}
+
+# The one sentence a person can act on, from tailscale's own words.
+classify_up_failure() {
+    local log=$1 text
+    text=$(tr '\n' ' ' <"$log" 2>/dev/null | cut -c1-400)
+    case $text in
+        *"ephemeral"* | *"invalid key"* | *"not valid"* | *"auth"*key* | *"401"* | *"unauthori"*)
+            printf 'the auth key was refused (invalid, expired or already used): %s' "$text" ;;
+        *"login-server"* | *"control plane"* | *"dial tcp"* | *"no such host"*)
+            printf 'the login server could not be reached: %s' "$text" ;;
+        *"Logged out"* | *"logged out"*)
+            printf 'the login was cancelled: %s' "$text" ;;
+        '') printf 'tailscale exited without saying why' ;;
+        *) printf '%s' "$text" ;;
+    esac
+}
+
+emit_event() {
+    local state=$1 message=${2:-}
+    if ((JSON)); then
+        case $state in
+            state) jq -nc --arg state "$F_STATE" --arg node "$F_NODE" --arg ip "$F_IP" \
+                        --arg tailnet "$F_TAILNET" \
+                        '{event: "state", state: $state}
+                         + (if $node == "" then {} else {node: $node} end)
+                         + (if $ip == "" then {} else {ip: $ip} end)
+                         + (if $tailnet == "" then {} else {tailnet: $tailnet} end)' ;;
+            error) jq -nc --arg message "$message" '{event: "error", message: $message}' ;;
+        esac
+        return
+    fi
+    [[ -n $message ]] && say "$message"
+}
+
+emit_url() {
+    local url=$1
+    if ((JSON)); then
+        jq -nc --arg url "$url" '{event: "auth_url", url: $url}'
+    fi
+}
+
+do_down() {
+    local json=$1
+    have_tools || { say "tailscale is not installed on this machine"; return 2; }
+    daemon_ensure || { say "tailscaled did not start"; return 1; }
+    ts down >/dev/null 2>&1 || true
+    do_status "$json"
+}
+
+# --- arguments --------------------------------------------------------------
+
+main() {
+    local timeout=900 authkey_file= login_server= hostname= tags= routes= accept_routes=0 ssh=0
+    while (($#)); do
+        case $1 in
+            status | up | down | netcheck) COMMAND=$1 ;;
+            --json) JSON=1 ;;
+            --socket)
+                shift
+                SOCKET=${1:-}
+                [[ -n $SOCKET ]] || die "--socket needs a path"
+                ;;
+            --authkey-file)
+                shift
+                authkey_file=${1:-}
+                [[ -n $authkey_file ]] || die "--authkey-file needs a path"
+                ;;
+            --login-server)
+                shift
+                login_server=${1:-}
+                [[ -n $login_server ]] || die "--login-server needs a URL"
+                ;;
+            --hostname)
+                shift
+                hostname=${1:-}
+                ;;
+            --advertise-tags)
+                shift
+                tags=${1:-}
+                ;;
+            --advertise-routes)
+                shift
+                routes=${1:-}
+                ;;
+            --accept-routes) accept_routes=1 ;;
+            --ssh) ssh=1 ;;
+            --timeout)
+                shift
+                timeout=${1:-}
+                [[ $timeout =~ ^[0-9]+$ ]] || die "--timeout needs seconds"
+                ;;
+            -h | --help) usage; exit 0 ;;
+            *) die "unknown argument '$1' (try --help)" ;;
+        esac
+        shift
+    done
+
+    case ${COMMAND:-} in
+        status) do_status "$JSON" ;;
+        up) do_up "$JSON" "$timeout" "$authkey_file" "$login_server" "$hostname" "$tags" "$routes" "$accept_routes" "$ssh" ;;
+        down) do_down "$JSON" ;;
+        netcheck) do_netcheck "$JSON" ;;
+        '')
+            usage
+            exit 2
+            ;;
+        *) die "unknown command '$COMMAND'" ;;
+    esac
+}
+
+main "$@"
