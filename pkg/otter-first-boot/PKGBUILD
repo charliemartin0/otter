@@ -26,7 +26,7 @@ optdepends=(
     'otter-wifi: joins Wi-Fi when the machine has no link at all, before pairing'
     'otter-holt: the container run otter-pair drives (sudo otter-holt pair-run)'
     'otter-secret: stores and verifies the kit GitHub token (sudo otter-secret set github-token)'
-    'otter-apps: the app picker step (sudo otter-apps install --bundle essentials --yes)'
+    'otter-apps: the app step (sudo otter-apps install --defaults --yes)'
 )
 
 # No backup=(): the wizard keeps its stamps under /var/lib/otter/first-boot and

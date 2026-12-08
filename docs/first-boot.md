@@ -172,15 +172,27 @@ Once a token is stored the step never asks again: it reads
 
 ```
   The essentials are a browser, the Capy app and Slack, installed from
-  the repositories, the AUR and Capy's releases. This takes a few minutes
-  and one failed item does not stop the rest. Choose other bundles later
-  by running 'sudo otter-apps'.
+  the repositories, the AUR and Capy's releases. The catalog is the list, so
+  this screen and the picker cannot disagree:
 
-  Install the essentials now? [Y/n]:
+  capy           Capy                       appimage: capy.ai/download/linux/x64/appimage
+  chromium       Chromium                   repo: chromium
+  firefox        Firefox                    repo: firefox
+  helium         Helium                     aur: helium-browser-bin, appimage: github.com/imputnet/...
+  protonvpn      Proton VPN                 repo: proton-vpn-gtk-app
+  slack          Slack                      aur: slack-desktop
+  zed            Zed                        repo: zed
+
+  This takes a few minutes, and one failed item does not stop the rest.
+  Change the set later with 'sudo otter-apps'.
+
+  Install them now? [Y/n]:
 ```
 
-This runs the picker's non-interactive line, `otter-apps install --bundle
-essentials --yes`; see [apps.md](apps.md) for the catalog and the sources. One
+The list above is `otter-apps defaults` - the catalog's own default set, printed
+from the catalog rather than copied into this program - and the step then runs
+`otter-apps install --defaults --yes`; see [apps.md](apps.md) for the catalog and
+the sources. One
 item failing does not stop the others: the wizard reports it, names the retry
 command, and points at `/var/log/otter/apps.log`.
 
@@ -231,7 +243,7 @@ sudo otter-pair --yes                 # answer the local confirmation automatica
 sudo otter-secret set github-token    # hidden prompt; verified before it replaces
 sudo otter-holt token --prove         # gh auth status + git ls-remote, inside the kit
 sudo otter-apps                       # the interactive picker, for other bundles
-sudo otter-apps install --bundle essentials --yes
+sudo otter-apps install --defaults --yes
 sudo otter-first-boot --redo
 ```
 

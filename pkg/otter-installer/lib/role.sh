@@ -259,6 +259,12 @@ join_if_scripted() {
 # The server role: steps 1-7 of pkg/otter-holt/README.md, in its order.
 
 server_install_holt() {
+    # git, ripgrep and fd are role packages, not catalog items: a kit clones
+    # repositories and an agent searches them, so the machine every role installs
+    # has them before anybody is asked what applications they want. Offered as a
+    # picker toggle they were an opt-in nobody opts into, and a `dev` entry that
+    # is really "the tools the product needs" belongs on this line.
+    #
     # otter-apps is here for the first-boot wizard's second step, not as a
     # role tool: the picker is what otter-first-boot calls once the kit is
     # paired, and a machine without it would have nothing to offer. It is not a
@@ -269,8 +275,8 @@ server_install_holt() {
     # rebuild, so the server role is exactly where it belongs.
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
-pacman -Q otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
+pacman -S --noconfirm --needed git ripgrep fd otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
+pacman -Q git ripgrep fd otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update
 EOF
     [[ -x $TARGET/usr/bin/otter-apps ]] ||
         die "otter-apps is not executable in the target: the first boot would have no picker to offer"
@@ -282,7 +288,7 @@ EOF
         die "otter-pair is not executable in the target: the machine would boot with no way to pair it"
     [[ -x $TARGET/usr/bin/otter-update ]] ||
         die "otter-update is not executable in the target: the machine could not check for or apply updates"
-    info "role packages: otter-holt, otter-raft, otter-secret, otter-first-boot, otter-apps and otter-update, from [otter]"
+    info "role packages: git, ripgrep, fd, otter-holt, otter-raft, otter-secret, otter-first-boot, otter-apps and otter-update"
 }
 
 # Step 4: build the kit image as the agent user, with the target's agent home
@@ -425,16 +431,21 @@ cleanup_live_mounts() {
 # machine's own tailnet name.
 
 client_install_packages() {
+    # git, ripgrep and fd are the same three the server role installs: a client
+    # that can clone a repository and search it is the client this product
+    # promises, and asking "do you want git?" at first boot is a question with one
+    # useful answer. The editor is a catalog item; these are not.
+    #
     # otter-apps is the picker the client's docs point a person at (and the same
     # catalog a server's first boot offers); otter-update is the maintenance
     # command both roles own. They are role tools, so they sit on the role's
     # package line rather than in the desktop session's package list.
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-client otter-apps otter-update otter-wifi
-pacman -Q otter-client otter-apps otter-update otter-wifi
+pacman -S --noconfirm --needed git ripgrep fd otter-client otter-apps otter-update otter-wifi
+pacman -Q git ripgrep fd otter-client otter-apps otter-update otter-wifi
 EOF
-    info "otter-client, otter-apps and otter-update installed into the target from [otter]"
+    info "git, ripgrep, fd, otter-client, otter-apps, otter-update and otter-wifi installed into the target"
 }
 
 # Discovery and the SSH bound are only real if the two programs they need

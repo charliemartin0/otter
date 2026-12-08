@@ -1,8 +1,11 @@
 # Chromium, for the second browser a person keeps for one site that insists on
-# it. Not selected by default: the picker offers a browser, it does not pick two.
+# it, and the engine the Capy app and Electron applications already carry. It is
+# on by default because this distribution's answer to "what does a client have"
+# is a fixed set (docs/apps.md), and Chromium is one of the three browsers in it.
 name = "chromium"
 title = "Chromium"
-summary = "The second browser, for the one site that insists on it."
-bundles = ["essentials"]
+summary = "The browser for the site that insists on it, from the repository."
+bundles = ["browsers"]
 sources = ["repo"]
 repo_packages = ["chromium"]
+default = true

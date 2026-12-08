@@ -12,7 +12,8 @@ What an installed Otter server does the first time it boots, at the console:
    private repository). A token that cannot clone a private repository is
    removed again. A device thread's workspace is a clone, so without it a
    paired server cannot run one (#80).
-3. **apps** — `otter-apps install --bundle essentials --yes`, the picker's
+3. **apps** — `otter-apps defaults` (the list, from the catalog), then
+   `otter-apps install --defaults --yes`, the picker's
    non-interactive path. `otter-apps` is a separate package; the step skips
    cleanly when it is not installed.
 

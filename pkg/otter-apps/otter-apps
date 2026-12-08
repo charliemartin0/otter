@@ -38,17 +38,21 @@ flatpak - so nobody has to remember which application needs which of them.
 
   (no command)  the picker: bundles first, then one toggle per item
   list          the catalog and what is installed, one line per item
-  install [ITEM...] [--bundle NAME]... [--yes]
-                install items and whole bundles in one pass. Already installed
-                items are skipped, so running it again changes nothing.
+  defaults      the items a client starts with (the catalog's default = true),
+                one line each: what the first boot offers, as data
+  install [ITEM...] [--bundle NAME]... [--defaults] [--yes]
+                install items, whole bundles or the default set in one pass.
+                Already installed items are skipped, so running it again
+                changes nothing.
   status        what is installed, what is pending, and the last failure
   version | help
 
 Examples:
-  sudo $prog                                     # the picker
-  sudo $prog install --bundle essentials --yes   # what a first-boot caller runs
-  sudo $prog install slack helium                # named items
-  $prog list
+  sudo $prog                                   # the picker
+  sudo $prog install --defaults --yes          # what a first-boot caller runs
+  sudo $prog install --bundle browsers --yes   # one group
+  sudo $prog install slack helium              # named items
+  $prog defaults
 
 One item failing does not stop the run: an AUR build that breaks is reported at
 the end with its reason, and everything else still installs. Every command's
@@ -104,7 +108,7 @@ cmd_list() {
     done
     say ""
     printf '  %d items in %s\n' "${#ITEMS[@]}" "$(catalog_summary)"
-    say "  $prog install --bundle essentials --yes   # install a whole bundle"
+    say "  $prog install --defaults --yes   # the set a client starts with"
 }
 
 cmd_status() {
@@ -185,9 +189,21 @@ cmd_status() {
     return 0
 }
 
+# cmd_defaults: the first-boot wizard's list, printed from the catalog rather
+# than written again in the wizard. A second list in a second program is how a
+# prune leaves a welcome screen describing applications the machine no longer
+# ships.
+cmd_defaults() {
+    local item
+    for item in "${ITEMS[@]}"; do
+        [[ ${ITEM_DEFAULT[$item]} == yes ]] || continue
+        printf '  %-14s %-26s %s\n' "$item" "$(item_title "$item")" "$(item_source_label "$item")"
+    done
+}
+
 cmd_install() {
     local arg item
-    local yes=0
+    local yes=0 defaults=0
     local -a bundles=() items=() queue=()
     local -A want=()
 
@@ -207,6 +223,7 @@ cmd_install() {
                 bundles+=("$arg")
                 shift
                 ;;
+            --defaults) defaults=1; shift ;;
             --yes | -y) yes=1; shift ;;
             -h | --help) usage; exit 0 ;;
             -*) die "install: unknown option '$1' (try --help)" ;;
@@ -218,11 +235,11 @@ cmd_install() {
     done
 
     validate_items "${items[@]}"
-    ((${#items[@]} + ${#bundles[@]})) ||
-        die "install: name an item or a bundle (try: $prog install --bundle essentials --yes)"
+    ((${#items[@]} + ${#bundles[@]} + defaults)) ||
+        die "install: name an item, a bundle or --defaults (try: $prog install --defaults --yes)"
 
     # One queue in catalog order, so the same arguments install in the same
-    # order twice, and `--bundle essentials slack` installs slack once.
+    # order twice, and `--bundle browsers slack` installs slack once.
     for arg in "${bundles[@]}"; do
         while IFS= read -r item; do
             [[ -n $item ]] && want[$item]=1
@@ -231,6 +248,11 @@ cmd_install() {
     for arg in "${items[@]}"; do
         want[$arg]=1
     done
+    if ((defaults)); then
+        for item in "${ITEMS[@]}"; do
+            if [[ ${ITEM_DEFAULT[$item]} == yes ]]; then want[$item]=1; fi
+        done
+    fi
     for item in "${ITEMS[@]}"; do
         [[ -n ${want[$item]:-} ]] && queue+=("$item")
     done
@@ -263,7 +285,7 @@ cmd_picker() {
     local -a queue=()
 
     [[ -t 0 ]] ||
-        die "the picker needs a terminal; non-interactively use: $prog install --bundle essentials --yes"
+        die "the picker needs a terminal; non-interactively use: $prog install --defaults --yes"
     require_root picker
     acquire_lock
 
@@ -299,6 +321,7 @@ main() {
     case $cmd in
         pick | picker | '') catalog_load; cmd_picker "$@" ;;
         list | ls) catalog_load; cmd_list "$@" ;;
+        defaults) catalog_load; cmd_defaults "$@" ;;
         status) catalog_load; cmd_status "$@" ;;
         install) catalog_load; cmd_install "$@" ;;
         version | --version) printf '%s %s\n' "$prog" "$version" ;;

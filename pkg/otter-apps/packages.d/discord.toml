@@ -1,9 +1,0 @@
-# Discord is not packaged for Arch; Flathub is the maintained desktop build and
-# its sandbox is what Discord's own updater expects. The picker adds the flathub
-# remote if this machine has never had one.
-name = "discord"
-title = "Discord"
-summary = "Voice and text chat, from Flathub."
-bundles = ["comms"]
-sources = ["flatpak"]
-flatpak_app = "com.discordapp.Discord"

@@ -1,0 +1,21 @@
+# Proton VPN's official Linux client is packaged by Arch itself: extra carries
+# proton-vpn-gtk-app, the GTK application from Proton's own repository. The AUR
+# route is the wrong one here - protonvpn-gui (the third-party wrapper people
+# remember) is not in the AUR at all any more, proton-vpn-gnome-desktop is gone
+# with it, and what remains, protonvpn-cli-community, is a community client that
+# the AUR flags out of date. An official app from the distribution's repository
+# beats an unofficial build of the same thing by every measure.
+#
+# What it brings, and the one surprise: proton-vpn-daemon (split tunnelling and
+# wireguard-tools) is a dependency, and so is python-proton-keyring-linux, which
+# depends on gnome-keyring's org.freedesktop.secrets for the login keyring. So
+# this item pulls a second secret service onto a KDE machine. That is the price
+# of the official client, not a choice the catalog makes; the alternative is raw
+# WireGuard configurations and no application at all.
+name = "protonvpn"
+title = "Proton VPN"
+summary = "The official Proton VPN client, from extra; it brings wireguard-tools and gnome-keyring's Secret Service."
+bundles = ["essentials"]
+sources = ["repo"]
+repo_packages = ["proton-vpn-gtk-app"]
+default = true

@@ -9,7 +9,7 @@ the full story: `docs/apps.md` in the repository.
 
 | Path | What it is |
 | --- | --- |
-| `/usr/bin/otter-apps` | `list`, `install`, `status`, the picker, `version` |
+| `/usr/bin/otter-apps` | `list`, `defaults`, `install`, `status`, the picker, `version` |
 | `/usr/lib/otter-apps/*.sh` | The picker, the catalog parser, and the sources |
 | `/usr/share/otter/apps/packages.d/*.toml` | The catalog: one file per item |
 | `/usr/share/doc/otter-apps/README.md` | This file |
@@ -23,13 +23,14 @@ item, and flatpak updates a flatpak.
     otter-apps                     # the picker (sudo)
     otter-apps list                # the catalog and what is installed
     otter-apps status              # installed, pending, last failure
-    sudo otter-apps install --bundle essentials --yes
-    sudo otter-apps install slack zed
+    otter-apps defaults            # the daily set, one line per item
+    sudo otter-apps install --defaults --yes
+    sudo otter-apps install --bundle dev slack
 
 `install` without `--yes` asks for confirmation, and refuses when there is no
 terminal to ask on. That is the shape a first-boot caller uses:
 
-    sudo otter-apps install --bundle essentials --yes
+    sudo otter-apps install --defaults --yes
 
 Re-running is safe: an item the machine already has is skipped, and a run that
 was interrupted continues from where it stopped. A failure is reported at the
@@ -45,9 +46,10 @@ repository for everyone:
 name = "slack"
 title = "Slack"
 summary = "Team chat. AUR-only on Arch."
-bundles = ["essentials", "comms"]
+bundles = ["essentials"]
 sources = ["aur"]
 aur_package = "slack-desktop"
+default = true
 ```
 
 The source is data: `repo` with `repo_packages`, `aur` with `aur_package`,

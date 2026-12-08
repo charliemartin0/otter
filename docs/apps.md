@@ -22,11 +22,9 @@ same distribution must not look like two products:
 
 ```
 ==> Bundles
-  1) essentials   4 of 5 selected   Capy, Chromium, Firefox, Helium, Slack
-  2) dev          0 of 2 selected   git tooling, Zed
-  3) comms        0 of 3 selected   Discord, Element, Signal
-  4) media        0 of 2 selected   OBS Studio, VLC
-  5) games        0 of 1 selected   Steam
+  1) essentials   4 of 4 selected   Capy, Firefox, Proton VPN, Slack
+  2) browsers     3 of 3 selected   Chromium, Firefox, Helium
+  3) dev          1 of 1 selected   Zed
 
   i install what is selected   q quit without installing
 Bundle (number, i, q) [i]:
@@ -38,26 +36,29 @@ use:
 ```
 ==> essentials
   1) [x] capy             Capy                       appimage: capy.ai/download/linux/x64/appimage
-  2) [ ] chromium         Chromium                   repo: chromium
-  3) [x] firefox          Firefox                    repo: firefox
-  4) [x] helium           Helium                     aur: helium-browser-bin, appimage: github.com/...
-  5) [x] slack            Slack                      aur: slack-desktop
+  2) [x] firefox          Firefox                    repo: firefox
+  3) [x] protonvpn        Proton VPN                 repo: proton-vpn-gtk-app
+  4) [x] slack            Slack                      aur: slack-desktop
 
   b back   a all   n none   i install the selection
 ```
 
-Bundles are a starting point, never a decision: nothing is installed until the
-person confirms, and an item can be taken without its neighbours. What starts
-selected comes from the catalog (`default = true` on the Essentials items), so
-the first screen is already the answer to "what would a daily driver need".
+A number toggles that one item and nothing else, which is the whole point of the
+screen: the selection is keyed by item name, so taking one row out of a bundle
+leaves its neighbours alone. `a` and `n` are shortcuts for the bundle in front of
+you, not for the catalog.
 
-A bundle installs everything it names, so `install --bundle essentials --yes`
-takes the optional second browser too; the picker's defaults are the smaller set
-a daily driver starts with. Then one install pass, one line per item, and a
-summary:
+Bundles are a starting point, never a decision: nothing is installed until the
+person confirms. What is selected when the picker opens is the catalog's own
+answer (`default = true`), and that set - the seven items a client ships with,
+below - is what `otter-apps defaults` prints and what the first boot installs. So
+the first screen is already "the machine you asked for", and a person who wants
+one more application opens the bundle it lives in.
+
+One install pass, one line per item, and a summary:
 
 ```
-==> Installing 3 application(s)
+==> Installing 4 application(s)
   [1/4] firefox        repo: firefox
         installed (repo: firefox, 12s)
   [2/4] helium         aur: helium-browser-bin
@@ -71,6 +72,50 @@ summary:
   skipped      1
   failed       1
 ```
+
+## The daily set
+
+What a client starts with is a decision, not an accident of what was easy to
+package. The catalog is that decision: seven items, all `default = true`.
+
+| Item | Source | Why it is here |
+| --- | --- | --- |
+| Capy | `appimage` | The agent app, from Capy's own release channel |
+| Chromium | `repo: chromium` | The browser for the one site that insists on it |
+| Firefox | `repo: firefox` | The browser |
+| Helium | `aur: helium-browser-bin` | The private browser; upstream's AppImage is the fallback |
+| Proton VPN | `repo: proton-vpn-gtk-app` | The official client, from Arch's own `extra` |
+| Slack | `aur: slack-desktop` | Team chat; AUR-only, which is the tax this package removes |
+| Zed | `repo: zed` | The editor |
+
+Nothing else ships, and one thing that used to be offered is now simply there:
+**git, ripgrep and fd are role packages**, installed by `otter-installer` on both
+roles (a kit clones repositories and an agent searches them, and a client with
+git and no editor is not a working machine). They are not catalog items, not
+toggles, and not something a person is asked about: `pacman -Q git ripgrep fd`
+answers for them.
+
+The entry that needed research rather than a guess:
+
+- **Proton VPN** ships official Linux clients, and **Arch packages them**: `extra`
+  carries `proton-vpn-gtk-app` (the GTK app from Proton's own repository) and
+  `proton-vpn-cli`. The AUR route people remember is gone - `protonvpn-gui` and
+  `proton-vpn-gnome-desktop` are not in the AUR at all any more, and what is left
+  there (`protonvpn-cli-community`) is a community client the AUR flags out of
+  date. So this is a `repo` item, not an `aur` one. What it brings is worth
+  knowing before the install runs: `proton-vpn-daemon` (split tunnelling,
+  `wireguard-tools`), and `python-proton-keyring-linux`, which depends on
+  `gnome-keyring`'s `org.freedesktop.secrets` - the official client's login
+  keyring, on a desktop that otherwise runs KDE's. That is the price of the
+  official app, not a choice the catalog makes.
+
+**1Password is not here, and that is a decision rather than an oversight**: its
+owner uses the browser extension. It was researched first, so nobody has to do it
+again: 1Password publishes a GPG-signed tarball and `.deb`/`.rpm` repositories
+and nothing pacman can use (no distribution package, no AppImage, no official
+Flathub build). The AUR's `1password` packages that tarball into `/opt/1Password`
+and is what a second attempt should use - and it cannot be an AppImage channel,
+because the download URL carries the version and has no `latest` alias.
 
 ## The catalog is data
 
@@ -102,10 +147,10 @@ a catalog fail the ISO build instead of somebody's first boot.
 | `sources` | required | Ordered: `repo`, `aur`, `flatpak`, `appimage`. The first that works installs the item |
 | `repo_packages` | with `repo` | The pacman packages, one install pass for all of them |
 | `aur_package` | with `aur` | The AUR package name (`slack-desktop`, not `slack`) |
-| `flatpak_app` | with `flatpak` | The Flathub application id (`com.discordapp.Discord`) |
+| `flatpak_app` | with `flatpak` | The Flathub application id (`org.example.Chat`) |
 | `appimage_channel` | with `appimage` | Where the release comes from: a manifest, a GitHub release page, or a download endpoint |
 | `appimage_asset` | with a GitHub `appimage` | The asset name with the tag in it (`helium-{tag}-x86_64.AppImage`) |
-| `requires` | optional | Repositories that must be enabled first, e.g. `["multilib"]` for Steam |
+| `requires` | optional | Repositories that must be enabled first, e.g. `["multilib"]` for a 32-bit game |
 | `arch` | optional | Architectures the item exists for; another machine is told so instead of watching a build fail |
 | `default` | optional | `true` pre-selects it in the picker. Defaults to off |
 
@@ -123,15 +168,15 @@ default = true
 ```
 
 ```toml
-# Signal is in extra, which updates with the rest of the system; Flathub is the
-# fallback if this machine's mirror does not have it.
-name = "signal"
-title = "Signal"
+# A repository item with a flatpak fallback: the same shape Signal had, kept as
+# the example of a two-source chain now that the shipped catalog is the daily set.
+name = "chat"
+title = "Chat"
 summary = "Private messaging, from the repository, with Flathub as the fallback."
-bundles = ["comms"]
+bundles = ["essentials"]
 sources = ["repo", "flatpak"]
-repo_packages = ["signal-desktop"]
-flatpak_app = "org.signal.Signal"
+repo_packages = ["chat-desktop"]
+flatpak_app = "org.example.Chat"
 ```
 
 `sources` is ordered and every entry is tried in turn: a fallback is a second
@@ -142,9 +187,17 @@ something pacman already has.
 
 ### Bundles
 
-`essentials`, `dev`, `comms`, `media`, `games` — the order the picker shows them
-in. A bundle is only a set of items that name it: a catalog that introduces
-`audio` gets it appended alphabetically, with no change to the program.
+`essentials`, `browsers`, `dev` — the order the picker shows them in. A bundle is
+only a set of items that name it: a catalog that introduces `audio` gets it
+appended alphabetically, with no change to the program. An item may name two
+bundles, and Firefox does: it is the browser a person starts with *and* the first
+of the browser shelf.
+
+| Bundle | Items | What the name promises |
+| --- | --- | --- |
+| `essentials` | Capy, Firefox, Proton VPN, Slack | the machine is a daily driver: the agent app, a browser, chat, a VPN |
+| `browsers` | Chromium, Firefox, Helium | the three browsers a client ships with, as a shelf to take from |
+| `dev` | Zed | the editor, on its own so `--bundle dev` is one word for it |
 
 ## Running it without a person
 
@@ -152,17 +205,23 @@ Every non-interactive path works over SSH and in a headless VM. Nothing asks a
 question when `--yes` is given or when there is no terminal to ask on:
 
 ```
-sudo otter-apps install --bundle essentials --yes
+sudo otter-apps install --defaults --yes       # the daily set
+sudo otter-apps install --bundle browsers --yes
 sudo otter-apps install slack helium
 sudo otter-apps list
+otter-apps defaults                            # what --defaults opens
 otter-apps status
 ```
 
 **The first-boot wizard's one line** is:
 
 ```
-sudo otter-apps install --bundle essentials --yes
+sudo otter-apps install --defaults --yes
 ```
+
+and the list it prints above that line is `otter-apps defaults`: the wizard holds
+no copy of it, so a pruned or added item cannot leave a welcome screen describing
+a machine that no longer exists.
 
 It exits 0 when every item installed (or was already there), and 1 when at least
 one failed — after every item was tried — with the failures named on stdout and
@@ -185,9 +244,9 @@ If pacman says a target is not found, the database is refreshed once (`pacman
 database, which can be older than the mirror. A package that is genuinely gone
 still fails, in pacman's own words, in the log.
 
-`requires` is checked first: Steam is in `multilib`, which CachyOS enables and a
-plain Arch install does not, and without the check the failure reads like a typo
-instead of a repository to enable.
+`requires` is checked first: an item that lives in `multilib` - which CachyOS
+enables and a plain Arch install does not - would otherwise fail with pacman's
+"target not found", which reads like a typo instead of a repository to enable.
 
 ### `aur`
 
@@ -250,7 +309,10 @@ time". A channel that cannot be reached leaves the installed file alone.
 0.12.0 on the channel` — so "a newer release exists" is answerable without
 installing anything.
 
-### The two items that are not simply a package
+### The items that are not simply a repository package
+
+Capy and Helium have an AppImage path; Proton VPN, which has none, is described
+in **The daily set** above.
 
 **Capy** has no AUR package and no distribution package, and its own docs say so:
 the Linux choices are a `.deb`, an AppImage and a tarball. The catalog names the
@@ -314,6 +376,13 @@ aborted on the third would be a broken first boot.
 catalog parse, bundle expansion, the skip for what is installed, the per-item
 failure, the fallback ordering and the state a failed run leaves. `makepkg`'s
 `check()` runs it, so a broken catalog fails the ISO build.
+
+The picker is driven through a pty the way a person drives it - numbers for one
+item, `a` and `n` for a bundle, `b` back, `i` install, `y` confirm - on a
+five-item scratch catalog, so the assertions are the test's own numbering. Three
+things are checked every time: the selection the screen showed, the packages the
+stubs recorded, and that the two are the same set. That is the test that was
+missing when one number press selected twelve of thirteen applications.
 
 What that cannot prove is a real install: that is a VM, and the evidence is in
 `reports/AGEN-21.md`.

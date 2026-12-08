@@ -1,6 +1,0 @@
-name = "obs"
-title = "OBS Studio"
-summary = "Recording and streaming."
-bundles = ["media"]
-sources = ["repo"]
-repo_packages = ["obs-studio"]
