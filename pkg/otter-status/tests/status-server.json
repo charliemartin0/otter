@@ -7,7 +7,7 @@
     "DNSName": "raft-server.tailnet-abc.ts.net.",
     "OS": "linux",
     "Online": true,
-    "TailscaleIPs": ["100.126.3.61", "fd7a:115c:a1e0::1"],
+    "TailscaleIPs": ["100.64.0.5", "fd7a:115c:a1e0::1"],
     "Tags": ["tag:raft-server"]
   },
   "Peer": {}
