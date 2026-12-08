@@ -1,0 +1,4 @@
+# /usr/lib/otter/version fixture.
+OTTER_VERSION="0.1.0"
+OTTER_RELEASE="0.1.0-3"
+OTTER_BUILD_DATE="2026-12-07T09:00:00Z"

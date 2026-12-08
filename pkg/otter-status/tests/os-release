@@ -1,0 +1,7 @@
+NAME="Otter"
+PRETTY_NAME="Otter 0.1.0"
+ID=otter
+ID_LIKE="cachyos arch"
+VERSION="0.1.0"
+VERSION_ID="0.1.0"
+BUILD_ID=rolling
