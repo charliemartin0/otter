@@ -22,6 +22,36 @@ cachyos-keyring
 otter-release
 otter-installer
 
+# The live environment's network, since #83. NetworkManager (with its
+# wpa_supplicant backend) replaces systemd-networkd here, because a machine with
+# no ethernet socket has to associate to the network the install fetches from
+# and systemd-networkd cannot associate at all. otter-wifi is the console flow
+# the installer calls when there is no link, shared with an installed machine's
+# first boot (pkg/otter-wifi).
+networkmanager
+otter-wifi
+
+# The firmware the machine being installed needs, on the machine doing the
+# installing: Wi-Fi only, because a live console runs no accelerated graphics.
+# Arch splits linux-firmware per vendor and these five are the Wi-Fi families; an
+# image carrying Intel alone would install on Intel laptops and nothing else.
+linux-firmware-intel
+linux-firmware-atheros
+linux-firmware-broadcom
+linux-firmware-mediatek
+linux-firmware-realtek
+# The per-country channel and power limits cfg80211 reads before a radio may
+# transmit. An optional dependency of the kernel, so nothing pulls it in.
+wireless-regdb
+
+# The e2e harness's Wi-Fi rig: a real WPA2 access point and a DHCP server inside
+# the guest, on two mac80211_hwsim radios (tests/e2e/lib/wifi.py). Harness-only,
+# never installed into a target; they are in the image rather than on a
+# harness-built disk because the radio drivers belong to this kernel and these
+# binaries have to link against this image's C library.
+hostapd
+dnsmasq
+
 # The installer installs a target system from this environment: pacstrap and
 # friends, partitioning and filesystem tools, and jq for reading tailscale's
 # JSON. All of these are otter-installer's dependencies too; they are listed

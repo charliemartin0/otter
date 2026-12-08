@@ -7,8 +7,18 @@ host name, then installs otter on that one disk, under UEFI or BIOS.
   otter-installer --auto       unattended, same defaults (first disk, server)
   otter-installer --resume     finish an interrupted install, no wipe
   otter-installer --takeover   if this console says another one is running
-  ip -br address; ip route     the network is systemd-networkd on DHCP
   uname -a; cat /etc/os-release
 
-The installer erases only the disk it is given. Nothing on the ISO is
-persistent; the live environment is rebuilt from the image on every boot.
+No network yet? The install fetches its packages over one, so it has to come
+up before anything is written to a disk:
+
+  nmcli device status          what NetworkManager sees; a dongle or a tether
+                               is on DHCP by itself, no command needed
+  nmcli radio wifi; nmcli device wifi list
+  sudo otter-wifi connect      scan, pick a network, type the passphrase
+                               (it is not echoed, and it is carried into the
+                               installed machine so that machine comes up on
+                               the same network after the reboot)
+
+The installer asks for the network itself when there is none, and asks nothing
+when a cable, a dongle or a tether is already up.

@@ -56,6 +56,16 @@ expect_in() {
     fi
 }
 
+expect_not_in() {
+    local what=$1 bad=$2 got=$3
+    if [[ $got != *"$bad"* ]]; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+        printf 'FAIL %s\n  must not contain: %q\n  got: %q\n' "$what" "$bad" "$got"
+    fi
+}
+
 expect_rc() {
     local what=$1 want=$2 got=$3
     if [[ $want == "$got" ]]; then
@@ -501,6 +511,99 @@ FW=uefi ROLE=server HOSTNAME=otter ADMIN_USER=otter COMPLETED=()
 state_save
 expect_in "state: a whole-disk install records its root partition" "target=/dev/vdb2" "$(cat "$TARGET/$STATE_FILE_NAME")"
 ROOT_PART=$root_part_copy
+
+# --- the network the install needs (lib/network.sh) -------------------------
+#
+# everything that does not need a console: a machine with a link is asked
+# nothing, the scripted path never prompts, a refusal names the remedy, and the
+# Wi-Fi profile that goes onto the disk cannot be readable by anyone but root or
+# pin the live environment's accounts.
+# shellcheck source=/dev/null
+. "$lib/network.sh"
+
+net=$tmp/net
+net_bin=$tmp/netbin
+mkdir -p "$net" "$net_bin"
+cat >"$net_bin/otter-wifi" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$NET/argv.log"
+case $1 in
+    status) [[ -e $NET/link ]] && exit 0; exit 1 ;;
+    profile) [[ -e $NET/profile ]] && cat "$NET/profile" ;;
+    connect) [[ -e $NET/connect_fails ]] && exit 1; exit 0 ;;
+esac
+exit 0
+STUB
+chmod +x "$net_bin/otter-wifi"
+PATH=$net_bin:$PATH
+NET=$net
+export PATH NET
+RUN_DIR=$tmp/run
+mkdir -p "$RUN_DIR"
+
+AUTO=0
+touch "$net/link"
+out=$(ensure_network 2>&1)
+expect_eq "network: a machine with a link is asked nothing" "" "$out"
+expect_eq "network: and exits 0" 0 $?
+
+rm -f "$net/link"
+AUTO=1
+WIFI_SSID=''
+( ensure_network ) >"$tmp/out" 2>&1
+expect_rc "network: unattended with no link and no --wifi stops" 1 $?
+expect_in "network: and names the remedy" "sudo otter-wifi connect" "$(cat "$tmp/out")"
+expect_not_in "network: and does not call the console flow" "connect" "$(cat "$net/argv.log" 2>/dev/null || true)"
+
+: >"$net/argv.log"
+WIFI_SSID=home OTTER_WIFI_PASSPHRASE='unit-test-passphrase'
+( ensure_network ) >"$tmp/out" 2>&1
+expect_rc "network: unattended with --wifi joins" 0 $?
+expect_in "network: the passphrase goes through a file, not argv" \
+    "--passphrase-file $RUN_DIR/wifi.passphrase" "$(cat "$net/argv.log")"
+expect_not_in "network: the passphrase is not in argv" "unit-test-passphrase" "$(cat "$net/argv.log")"
+if [[ -e $RUN_DIR/wifi.passphrase ]]; then
+    fail=$((fail + 1)); printf 'FAIL network: the passphrase file was left behind\n'
+else
+    pass=$((pass + 1))
+fi
+OTTER_WIFI_PASSPHRASE=''
+
+# The profile is carried onto the disk, 0600, without the live environment's
+# permissions= line.
+mkdir -p "$net"
+cat >"$net/home.nmconnection" <<'KEYFILE'
+[connection]
+id=home
+type=wifi
+permissions=user:root:;
+[wifi]
+ssid=home
+[wifi-security]
+key-mgmt=wpa-psk
+psk=unit-test-passphrase
+KEYFILE
+chmod 0600 "$net/home.nmconnection"
+touch "$net/profile_ok"
+printf '%s' "$net/home.nmconnection" >"$net/profile"
+carry_wifi_into_target
+expect_eq "network: the profile is on the target" 0 $?
+carried=$TARGET/etc/NetworkManager/system-connections/home.nmconnection
+expect_eq "network: with mode 0600" 600 "$(stat -c %a "$carried" 2>/dev/null)"
+expect_eq "network: and no permissions= line" "" "$(grep '^permissions=' "$carried" 2>/dev/null || true)"
+expect_rc "network: the carried profile passes the assertion" 0 "$(assert_wifi_install; echo $?)"
+
+chmod 0644 "$carried"
+( assert_wifi_install ) >"$tmp/out" 2>&1
+expect_rc "network: a world-readable profile fails the install" 1 $?
+expect_in "network: and says why" "carries a passphrase" "$(cat "$tmp/out")"
+
+chmod 0600 "$carried"
+printf 'permissions=user:root:;\n' >>"$carried"
+( assert_wifi_install ) >"$tmp/out" 2>&1
+expect_rc "network: a profile pinning live permissions fails the install" 1 $?
+expect_in "network: and names the reason" "pins permissions=" "$(cat "$tmp/out")"
+rm -rf "$TARGET/etc/NetworkManager"
 
 printf '\n%s: %d passed, %d failed\n' "$(basename "$0")" "$pass" "$fail"
 (( fail == 0 ))

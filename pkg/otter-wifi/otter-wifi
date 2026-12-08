@@ -1,0 +1,445 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# otter-wifi: put this machine on a Wi-Fi network from a console.
+#
+# A machine with no ethernet port cannot be installed from the live ISO, cannot
+# pair at first boot and cannot reach the tailnet until it is on a network, so
+# this is the one place that does it - shared by the installer (live environment)
+# and by otter-first-boot (installed system) through one package, so the two
+# cannot drift.
+#
+# Everything here is line input on a tty: no TUI, no [Y/n] that a carriage
+# return cannot end, no cursor addressing. It works the same on tty1 and on
+# ttyS0, which is what a harness and a headless machine both need.
+#
+# The passphrase is never printed, never passed on a command line, never
+# written anywhere but one root-only file (0600, the NetworkManager keyfile that
+# the installed machine then reuses). It reaches NetworkManager by being written
+# into that keyfile; nothing else in the process list or the transcript ever
+# holds it. `nmcli device wifi connect ... password` is deliberately not used:
+# that puts the secret in argv, which /proc exposes to every user on the box.
+
+set -uo pipefail
+
+prog=otter-wifi
+NM_DIR=${OTTER_WIFI_NM_DIR:-/etc/NetworkManager/system-connections}
+ATTEMPTS=${OTTER_WIFI_ATTEMPTS:-3}
+
+REPLY=
+
+say() { printf '%s\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+warn() { printf '  warning: %s\n' "$*" >&2; }
+die() {
+    printf '\n%s: %s\n' "$prog" "$*" >&2
+    exit 1
+}
+
+# A tag that only exists in this run, so a driver waiting for a prompt can
+# never satisfy itself with text it typed. It is printed by *us*, next to the
+# prompt, and changes on every attempt.
+rand_tag() {
+    local t
+    t=$(od -An -N2 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    [[ -n $t ]] || t=$RANDOM$RANDOM
+    printf '%s' "${t:0:4}"
+}
+
+# ask [default] -> REPLY
+ask() {
+    local prompt=$1 default=${2-} answer=
+    if [[ -n $default ]]; then
+        printf '%s [%s]: ' "$prompt" "$default" >&2
+    else
+        printf '%s: ' "$prompt" >&2
+    fi
+    IFS= read -r answer || die "input ended before the question was answered"
+    REPLY=${answer:-$default}
+}
+
+# ask_secret -> REPLY
+#
+# Echo goes off *before* the prompt is printed: `read -s` alone leaves a window
+# in which bytes already on the line are echoed by the tty, which is how a typed
+# key once reached a serial transcript. The prompt carries `tag`, a value this
+# run made up, so a console driver waits for something only the product can
+# print.
+ask_secret() {
+    local prompt=$1 tag=$2 answer='' tty_off=0
+    if [[ -t 0 ]] && stty -echo 2>/dev/null; then
+        tty_off=1
+    fi
+    printf '%s [OTTER-WIFI-%s]: ' "$prompt" "$tag" >&2
+    if ! IFS= read -rs answer; then
+        ((tty_off)) && stty echo 2>/dev/null
+        die "input ended before the passphrase was read"
+    fi
+    ((tty_off)) && stty echo 2>/dev/null
+    printf '\n' >&2
+    REPLY=$answer
+}
+
+# --- the link ---------------------------------------------------------------
+
+# have_route -> 0 when a default route exists
+have_route() {
+    ip -4 route show default 2>/dev/null | grep -q .
+}
+
+# dns_ready -> 0 when a name resolves. The network is only useful once this is
+# true: pacman, api.capy.ai and the tailnet control plane are all names.
+dns_ready() {
+    getent ahostsv4 archlinux.org >/dev/null 2>&1
+}
+
+# wifi_devices -> the wireless interfaces NetworkManager knows about
+wifi_devices() {
+    nmcli -t -e no -f DEVICE,TYPE device status 2>/dev/null |
+        awk -F: '$2 == "wifi" { print $1 }'
+}
+
+active_wifi_profile() {
+    local dev
+    dev=$(nmcli -t -e no -f DEVICE,TYPE,STATE device status 2>/dev/null |
+        awk -F: '$2 == "wifi" && $3 == "connected" { print $1; exit }')
+    [[ -n $dev ]] || return 1
+    nmcli -t -e no -f GENERAL.CONNECTION device show "$dev" 2>/dev/null |
+        sed -n 's/^GENERAL.CONNECTION://p'
+}
+
+# The keyfile NetworkManager wrote for the connection that is up. This is what
+# the installer copies into the target, so the installed machine comes up on the
+# same network without being asked.
+active_wifi_keyfile() {
+    local name path
+    name=$(active_wifi_profile) || return 1
+    [[ -n $name && $name != "--" ]] || return 1
+    path=$NM_DIR/$name.nmconnection
+    [[ -f $path ]] || return 1
+    printf '%s' "$path"
+}
+
+status() {
+    local quiet=${1-} dev profile
+    dev=$(nmcli -t -e no -f DEVICE,TYPE device status 2>/dev/null |
+        awk -F: '$2 == "wifi" { print $1; exit }')
+    if [[ -z $dev ]]; then
+        [[ $quiet == --quiet ]] || say "no Wi-Fi device: the kernel has no wireless interface (driver or firmware missing)"
+        return 1
+    fi
+    if ! have_route; then
+        [[ $quiet == --quiet ]] || say "Wi-Fi device $dev: no link (no default route)"
+        return 1
+    fi
+    if ! dns_ready; then
+        [[ $quiet == --quiet ]] || say "Wi-Fi device $dev: link up, but no name resolves (DNS)"
+        return 1
+    fi
+    profile=$(active_wifi_profile 2>/dev/null || true)
+    [[ $quiet == --quiet ]] || say "Wi-Fi device $dev: link up on \"${profile:-?}\", DNS resolving"
+    return 0
+}
+
+# --- the scan ---------------------------------------------------------------
+
+# list_networks -> fills NET_SSID/NET_SEC/NET_SIG, prints the numbered menu.
+#
+# Two parse traps: `-t` separates fields with ':' and escapes a ':' inside a
+# value as '\:', and one SSID appears once per access point, so the same network
+# shows up several times. Deduplicate by SSID, keep the strongest, and unescape
+# before anything is compared. The localized output is never parsed.
+declare -a NET_SSID=() NET_SEC=() NET_SIG=()
+
+# A scan is not instantaneous, and NetworkManager answers "no networks" just as
+# happily before the first one finishes as it does on a machine with no access
+# point in range. Ask for a rescan and wait for an answer, so "no network was
+# found" means the air was empty rather than that we asked too early - the first
+# seconds after boot are exactly when a person is standing at the prompt.
+list_networks() {
+    local line ssid sec sig i found tries=0
+    local -A best_sig=() best_sec=()
+    NET_SSID=() NET_SEC=() NET_SIG=()
+
+    while ((tries < 6)); do
+        tries=$((tries + 1))
+        found=
+        best_sig=()
+        best_sec=()
+        while IFS= read -r line; do
+            [[ -n $line ]] || continue
+            # unescape: \-escaped separators become literal characters again
+            line=${line//\\:/$'\x01'}
+            ssid=${line%%:*}; line=${line#*:}
+            sec=${line%%:*}; line=${line#*:}
+            sig=${line%%:*}
+            ssid=${ssid//$'\x01'/:}
+            [[ -n $ssid ]] || continue
+            sec=${sec:-open}
+            sig=${sig%% *}
+            [[ $sig =~ ^[0-9]+$ ]] || sig=0
+            if [[ -n ${best_sig[$ssid]+x} ]] && ((best_sig[$ssid] >= sig)); then
+                continue
+            fi
+            best_sig[$ssid]=$sig
+            best_sec[$ssid]=$sec
+            found=1
+        done < <(LC_ALL=C nmcli -t -e yes -f SSID,SECURITY,SIGNAL device wifi list --rescan yes 2>/dev/null)
+        [[ -n ${found:-} ]] && break
+        ((tries < 6)) && sleep 2
+    done
+
+    if [[ -z ${found:-} ]]; then
+        say "  No network was found. The list is empty if the driver is not up,"
+        say "  the radio is off, or the access point is hidden."
+        return 1
+    fi
+
+    # strongest first, which is also the order a person expects
+    local -a order=()
+    mapfile -t order < <(for ssid in "${!best_sig[@]}"; do
+        printf '%s\t%s\n' "${best_sig[$ssid]}" "$ssid"
+    done | LC_ALL=C sort -rn | cut -f2-)
+
+    say ""
+    say "  Wi-Fi networks:"
+    for i in "${!order[@]}"; do
+        ssid=${order[$i]}
+        NET_SSID+=("$ssid")
+        NET_SEC+=("${best_sec[$ssid]}")
+        NET_SIG+=("${best_sig[$ssid]}")
+        printf '   %d) %-32s %-10s %s%%\n' "$((i + 1))" "$ssid" "${best_sec[$ssid]}" "${best_sig[$ssid]}"
+    done
+    say ""
+    return 0
+}
+
+# --- the connection ---------------------------------------------------------
+
+# write_keyfile <ssid> <passphrase> <hidden yes|no> -> path on stdout
+#
+# Written whole, with umask 077, into NetworkManager's own directory: that file
+# *is* the profile the installed machine will reuse, and 0600 root is the only
+# place the passphrase is ever stored.
+write_keyfile() {
+    local ssid=$1 psk=$2 hidden=$3 uuid path
+    uuid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || uuid=$(date +%s%N)
+    install -d -m 0700 -- "$NM_DIR" || return 1
+    path=$NM_DIR/$ssid.nmconnection
+    (
+        umask 077
+        {
+            printf '[connection]\n'
+            printf 'id=%s\n' "$ssid"
+            printf 'uuid=%s\n' "$uuid"
+            printf 'type=wifi\n'
+            printf 'autoconnect=true\n'
+            printf '\n[wifi]\n'
+            printf 'mode=infrastructure\n'
+            printf 'ssid=%s\n' "$ssid"
+            if [[ $hidden == yes ]]; then
+                printf 'hidden=true\n'
+            fi
+            printf '\n[wifi-security]\n'
+            printf 'key-mgmt=wpa-psk\n'
+            printf 'psk=%s\n' "$psk"
+            printf '\n[ipv4]\nmethod=auto\n'
+            printf '\n[ipv6]\nmethod=auto\n'
+        } >"$path"
+    ) || return 1
+    chmod 0600 -- "$path" || return 1
+    printf '%s' "$path"
+}
+
+# why_failed -> one sentence, from what NetworkManager said, naming no secret
+why_failed() {
+    local journal=
+    if command -v journalctl >/dev/null 2>&1; then
+        journal=$(journalctl -u NetworkManager --since "3 min ago" --no-pager 2>/dev/null || true)
+    fi
+    if grep -qiE '4-Way Handshake failed|pre-shared key may be incorrect|secrets were required|no secrets|psk' <<<"$journal"; then
+        printf 'that passphrase was refused'
+    elif grep -qiE 'not found|No network with SSID|scan list' <<<"$journal"; then
+        printf 'the network was not found'
+    elif grep -qiE 'timed out|timeout|IP configuration could not be reserved' <<<"$journal"; then
+        printf 'no address was offered (the access point or its DHCP is not answering)'
+    else
+        printf 'the connection did not come up'
+    fi
+}
+
+# activate <ssid> <passphrase> <hidden> -> 0 when the link carries traffic
+activate() {
+    local ssid=$1 psk=$2 hidden=$3 path rc attempt
+    path=$(write_keyfile "$ssid" "$psk" "$hidden") ||
+        { warn "cannot write the NetworkManager profile in $NM_DIR"; return 1; }
+
+    nmcli connection reload >/dev/null 2>&1 || true
+    for attempt in 1 2 3 4 5 6; do
+        # --wait bounds the D-Bus activation; the loop is for the seconds after
+        # it returns, when DHCP and the first DNS answer still have to happen.
+        nmcli --wait 40 connection up id "$ssid" >/dev/null 2>&1
+        rc=$?
+        if ((rc == 0)) && have_route; then
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                dns_ready && return 0
+                sleep 1
+            done
+            warn "the link came up on \"$ssid\" but no name resolves: check the access point's DNS"
+            return 1
+        fi
+        ((attempt < 6)) && sleep 2
+    done
+    warn "the link to \"$ssid\" did not come up ($(why_failed))"
+    # The profile this run wrote is the only place the passphrase lives. A
+    # profile that never worked is a secret kept for nothing, so it goes with
+    # the attempt: NetworkManager's own copy first, then the file we wrote.
+    nmcli connection delete id "$ssid" >/dev/null 2>&1 || true
+    rm -f -- "$path"
+    return 1
+}
+
+ask_passphrase() {
+    local ssid=$1 attempt
+    for attempt in $(seq 1 "$ATTEMPTS"); do
+        local tag
+        tag=$(rand_tag)
+        if ((attempt > 1)); then
+            say "  Attempt $attempt of $ATTEMPTS for \"$ssid\"." >&2
+        fi
+        ask_secret "  Passphrase for \"$ssid\"" "$tag"
+        if [[ -z $REPLY ]]; then
+            warn "an empty passphrase is not a passphrase"
+            continue
+        fi
+        if activate "$ssid" "$REPLY" "${HIDDEN:-no}"; then
+            return 0
+        fi
+        say "  That did not work. The passphrase was not echoed and is not kept." >&2
+    done
+    return 1
+}
+
+connect_interactive() {
+    local choice index ssid
+
+    nmcli radio wifi on >/dev/null 2>&1 || true
+    if [[ -n ${OPT_SSID:-} ]]; then
+        ssid=$OPT_SSID
+        if [[ -n ${OPT_HIDDEN:-} ]]; then
+            HIDDEN=yes
+        fi
+    else
+        if ! list_networks; then
+            ask "Network name (type an SSID, or leave empty to stop)" ""
+            ssid=$REPLY
+            HIDDEN=yes
+            [[ -n $ssid ]] || return 1
+        else
+            ask "Network (number, or a hidden network's name; Enter for 1)" "1"
+            choice=$REPLY
+            if [[ $choice =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#NET_SSID[@]})); then
+                index=$((choice - 1))
+                ssid=${NET_SSID[$index]}
+                HIDDEN=no
+            else
+                ssid=$choice
+                HIDDEN=yes
+            fi
+        fi
+    fi
+
+    if [[ -n ${OPT_PASSPHRASE_FILE:-} ]]; then
+        [[ -f $OPT_PASSPHRASE_FILE ]] || die "no passphrase file at $OPT_PASSPHRASE_FILE"
+        local psk
+        psk=$(<"$OPT_PASSPHRASE_FILE")
+        [[ -n $psk ]] || die "the passphrase file $OPT_PASSPHRASE_FILE is empty"
+        if activate "$ssid" "$psk" "${HIDDEN:-no}"; then
+            info "connected to \"$ssid\""
+            return 0
+        fi
+        return 1
+    fi
+
+    ask_passphrase "$ssid" || return 1
+    info "connected to \"$ssid\""
+    return 0
+}
+
+# --- entry points -----------------------------------------------------------
+
+usage() {
+    cat <<EOF
+Usage: $prog [COMMAND] [OPTIONS]
+
+  status      print the link state; exit 0 only when a name resolves
+  connect     scan, pick a network, enter the passphrase, verify the link
+  ensure      connect only if there is no link yet (what the installer and the
+              first boot call: on a wired machine this asks nothing)
+  profile     print the NetworkManager keyfile the active Wi-Fi profile uses
+              (the installer copies it into the target; it is 0600 root)
+
+Options for connect:
+  --ssid NAME            skip the menu and use this name
+  --hidden yes|no        the network does not broadcast its name
+  --passphrase-file F    read the passphrase from a 0600 file instead of asking
+                         (the unattended path; never from argv)
+
+The passphrase is read with the terminal's echo off, is never printed, never
+logged, and is written only into NetworkManager's own 0600 keyfile.
+EOF
+}
+
+OPT_SSID=
+OPT_HIDDEN=
+OPT_PASSPHRASE_FILE=
+HIDDEN=no
+
+main() {
+    local cmd=${1-ensure}
+    shift || true
+    while (($#)); do
+        case $1 in
+            --ssid)
+                shift
+                OPT_SSID=${1:-}
+                [[ -n $OPT_SSID ]] || die "--ssid needs a name"
+                ;;
+            --hidden)
+                shift
+                OPT_HIDDEN=${1:-}
+                [[ $OPT_HIDDEN == yes || $OPT_HIDDEN == no ]] || die "--hidden takes yes or no"
+                HIDDEN=$OPT_HIDDEN
+                ;;
+            --passphrase-file)
+                shift
+                OPT_PASSPHRASE_FILE=${1:-}
+                [[ -n $OPT_PASSPHRASE_FILE ]] || die "--passphrase-file needs a path"
+                ;;
+            -h | --help | help)
+                usage
+                exit 0
+                ;;
+            *) die "unknown argument '$1' (try --help)" ;;
+        esac
+        shift
+    done
+
+    command -v nmcli >/dev/null 2>&1 ||
+        die "nmcli is not installed: NetworkManager is the network stack of an otter machine"
+
+    case $cmd in
+        status) status ;;
+        connect) connect_interactive ;;
+        ensure)
+            status --quiet && exit 0
+            connect_interactive
+            ;;
+        profile)
+            active_wifi_keyfile || die "no Wi-Fi connection is up, so there is no profile to carry"
+            ;;
+        -h | --help | help) usage ;;
+        *) die "unknown command '$cmd' (try --help)" ;;
+    esac
+}
+
+main "$@"

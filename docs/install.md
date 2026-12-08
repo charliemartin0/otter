@@ -79,6 +79,13 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   For a scripted install, `TAILSCALE_AUTHKEY` in the live environment is used
   once (never echoed, never written to a file); a failed join is reported and
   does not stop the install.
+- **The network is a question only when there is none.** A machine that already
+  has a link - a cable, a USB adapter, a tether - is asked nothing extra, so the
+  prompts stay the disk, the role and the host name. A machine with no link is
+  asked for a Wi-Fi network before any disk is offered for wiping, because the
+  packages come over it; the passphrase is never echoed, and it is stored only
+  in the NetworkManager profile that goes onto the disk (0600 root). Nothing
+  about the network goes into `/.otter-install-state`.
 - **No package question.** The role's package set is fixed, and its content is
   in the packages, not in the installer: `files/desktop.packages` and
   `files/client-firmware.packages` for a client's desktop and firmware, the
@@ -331,13 +338,24 @@ driver's business: no VM can answer it, and the answer arrives on real hardware.
 
 Two things are deliberately not here:
 
-- **Installing over Wi-Fi.** The live environment runs `systemd-networkd` with
-  no NetworkManager and no `iwd`, and carries no firmware of its own, so a
-  laptop with no ethernet port cannot associate from the console yet. What it
-  can do is install over a USB network adapter or a tethered phone: the live
-  DHCP profile matches `en* eth* usb*`, so a dongle (`enx<mac>`,
-  `enp0s20f0u1`) or a tether (`usb0`) comes up by itself and needs no command
-  at the console. Wireless in the live image is otter#83.
+- **Installing over Wi-Fi.** The live environment runs NetworkManager with its
+  `wpa_supplicant` backend and carries the Wi-Fi firmware families (Intel,
+  Atheros, Broadcom, MediaTek, Realtek) plus the regulatory database, so a
+  machine with no ethernet socket associates from the console. The installer
+  asks for the network **only when there is no link**: it lists the networks it
+  can see, takes a number or a hidden network's name, and reads the passphrase
+  with the terminal's echo off. That connection is then carried onto the disk -
+  the NetworkManager profile the install used is copied into the target, mode
+  0600 root - so the installed machine comes up on the same network by itself
+  and its first boot has a link to pair over.
+
+  A USB network adapter or a tethered phone needs nothing at all: the live DHCP
+  profile matches `en* eth* usb*`, so `enx<mac>`, `enp0s20f0u1` and `usb0`
+  come up by themselves.
+
+  What no VM can answer is whether *your* card's driver, firmware blob,
+  regulatory domain or WPA3 mode work. The image proves the software path; the
+  card proves itself on real hardware.
 - **The KDE Bluetooth applet.** `bluedevil` is not in the desktop set, so a
   client's Bluetooth is usable from a console (`bluetoothctl`) and not from the
   panel. Adding it is a one-line change to `files/desktop.packages`.
