@@ -13,7 +13,10 @@
 #
 # UEFI and BIOS both install: systemd-boot on an EFI system partition, or GRUB
 # on a BIOS boot partition, chosen from the mode the firmware actually booted
-# (lib/target.sh). One disk, no dual-boot, no LVM, no encryption.
+# (lib/target.sh). A whole disk is the default; a partition, or free space on a
+# disk, installs alongside the machine's existing system instead of over it
+# (--target /dev/nvme0n1p5, --free 40G), and that path writes nothing outside
+# the partition it was given. No LVM, no encryption, no btrfs subvolumes.
 #
 # Reached from the live console: /root/.bash_profile runs it on tty1 and on the
 # serial console, so a headless machine reaches it too. Exiting it leaves a
@@ -52,7 +55,10 @@ ROLE=
 HOSTNAME=
 TS_NAME=
 TS_TAGGED=
-DISK_ARG=
+TARGET_ARG=
+ESP_ARG=
+FREE_ARG=
+WIPE_PARTITION=0
 ROLE_ARG=
 HOSTNAME_ARG=
 ADMIN_USER_ARG=
@@ -65,16 +71,18 @@ CURRENT_FW=
 CURRENT_PHASE=
 WROTE_DISK=0
 DISK_DESCRIPTION=
+TARGET_DESCRIPTION=
 declare -A PHASE_SECONDS=()
 
 usage() {
     cat <<EOF
-usage: $prog [--auto] [--resume] [--phase NAME] [--disk DEV] [--role ROLE]
+usage: $prog [--auto] [--resume] [--phase NAME] [--target DEV] [--role ROLE]
          [--hostname NAME] [options]
 
-Installs otter onto one disk from the live ISO. On the default path it asks
-three things - the disk, the role (server or client) and the host name - and
-every answer has a default Enter accepts. It installs in five recorded phases
+Installs otter from the live ISO onto one disk, or into a partition or free
+space alongside what the machine already has. On the default path it asks three
+things - the disk, the role (server or client) and the host name - and every
+answer has a default Enter accepts. It installs in five recorded phases
 (partition, base, packages, configure, bootloader) and ends on a screen that
 says what the machine does next.
 
@@ -88,7 +96,20 @@ says what the machine does next.
   --phase NAME        re-run one phase of an existing install (partition,
                       base, packages, configure, bootloader). Mostly for a
                       repair; phases are idempotent.
-  --disk DEV          the disk to install to, instead of asking (/dev/vda).
+  --target DEV        what to install into, instead of asking: a whole disk
+                      (/dev/vda, erased and laid out as Otter's own) or a
+                      partition (/dev/nvme0n1p5, which becomes Otter's root and
+                      is the only thing written). --disk is the old name and
+                      still works.
+  --free SIZE         with a whole disk as the target, create one partition of
+                      SIZE (40G) in the disk's free space instead of taking the
+                      disk: no existing partition is moved or resized.
+  --esp DEV           the EFI system partition an alongside install adds its
+                      loader to. Default: the only ESP the machine has, or the
+                      one on the target's disk.
+  --wipe-partition    allow --target to format a partition that already carries
+                      a filesystem. Without it such a partition is refused: it
+                      is somebody's data.
   --role ROLE         server or client, instead of asking.
   --hostname NAME     the machine's name, instead of asking.
   --admin-user NAME   the human account (default: otter).
@@ -227,33 +248,154 @@ on_exit() {
 # skipped when the matching flag answered it already, which is what --auto and
 # a script use: the answers come from somewhere else, the code below does not.
 
-disk_in_list() {
-    list_target_disks | cut -d'|' -f1 | grep -qxF -- "$1"
-}
-
-# validate_disk <dev> -> 0 when it is a whole disk this installer may erase
-validate_disk() {
-    local dev=$1 problem=
-    if [[ $dev != /dev/* || ! -b $dev ]]; then
-        problem="is not a block device"
-    elif ! disk_in_list "$dev"; then
-        problem="is not a whole disk this installer can see (a partition, or the live medium?)"
-    elif disk_is_busy "$dev"; then
-        problem="is mounted; refusing to touch it"
+# resolve_target <dev> -> decide what kind of install that device means.
+# Nothing is written: this is the same evidence the prompt and the plan screen
+# read, and the partition phase reads it again before the first write.
+resolve_target() {
+    local dev=$1 problem parent
+    if ! problem=$(target_problem "$dev"); then
+        warn "'$dev' cannot be the target: $problem"
+        return 1
     fi
-    [[ -z $problem ]] && return 0
-    warn "'$dev' $problem"
-    return 1
+    if device_attrs "$dev" && [[ $DEV_TYPE == part ]]; then
+        if [[ -n $FREE_ARG ]]; then
+            warn "--free needs a whole disk; '$dev' is a partition"
+            return 1
+        fi
+        parent=$(lsblk -no PKNAME -- "$dev" 2>/dev/null | head -n1)
+        if [[ -z $parent ]]; then
+            warn "cannot tell which disk '$dev' is on; refusing to guess"
+            return 1
+        fi
+        TARGET_MODE=partition
+        ROOT_PART=$dev
+        DISK=/dev/$parent
+        TARGET_DESCRIPTION=$(describe_partition "$dev")
+        info "target: $dev ($TARGET_DESCRIPTION), alongside what is already on $DISK"
+        return 0
+    fi
+    DISK=$dev
+    if [[ -n $FREE_ARG ]]; then
+        if ! problem=$(free_space_problem "$DISK" "$FREE_ARG"); then
+            warn "'$DISK' cannot take a $FREE_ARG partition: $problem"
+            return 1
+        fi
+        TARGET_MODE=space
+        FREE_SIZE=$FREE_ARG
+        TARGET_DESCRIPTION="a new $FREE_SIZE partition"
+        info "target: $FREE_SIZE of the free space on $DISK, alongside what is already there"
+        return 0
+    fi
+    TARGET_MODE=disk
+    DISK_DESCRIPTION=$(lsblk -dnro SIZE,MODEL -- "$DISK" 2>/dev/null | head -n1)
+    info "disk: $DISK (whole disk, erased)"
 }
 
-choose_disk() {
-    local -a paths=() sizes=() models=()
-    local path size model i answer
+# choose_esp -> ESP_PART, for an alongside install: the one on the target's
+# disk when there is one, otherwise the question, otherwise a refusal. The ESP
+# is never formatted: it is the machine's own boot partition and only gains
+# this install's own directory, its entry and a firmware boot entry.
+choose_esp() {
+    local -a devs=() sizes=() labels=()
+    local dev size fstype label mnt i answer problem preferred=
 
-    while IFS='|' read -r path size model; do
+    alongside || return 0
+
+    if [[ $FW != uefi ]]; then
+        die "an alongside install needs UEFI. This console booted in BIOS/legacy mode,
+    where the installer writes the disk's master boot record - which belongs to
+    the system already on it. Install onto a whole disk instead."
+    fi
+
+    if [[ -n $ESP_ARG ]]; then
+        problem=$(esp_problem "$ESP_ARG") || die "the --esp value is unusable: $problem"
+        ESP_PART=$ESP_ARG
+        if ! problem=$(esp_room_problem "$ESP_PART"); then
+            die "$ESP_PART cannot take this install: $problem.
+    Free space on it, or name another with --esp. Nothing was written."
+        fi
+        info "efi system partition: $ESP_PART ($(describe_partition "$ESP_PART")), --esp"
+        return
+    fi
+
+    while IFS='|' read -r dev size fstype label mnt; do
+        devs+=("$dev")
+        sizes+=("$size")
+        labels+=("$label")
+    done < <(esp_candidates)
+    ((${#devs[@]})) || die "no EFI system partition found on this machine, and an alongside install needs the one your existing system already boots from.
+    If this machine has none (a BIOS boot, or a disk with no ESP), install onto a
+    whole disk instead."
+    preferred=$(esp_for "${ROOT_PART:-$DISK}" || true)
+
+    if ((${#devs[@]} == 1)); then
+        ESP_PART=${devs[0]}
+        if ! problem=$(esp_room_problem "$ESP_PART"); then
+            die "$ESP_PART cannot take this install: $problem.
+    Free space on it, or name another with --esp. Nothing was written."
+        fi
+        info "efi system partition: $ESP_PART ($(describe_partition "$ESP_PART")), the only one"
+        return
+    fi
+
+    if ((AUTO)); then
+        [[ -n $preferred ]] || die "this machine has ${#devs[@]} EFI system partitions and --auto will not guess between them: ${devs[*]}
+    Pass the one to use with --esp /dev/..."
+        ESP_PART=$preferred
+        if ! problem=$(esp_room_problem "$ESP_PART"); then
+            die "$ESP_PART cannot take this install: $problem.
+    Free space on it, or name another with --esp. Nothing was written."
+        fi
+        info "efi system partition: $ESP_PART (--auto: the one on $DISK)"
+        return
+    fi
+
+    step "Boot partition"
+    say "  A UEFI install needs an EFI system partition. This one is used as it is:"
+    say "  nothing on it is formatted, and your existing loader stays where it is."
+    say "  This install adds /$ESP_OWN_DIR (one subdirectory of its own) and one"
+    say "  loader entry. If this ESP has no loader of its own, Otter installs"
+    say "  its own and a firmware boot entry 'Otter'; if it has one, the entry"
+    say "  appears in that machine's existing boot menu."
+    say ""
+    for i in "${!devs[@]}"; do
+        printf '  %d) %-12s %5s  %s%s\n' "$((i + 1))" "${devs[$i]}" "${sizes[$i]}" \
+            "${labels[$i]:-(no label)}" \
+            "$([[ ${devs[$i]} == "$preferred" ]] && printf '  (on %s)' "$DISK")"
+    done
+    say ""
+    while :; do
+        ask "EFI system partition (number, or /dev/...; Enter for 1)" 1
+        answer=$REPLY
+        if [[ $answer =~ ^[0-9]+$ ]]; then
+            if ((answer < 1 || answer > ${#devs[@]})); then
+                warn "pick a number from 1 to ${#devs[@]}"
+                continue
+            fi
+            ESP_PART=${devs[answer - 1]}
+        else
+            problem=$(esp_problem "$answer") || { warn "$problem"; continue; }
+            ESP_PART=$answer
+        fi
+        problem=$(esp_room_problem "$ESP_PART") && break
+        warn "$ESP_PART cannot take this install: $problem"
+        ESP_PART=
+    done
+    info "efi system partition: $ESP_PART ($(describe_partition "$ESP_PART"))"
+}
+
+# The two questions' targets: the device, then (for an alongside install) the
+# ESP. One function so every caller - the prompt, --auto and the flags - lands
+# in the same state before the plan screen reads it.
+choose_target() {
+    local -a paths=() sizes=() models=() frees=()
+    local path size model free i answer dev rest problem
+
+    while IFS='|' read -r path size model free; do
         paths+=("$path")
         sizes+=("$size")
         models+=("$model")
+        frees+=("${free:-none}")
     done < <(list_target_disks)
 
     step "Target disk"
@@ -266,44 +408,60 @@ $(lsblk -o NAME,SIZE,TYPE,MODEL 2>&1 | sed 's/^/      /')"
     say "  other operating system, every file on it. There is no undo."
     say ""
     for i in "${!paths[@]}"; do
-        printf '  %d) %-10s %6s  %s\n' "$((i + 1))" "${paths[$i]}" "${sizes[$i]}" "${models[$i]}"
+        printf '  %d) %-12s %6s  %-22s free: %s\n' "$((i + 1))" "${paths[$i]}" \
+            "${sizes[$i]}" "${models[$i]}" "${frees[$i]}"
     done
     say ""
+    say "  To keep what is already on this machine, answer with a partition"
+    say "  (/dev/nvme0n1p5), or \"<disk> <size>\" to make one in a disk's free"
+    say "  space (\"/dev/nvme0n1 40G\"). Only that partition is written."
+    say ""
 
-    if [[ -n $DISK_ARG ]]; then
-        validate_disk "$DISK_ARG" || die "the --disk value is unusable: nothing was changed"
-        DISK=$DISK_ARG
-        i=$(printf '%s\n' "${paths[@]}" | grep -nxF -- "$DISK" | cut -d: -f1 || true)
-        DISK_DESCRIPTION="$(sizes[i - 1]), ${models[i - 1]}"
-        info "disk: $DISK (--disk)"
-        return
-    fi
-
-    if (( AUTO )); then
-        DISK=${paths[0]}
-        validate_disk "$DISK" || die "the first disk is not installable: nothing was changed"
-        DISK_DESCRIPTION="${sizes[0]}, ${models[0]}"
-        info "auto: disk $DISK (the first of ${#paths[@]})"
-        return
-    fi
-
-    while :; do
-        ask "Disk (number, or /dev/...; Enter for 1)" 1
-        answer=$REPLY
-        if [[ $answer =~ ^[0-9]+$ ]]; then
-            if ((answer < 1 || answer > ${#paths[@]})); then
-                warn "pick a number from 1 to ${#paths[@]}"
-                continue
-            fi
-            DISK=${paths[answer - 1]}
-            DISK_DESCRIPTION="${sizes[answer - 1]}, ${models[answer - 1]}"
+    if [[ -n $TARGET_ARG ]]; then
+        resolve_target "$TARGET_ARG" || die "the --target value is unusable: nothing was changed"
+    elif ((AUTO)); then
+        # --auto keeps its promise: the first disk, whole, exactly as before.
+        if [[ -n $FREE_ARG ]]; then
+            resolve_target "${paths[0]}" || die "the first disk cannot take a $FREE_ARG partition: nothing was changed"
         else
-            validate_disk "$answer" || continue
-            DISK=$answer
-            DISK_DESCRIPTION=$(lsblk -dnro SIZE,MODEL "$DISK")
+            DISK=${paths[0]}
+            TARGET_MODE=disk
+            TARGET_DESCRIPTION=
+            problem=$(target_problem "$DISK") || die "the first disk is not installable: $problem"
+            DISK_DESCRIPTION="${sizes[0]}, ${models[0]}"
+            info "auto: disk $DISK (the first of ${#paths[@]})"
         fi
-        break
-    done
+    else
+        while :; do
+            ask "Disk (number, or /dev/...; Enter for 1)" 1
+            answer=$REPLY
+            if [[ $answer =~ ^[0-9]+$ ]]; then
+                if ((answer < 1 || answer > ${#paths[@]})); then
+                    warn "pick a number from 1 to ${#paths[@]}"
+                    continue
+                fi
+                if [[ -n $FREE_ARG ]]; then
+                    resolve_target "${paths[answer - 1]}" || continue
+                else
+                    DISK=${paths[answer - 1]}
+                    TARGET_MODE=disk
+                    TARGET_DESCRIPTION=
+                    DISK_DESCRIPTION="${sizes[answer - 1]}, ${models[answer - 1]}"
+                fi
+                break
+            fi
+            read -r dev rest <<<"$answer"
+            if [[ -n $rest ]]; then
+                FREE_ARG=$rest
+                resolve_target "$dev" || { FREE_ARG=; continue; }
+                break
+            fi
+            resolve_target "$answer" || continue
+            break
+        done
+    fi
+
+    choose_esp
 }
 
 choose_role() {
@@ -368,19 +526,59 @@ choose_hostname() {
     HOSTNAME=$answer
 }
 
+# Exactly what will and will not be written, before anything is. For a whole
+# disk this is the line it always was; for an alongside install it names the
+# partition, what the table gains, what the ESP gains, and everything that is
+# left alone - because "alongside" is a promise the person cannot check until
+# afterwards.
 show_plan() {
+    local wait=5 esp_size='' have=''
     step "Plan"
-    printf '  %-12s %s\n' "disk" "$DISK${DISK_DESCRIPTION:+ ($DISK_DESCRIPTION)}, erased completely"
-    printf '  %-12s %s\n' "firmware" "$(firmware_summary "$FW")"
+    if alongside; then
+        wait=10
+        case $TARGET_MODE in
+            partition)
+                printf '  %-12s %s\n' "installs into" "$ROOT_PART ($TARGET_DESCRIPTION), formatted ext4"
+                printf '  %-12s %s\n' "" "and labelled otter-root: it becomes this machine's Otter root"
+                printf '  %-12s %s\n' "partition" "the table on $DISK is not changed: no partition is created,"
+                printf '  %-12s %s\n' "" "resized, moved or renumbered"
+                ;;
+            space)
+                printf '  %-12s %s\n' "installs into" "one new $FREE_SIZE partition in the free space on $DISK,"
+                printf '  %-12s %s\n' "" "formatted ext4 and labelled otter-root"
+                printf '  %-12s %s\n' "partition" "the table on $DISK gains that one partition; every existing"
+                printf '  %-12s %s\n' "" "partition keeps its number, its start and its size"
+                ;;
+        esac
+        have=$(esp_free_bytes "$ESP_PART" 2>/dev/null || true)
+        [[ -n $have ]] && esp_size="$(human_size "$have") free"
+        printf '  %-12s %s\n' "esp" "$ESP_PART${esp_size:+ ($esp_size)} is used as it is, never formatted:"
+        printf '  %-12s %s\n' "" "adds /$ESP_OWN_DIR (one subdirectory of its own) and one"
+        printf '  %-12s %s\n' "" "loader entry; a firmware entry 'Otter' only when this ESP"
+        printf '  %-12s %s\n' "" "has no loader of its own to list the entry in"
+        printf '  %-12s %s\n' "not touched" "any other partition, on this disk or any other; your existing"
+        printf '  %-12s %s\n' "" "boot loader, its menu entries and its default entry; the live medium"
+    else
+        printf '  %-12s %s\n' "disk" "$DISK${DISK_DESCRIPTION:+ ($DISK_DESCRIPTION)}, erased completely"
+    fi
+    printf '  %-12s %s\n' "firmware" "$(plan_firmware_summary "$FW")"
     printf '  %-12s %s\n' "role" "$ROLE, tag $(role_tag "$ROLE")"
     printf '  %-12s %s\n' "host name" "$HOSTNAME"
     printf '  %-12s %s\n' "admin" "$ADMIN_USER (password generated; --admin-password overrides)"
     [[ -n $SSH_KEY_FILE ]] && printf '  %-12s %s\n' "ssh key" "$SSH_KEY_FILE, password auth refused"
     printf '  %-12s %s\n' "phases" "${PHASES[*]}"
     say ""
+    if [[ $ROLE == client ]]; then
+        local bytes
+        bytes=$(device_bytes "$ROOT_PART" 2>/dev/null || true)
+        if [[ -n $bytes ]] && ((bytes < COMFORT_ROOT_BYTES)); then
+            say "  note: $(human_size "$bytes") is tight for a desktop client; 20G or more"
+            say "  is comfortable."
+        fi
+    fi
     if (( ! AUTO )); then
-        say "  Starting in 5 seconds: Ctrl-C now stops before the disk is touched."
-        sleep 5
+        say "  Starting in $wait seconds: Ctrl-C now stops before the disk is touched."
+        sleep "$wait"
     fi
 }
 
@@ -421,9 +619,8 @@ phase_title() {
 
 phase_partition() {
     WROTE_DISK=1
-    say "  $DISK: $(firmware_summary "$FW")"
-    partition_disk "$DISK" "$FW"
-    format_and_mount "$DISK" "$FW"
+    say "  $DISK: $(plan_firmware_summary "$FW")"
+    prepare_target "$FW"
     INSTALL_STARTED=${INSTALL_STARTED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
     state_save || die "cannot record the install plan on $DISK: a resume would have nothing to read"
     lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "$DISK" | sed 's/^/  /'
@@ -479,9 +676,10 @@ phase_configure() {
 
 phase_bootloader() {
     local uuid
-    uuid=$(blkid -s UUID -o value "$(part_path "$DISK" 2)")
-    [[ -n $uuid ]] || die "cannot read the root filesystem's UUID on $DISK"
+    uuid=$(blkid -s UUID -o value "$ROOT_PART")
+    [[ -n $uuid ]] || die "cannot read the root filesystem's UUID on $ROOT_PART"
 
+    assert_esp_room
     install_kernel
     if [[ $FW == uefi ]]; then
         install_boot_uefi "$uuid" "$DISK"
@@ -550,8 +748,20 @@ next_steps_screen() {
     say ""
     say "  role        $ROLE"
     say "  host name   $HOSTNAME"
-    say "  disk        $DISK"
-    say "  firmware    $(firmware_summary "$FW")"
+    if alongside; then
+        say "  target      $ROOT_PART (alongside what was already on $DISK)"
+        if [[ $BOOT_ENTRY_WAY == shared ]]; then
+            say "  boot menu   the machine's own boot menu, which now lists Otter."
+            say "              Its default entry and your existing entries are unchanged."
+        else
+            say "  boot menu   the firmware's 'Otter' entry, which starts"
+            say "              /$ESP_OWN_DIR on $ESP_PART. Your existing boot entry"
+            say "              and its default are unchanged."
+        fi
+    else
+        say "  disk        $DISK"
+    fi
+    say "  firmware    $(plan_firmware_summary "$FW")"
     say "  admin       $ADMIN_USER"
     if [[ -n $pw ]]; then
         say ""
@@ -644,15 +854,25 @@ do_reboot() {
 
 already_installed_screen() {
     step "Already installed"
-    say "  This disk already carries a finished otter install:"
-    printf '  %-12s %s\n' "disk" "$DISK"
-    printf '  %-12s %s\n' "firmware" "$(firmware_summary "$FW")"
+    if alongside; then
+        say "  This target already carries a finished otter install:"
+        printf '  %-12s %s\n' "target" "$ROOT_PART"
+    else
+        say "  This disk already carries a finished otter install:"
+        printf '  %-12s %s\n' "disk" "$DISK"
+    fi
+    printf '  %-12s %s\n' "firmware" "$(plan_firmware_summary "$FW")"
     printf '  %-12s %s\n' "role" "$ROLE"
     printf '  %-12s %s\n' "host name" "$HOSTNAME"
     printf '  %-12s %s\n' "finished" "$(sed -n 's/^updated=//p' "$(state_path)")"
     say ""
-    say "  Nothing was changed. Boot the installed machine, or install again from"
-    say "  scratch (wiping it) with:"
+    if alongside; then
+        say "  Nothing was changed. Boot the installed machine, or install again from"
+        say "  scratch (formatting that partition again) with:"
+    else
+        say "  Nothing was changed. Boot the installed machine, or install again from"
+        say "  scratch (wiping it) with:"
+    fi
     say ""
     say "    $prog --force"
     say ""
@@ -662,8 +882,13 @@ resume_screen() {
     local next
     next=$(phase_next)
     step "Resuming"
-    say "  An install is already started on $DISK, so nothing is wiped."
-    printf '  %-12s %s\n' "firmware" "$(firmware_summary "$FW")"
+    if alongside; then
+        say "  An install is already started in $ROOT_PART, so nothing is wiped."
+        printf '  %-12s %s\n' "target" "$ROOT_PART"
+    else
+        say "  An install is already started on $DISK, so nothing is wiped."
+    fi
+    printf '  %-12s %s\n' "firmware" "$(plan_firmware_summary "$FW")"
     printf '  %-12s %s\n' "role" "$ROLE"
     printf '  %-12s %s\n' "host name" "$HOSTNAME"
     printf '  %-12s %s\n' "admin" "$ADMIN_USER"
@@ -676,25 +901,28 @@ resume_screen() {
 }
 
 # ---------------------------------------------------------------------------
-# Finding what is already on a disk.
+# Finding an install that is already there.
 
-# probe_install -> 0 when a disk in scope carries an otter install with a state
-# file; $TARGET is then mounted and the state loaded.
+# probe_install -> 0 when exactly one otter root in scope carries a state file;
+# $TARGET is then mounted and the state loaded.
+#
+# The search is over partitions, not disks: an otter root may be one partition
+# among several on a disk that belongs to another system. Two otter roots are a
+# refusal, not a guess - picking one at random is how a resume would continue
+# the wrong machine.
 probe_install() {
-    local -a disks=()
-    local disk
-    if [[ -n $DISK_ARG ]]; then
-        disks=("$DISK_ARG")
-    else
-        mapfile -t disks < <(list_target_disks | cut -d'|' -f1)
+    local -a parts=()
+    local detail
+    mapfile -t parts < <(resume_candidates ${TARGET_ARG:+"$TARGET_ARG"})
+    ((${#parts[@]})) || return 1
+    if ((${#parts[@]} > 1)); then
+        detail=$(otter_root_parts | sed 's/^/    /')
+        die "$((${#parts[@]})) partitions carry an otter root, so a resume would have to guess:
+$detail
+    Pass the one to continue with: $prog --resume --target /dev/..."
     fi
-    for disk in "${disks[@]}"; do
-        if mount_existing_install "$disk"; then
-            DISK=$disk
-            return 0
-        fi
-    done
-    return 1
+    mount_existing_install "${parts[0]}" || return 1
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -714,11 +942,22 @@ parse_args() {
                 phase_known "$ONLY_PHASE" || die "unknown phase '$ONLY_PHASE' (try ${PHASES[*]})"
                 RESUME=1
                 ;;
-            --disk)
+            --target | --disk)
                 shift
-                DISK_ARG=${1:-}
-                [[ -n $DISK_ARG ]] || die "--disk needs a device"
+                TARGET_ARG=${1:-}
+                [[ -n $TARGET_ARG ]] || die "--target needs a device"
                 ;;
+            --esp)
+                shift
+                ESP_ARG=${1:-}
+                [[ -n $ESP_ARG ]] || die "--esp needs a device"
+                ;;
+            --free)
+                shift
+                FREE_ARG=${1:-}
+                [[ -n $FREE_ARG ]] || die "--free needs a size (40G)"
+                ;;
+            --wipe-partition) WIPE_PARTITION=1 ;;
             --role)
                 shift
                 ROLE_ARG=${1:-}
@@ -769,8 +1008,9 @@ main() {
     say "Three questions - the disk, the role, the host name - then five phases"
     say "and a summary:"
     say "  ${PHASES[*]}"
-    say "UEFI and BIOS both install. It erases the disk it is told to and nothing"
-    say "else."
+    say "UEFI and BIOS both install. A whole disk is erased and laid out as Otter's"
+    say "own; a partition (or free space on a disk) installs alongside what is"
+    say "already there and writes nothing outside it. Nothing else is touched."
     say ""
 
     CURRENT_FW=$(firmware_mode)
@@ -801,11 +1041,14 @@ main() {
         fi
 
         if (( FORCE )); then
-            say "  --force: the install on $DISK is dropped and the disk is wiped again."
+            if alongside; then
+                say "  --force: the install in $ROOT_PART is dropped and that partition is formatted again."
+            else
+                say "  --force: the install on $DISK is dropped and the disk is wiped again."
+            fi
             state_drop
             umount -R -- "$TARGET" 2>/dev/null || true
             FW=$CURRENT_FW
-            DISK=
             COMPLETED=()
             FAILED_PHASE=
             INSTALL_STARTED=
@@ -818,9 +1061,9 @@ main() {
             return 0
         fi
     elif (( RESUME )); then
-        die "no otter install was found on any disk, so there is nothing to resume.
+        die "no otter install was found, so there is nothing to resume.
     An interrupted install leaves /.otter-install-state on its root filesystem;
-    none of the disks attached carries one. Run '$prog' to install."
+    no partition attached carries one. Run '$prog' to install."
     fi
 
     # A probe that found an otter root with no usable state file resets these;
@@ -828,7 +1071,7 @@ main() {
     [[ -z $FW ]] && FW=$CURRENT_FW
 
     if [[ -z $DISK ]]; then
-        choose_disk
+        choose_target
     fi
     if [[ -z $ROLE ]]; then
         choose_role
