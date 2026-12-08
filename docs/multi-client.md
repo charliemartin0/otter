@@ -15,7 +15,7 @@ A server advertises exactly two things:
 
 1. the tag **`tag:raft-server`** (it comes from the auth key the server joined
    with, not from the role the installer was told), and
-2. a **MagicDNS name**, such as `otter.tail5d9112.ts.net`.
+2. a **MagicDNS name**, such as `otter.tailnet-abc.ts.net`.
 
 That is the whole discovery contract. Nothing else is advertised, and **no otter
 file records a server's address**. `otter-client` reads `tailscale status
@@ -51,9 +51,9 @@ server$ sudo otter-raft add-client --name desk
          otter-client join tskey-auth-…
 
 desk$   sudo otter-client join tskey-auth-…
-        joined desk.tail5d9112.ts.net (100.64.0.6)  tags: tag:raft-client
-        server: otter.tail5d9112.ts.net -> 100.76.229.51
-        path: ssh root@otter.tail5d9112.ts.net (tailnet 100.76.229.51) answered a no-op
+        joined desk.tailnet-abc.ts.net (100.64.0.6)  tags: tag:raft-client
+        server: otter.tailnet-abc.ts.net -> 100.64.0.1
+        path: ssh root@otter.tailnet-abc.ts.net (tailnet 100.64.0.1) answered a no-op
         ready: otter-client ssh    otter-client doctor
 ```
 
@@ -70,7 +70,7 @@ The server can see the result:
 server$ sudo otter-raft clients
 HOSTNAME                     TAILNET IP       STATE    JOINED               LAST SEEN
 desk                         100.64.0.6       online   2026-12-07T11:40:12Z 2026-12-07T11:42:01Z
-laptop                       100.102.1.61     online   2026-12-07T11:31:08Z 2026-12-07T11:42:03Z
+laptop                       100.64.0.2       online   2026-12-07T11:31:08Z 2026-12-07T11:42:03Z
 ```
 
 `JOINED` is the node's creation time in the tailnet — how young its key is —
@@ -82,8 +82,8 @@ for a client that is currently off.
 ```sh
 laptop$ otter-client servers
 HOST                            STATE    SSH         LATENCY      LAST SEEN              PREFERRED
-otter.tail5d9112.ts.net         online   tailscale   12 ms direct now                    *
-otter-2.tail5d9112.ts.net       offline  openssh     -            2026-12-06T17:04:11Z  -
+otter.tailnet-abc.ts.net        online   tailscale   12 ms direct now                    *
+otter-2.tailnet-abc.ts.net      offline  openssh     -            2026-12-06T17:04:11Z  -
 ```
 
 - **reachability** is the tailnet's `Online` plus a Tailscale-level ping; an
@@ -95,7 +95,7 @@ otter-2.tail5d9112.ts.net       offline  openssh     -            2026-12-06T17:
 - `--json` returns the same rows for a script:
 
   ```json
-  [{"name":"otter.tail5d9112.ts.net","host":"otter","online":true,
+  [{"name":"otter.tailnet-abc.ts.net","host":"otter","online":true,
     "reachable":true,"latency_ms":12,"route":"direct","last_seen":null,
     "tags":["tag:raft-server"],"tailscale_ssh":true,"preferred":true}]
   ```
@@ -124,8 +124,8 @@ not a second implementation.
 ```sh
 laptop$ otter-client ssh                          # preference, or the only one, or a prompt
 laptop$ otter-client ssh --to otter -- uptime     # one session on a named server
-laptop$ otter-client prefer otter.tail5d9112.ts.net
-preferred server: otter.tail5d9112.ts.net  (tag:raft-server, a name, never an address)
+laptop$ otter-client prefer otter.tailnet-abc.ts.net
+preferred server: otter.tailnet-abc.ts.net  (tag:raft-server, a name, never an address)
 laptop$ otter-client prefer                       # show it
 laptop$ otter-client prefer --clear               # back to the tailnet's answer
 ```
@@ -145,9 +145,9 @@ On the server:
 
 ```sh
 server$ sudo otter-raft revoke laptop
-Revoke client 'laptop' (100.102.1.61, online) from the tailnet?
+Revoke client 'laptop' (100.64.0.2, online) from the tailnet?
 It loses tailnet access at once and must join again with a new key. [y/N] y
-revoked laptop (100.102.1.61) from the tailnet: its node key is invalidated and it can no longer reach the raft
+revoked laptop (100.64.0.2) from the tailnet: its node key is invalidated and it can no longer reach the raft
 server$ sudo otter-raft clients
 HOSTNAME                     TAILNET IP       STATE    JOINED               LAST SEEN
 desk                         100.64.0.6       online   2026-12-07T11:40:12Z 2026-12-07T11:42:20Z

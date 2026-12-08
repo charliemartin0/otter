@@ -121,7 +121,7 @@ cat >"$DEVICES" <<'EOF'
    "created":"2026-12-05T09:00:00Z",
    "lastSeen":"2026-12-05T10:00:00Z","tags":["tag:raft-client"]},
   {"id":"11111","nodeId":"nOTTER","hostname":"otter-1","name":"otter-1.tailnet-abc.ts.net",
-   "addresses":["100.76.229.51"],"connectedToControl":true,
+   "addresses":["100.64.0.1"],"connectedToControl":true,
    "lastSeen":"2026-12-06T21:00:00Z","tags":["tag:raft-server"]}
 ]}
 EOF

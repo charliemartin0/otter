@@ -186,7 +186,7 @@ server_ok() {
 client_ok() {
     export OTTER_HOST_CONF=$here/host-client.conf
     export OTTER_CLIENT_STATUS=$here/status-client.json
-    export STUB_IDENTITY='100.110.81.59 58312 22'
+    export STUB_IDENTITY='100.64.0.2 58312 22'
     export STUB_IDENTITY_USER=root
     export STUB_TAILSCALE_MESSAGE=''
     export STUB_SSH_MESSAGE=''
@@ -225,7 +225,7 @@ out=$("$status" 2>&1)
 rc=$?
 expect_eq "server: the whole report exits 0" 0 "$rc"
 expect_in "server: role names the machine and otter-holt" "server (raft-server)" "$out"
-expect_in "server: the tailnet name and address" "raft-server.tailnet-abc.ts.net (100.126.3.61)" "$out"
+expect_in "server: the tailnet name and address" "raft-server.tailnet-abc.ts.net (100.64.0.5)" "$out"
 expect_in "server: the record and the tailnet agree on the tag" "tag:raft-server (the record and the tailnet agree)" "$out"
 expect_in "server: the kit is active with a running container" "kit: Up 12 minutes" "$out"
 expect_in "server: the image, Dock version and build date" "Dock 0.11.0, built 2026-12-07 09:55 UTC" "$out"
@@ -363,7 +363,7 @@ rc=$?
 expect_eq "client: the whole report exits 0" 0 "$rc"
 expect_in "client: the server the tag resolves to" "raft-server.tailnet-abc.ts.net (online" "$out"
 expect_in "client: the path ssh uses" "tailscale: root@raft-server.tailnet-abc.ts.net" "$out"
-expect_in "client: the identity the server sees" "root from 100.110.81.59 (the server's SSH_CLIENT)" "$out"
+expect_in "client: the identity the server sees" "root from 100.64.0.2 (the server's SSH_CLIENT)" "$out"
 expect_in "client: the client package is current" "otter-client 0.1.0-3 (current)" "$out"
 
 json=$("$status" --json 2>&1)
@@ -378,7 +378,7 @@ expect_eq "client --json: the identity is this node's own" true \
 client_ok
 jq '.Peer.nServer2 = {"ID":"nServer2","HostName":"raft-server-2",
     "DNSName":"raft-server-2.tailnet-abc.ts.net.","OS":"linux","Online":true,
-    "TailscaleIPs":["100.126.3.62"],"Tags":["tag:raft-server"],
+    "TailscaleIPs":["100.64.0.6"],"Tags":["tag:raft-server"],
     "SSH_HostKeys":["ssh-ed25519 AAAA"],"LastSeen":"2026-12-07T09:40:00Z"}' \
     "$here/status-client.json" >"$state/status-many.json"
 cp "$here/host-client.conf" "$state/pref.conf"
@@ -391,10 +391,10 @@ expect_eq "client: a preference picks among several servers" \
 
 # --- a connection the server saw from another address is broken ----------
 client_ok
-out=$(STUB_IDENTITY='100.81.90.45 40000 22' "$status" --check identity 2>&1)
+out=$(STUB_IDENTITY='100.64.0.3 40000 22' "$status" --check identity 2>&1)
 expect_eq "client --check identity: a foreign source address is broken" 2 $?
-expect_in "client: names the address the server saw" "100.81.90.45" "$out"
-expect_in "client: names this machine's address" "100.110.81.59" "$out"
+expect_in "client: names the address the server saw" "100.64.0.3" "$out"
+expect_in "client: names this machine's address" "100.64.0.2" "$out"
 
 # --- a password-only path is reachable, but its identity is unknown ------
 client_ok
@@ -474,14 +474,14 @@ client_ok
 out=$("$resolve" 2>&1)
 expect_eq "otter-resolve: exit 0 on a reachable path" 0 $?
 expect_in "otter-resolve: names the target" "root@raft-server.tailnet-abc.ts.net" "$out"
-expect_in "otter-resolve: prints the identity" "root from 100.110.81.59" "$out"
+expect_in "otter-resolve: prints the identity" "root from 100.64.0.2" "$out"
 expect_missing "otter-resolve: no warning when the identity is this node" "warning" "$out"
 
 json=$("$resolve" --json 2>&1)
 expect_eq "otter-resolve --json: parses and says found" "true 2" \
     "$(printf '%s' "$json" | jq -r '"\(.found) \(.matches)"')"
 
-out=$(STUB_IDENTITY='100.81.90.45 40000 22' "$resolve" 2>&1)
+out=$(STUB_IDENTITY='100.64.0.3 40000 22' "$resolve" 2>&1)
 expect_in "otter-resolve: warns when the source is not this node" "not this machine's tailnet address" "$out"
 
 out=$("$resolve" --no-probe 2>&1)
