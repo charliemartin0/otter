@@ -73,8 +73,10 @@ class Session:
         finally:
             self.serial.close(note=False)
         serial = console.Serial(self.vm.sock, self.evidence.path(f"{self.vm.ident}.console.log"))
-        serial.expect(re.escape(self.vm.hostname) + r" login: ", timeout)
-        return login(self.vm, serial, self.evidence, self.password, self.user)
+        # login() waits for the login prompt itself and answers it; consuming it
+        # here first left the prompt unanswered and the wait never satisfied
+        # (found at $14:12, the second boot of the github scenario).
+        return login(self.vm, serial, self.evidence, self.password, self.user, timeout=timeout)
 
 
 # The first boot's questions, in the order the wizard asks them: pairing (a
