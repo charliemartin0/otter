@@ -364,8 +364,11 @@ def step_pair(ctx, step):
         serial.send(ctx.password, secret=True)
     except TimeoutError:
         pass
-    serial.expect(r"Pair this machine with Capy|Waiting for approval|Code\s+", 300)
-    m = serial.expect(r"Code\s+([A-Z0-9]{4}-[A-Z0-9]{4})", 180)
+    # `Code  <bold>XXXX-XXXX<reset>`: the bold is in the byte stream, so the
+    # pattern steps over the escape sequences. One expect, not "Code" followed
+    # by the code: the first marker consumes the word the second waits for, and
+    # a real approval ($13:27, code TGSK-CQMN) was lost to exactly that.
+    m = serial.expect(r"Code\s+(?:\x1b\[[0-9;]*m)*([A-Z0-9]{4}-[A-Z0-9]{4})", 300)
     code = m.group(1).decode()
     link = ""
     with open(serial.logpath, "rb") as fh:
