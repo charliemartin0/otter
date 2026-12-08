@@ -339,7 +339,7 @@ def step_pair(ctx, step):
     mark = uuid.uuid4().hex[:8]
     paired = guest.run(
         f"OTTER_CACHED_MARK={mark}; "
-        "sudo -n test -f /var/lib/otter/kits/kit-1/dock/credential.json "
+        "sudo -n test -f /var/lib/otter/kits/kit-1/home/dock/credential.json "
         '&& echo "OTTER-CACHED-$OTTER_CACHED_MARK"',
         timeout=60)
     if f"OTTER-CACHED-{mark}" in paired.output:
@@ -367,23 +367,40 @@ def step_pair(ctx, step):
     if link:
         print(f">>> {link}", flush=True)
 
-    seen = False
+    seen = ""
     deadline = time.time() + timeout
     select = re.compile(rb"(?:\xe2\x97\x8b|\xe2\x97\x8f|\xe2\x9d\xaf)[^\n]{0,30}(?:Yes|No)")
+    # otter-pair asks `[Y/n]` on stdin once the approval lands; an earlier flow
+    # had dock ask with an inline select. Wait for whichever appears and answer
+    # that one, instead of waiting for the shape this harness remembers.
+    prompt = re.compile(rb"Accept it here and save the pairing\? \[Y/n\]: ")
+    already = re.compile(rb"This machine is already paired; nothing to do")
     while time.time() < deadline:
         serial._pump(1.0)
         tail = serial.buf[-3000:]
+        if prompt.search(tail):
+            seen = "prompt"
+            break
         if select.search(tail):
-            seen = True
+            seen = "select"
+            break
+        if already.search(tail):
+            seen = "already"
             break
     if not seen:
         vm.stop()
-        raise AssertionError(f"no approval and no dock confirmation within {timeout:.0f}s; the VM was powered off "
-                             f"from {vm.pidfile.name}. The code was {code}.")
-    serial.note("dock's inline select: move left to Yes, then Enter")
-    serial._write(b"\x1b[D")
-    time.sleep(1.5)
-    serial._write(b"\r")
+        raise AssertionError(f"no approval and no pairing confirmation within {timeout:.0f}s; the VM was powered "
+                             f"off from {vm.pidfile.name}. The code was {code}.")
+    if seen == "already":
+        serial.note("otter-holt pair reports this machine is already paired; the credential is the proof below")
+    elif seen == "prompt":
+        serial.note("otter-pair asks [Y/n]: Yes is the default")
+        serial._write(b"y\r")
+    else:
+        serial.note("dock's inline select: move left to Yes, then Enter")
+        serial._write(b"\x1b[D")
+        time.sleep(1.5)
+        serial._write(b"\r")
     serial.expect(r"Paired|paired|Connected|Pairing declined|Error|error", 240)
     time.sleep(5)
     serial.intr()
@@ -392,8 +409,12 @@ def step_pair(ctx, step):
     except TimeoutError:
         vm.stop()
         raise AssertionError("paired, but dock held the console; the VM was powered off from its pidfile")
-    check = guest.run("sudo -n test -f /var/lib/otter/kits/kit-1/dock/credential.json && echo credential-present", timeout=60)
-    if "credential-present" not in check.output:
+    check = guest.run(
+        f"OTTER_CRED_MARK={mark}; "
+        "sudo -n test -f /var/lib/otter/kits/kit-1/home/dock/credential.json "
+        '&& echo "OTTER-CRED-$OTTER_CRED_MARK"',
+        timeout=60)
+    if f"OTTER-CRED-{mark}" not in check.output:
         raise AssertionError(f"no pairing credential after the confirmation:\n{check.output}")
     ctx.state[f"paired:{vm.ident}"] = True
     return f"paired with code {code}"
