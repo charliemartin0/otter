@@ -1,0 +1,15 @@
+# Otter: the AC rule is an event, not a poll.
+#
+# A cable moved is a `change` on the power_supply device that carries it. This
+# rule runs otter-power, which decides whether the role's rule still asks for
+# the profile the daemon is showing - the daemon itself is the only thing that
+# moves the profile. `add` is deliberately not matched: it is the coldplug event
+# at boot, which otter-power.service already covers, and two paths starting the
+# same apply would race for no gain.
+#
+# Both adapter types are matched: a laptop's brick is `Mains`, a USB-C-only
+# machine reports the port as `USB`, and both are the cable a person unplugs.
+# Machines with neither (a desktop, a server) never emit this event, so the rule
+# costs them nothing.
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}=="Mains", RUN+="/usr/bin/otter-power apply"
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}=="USB", RUN+="/usr/bin/otter-power apply"

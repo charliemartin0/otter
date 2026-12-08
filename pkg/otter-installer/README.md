@@ -224,6 +224,17 @@ or `kwin` is installed in its target.
 
 Design and the decisions behind it: `docs/design/client-role.md`.
 
+**both roles** — the power stack: `power-profiles-daemon`, `python-gobject` (what
+`powerprofilesctl` imports) and `otter-power`, installed by `install_power_stack`
+in `packages` and asserted by `assert_power_stack` in `configure` (`lib/power.sh`).
+The rule itself is `otter-power`'s, by role: a client is balanced on AC and
+power-saver on battery, a server is performance always. The installer's job is
+the one thing a package cannot enforce on its own — before installing, it looks
+on the *target* for tlp, auto-cpufreq, tuned or system76-power and, finding one,
+installs neither the driver nor the command, prints which daemon won, and records
+it in `/var/lib/otter/power-driver`. One owner of the same state, or a report
+saying who has it. `docs/power.md` is the person-facing page.
+
 **server** — `pkg/otter-holt/README.md` steps 1-7 in order, in the phases the
 installer now prints:
 

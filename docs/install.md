@@ -262,8 +262,8 @@ Every run installs in the same six steps, and each one is printed as it starts:
 | --- | --- |
 | `partition` | the filesystems and the mount at `/mnt` (and the ESP at `/mnt/boot`), and the install state file: a whole-disk install writes a GPT layout first, an alongside install formats the partition it was given (or creates one in free space) and changes nothing else |
 | `base` | `pacman -Sy`, `pacstrap` of the base system, the `[otter]` repo staged onto the target, and the target's own pacman sources |
-| `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set, the device firmware and `otter-client` on a client |
-| `configure` | `/etc/fstab`, host name, locale and time zone, network stack, accounts (the agent user before the admin), sshd, the kit image, this host's `host.conf` and motd, the tailnet join when a key was supplied |
+| `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set, the device firmware and `otter-client` on a client; and, on both, the power stack (`power-profiles-daemon` and `otter-power`) unless another power daemon already owns the machine, in which case the install reports which one won instead ([power](power.md)) |
+| `configure` | `/etc/fstab`, host name, locale and time zone, network stack, accounts (the agent user before the admin), sshd, the kit image, this host's `host.conf` and motd, the role's power policy, the tailnet join when a key was supplied |
 | `bootloader` | kernel and initramfs into `/boot`, then systemd-boot on the ESP or GRUB on the BIOS boot partition, with the entry and assertions |
 | `done` | the summary, the initial password, what the machine does next, and the reboot |
 
@@ -565,4 +565,5 @@ install on an ESP with no loader, fails at install time instead of at boot.
 - [first-boot.md](first-boot.md) - the server's first-boot wizard and pairing
 - [client-desktop.md](client-desktop.md) - the client's desktop and the join
 - [raft.md](raft.md) - the server minting a client's join key
+- [power.md](power.md) - the power profile by role, and how to change it
 - `pkg/otter-installer/README.md` - the installer's own notes for developers

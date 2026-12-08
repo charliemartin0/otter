@@ -1,0 +1,685 @@
+#!/usr/bin/env bash
+# otter-power - the one verb that owns this machine's power profile.
+#
+# One driver (power-profiles-daemon) and one policy. The driver is what Plasma's
+# power applet, `powerprofilesctl` and every laptop already expect; this command
+# never takes a second owner of the same state. It decides *which* profile the
+# driver should be showing - balanced on AC and power-saver on battery for a
+# client, performance always for a server - and it says why, because a profile
+# nobody can explain is a profile nobody can debug.
+#
+# Design: docs/power.md. The event path is
+# /usr/lib/udev/rules.d/60-otter-power.rules on power_supply, so a cable moved
+# takes effect on the event, not on the next poll.
+#
+# Every path a test needs to stand in for is overridable, so the whole policy is
+# checkable with no root, no daemon and no laptop:
+#
+#   OTTER_POWER_SYSFS     /sys/class/power_supply
+#   OTTER_POWER_CPUFREQ   /sys/devices/system/cpu/cpu0/cpufreq
+#   OTTER_POWER_ETC       /etc/otter          (host.conf, power.conf)
+#   OTTER_POWER_RUN       /run/otter/power    (the per-boot override)
+#   OTTER_POWER_PPDCTL    powerprofilesctl
+#   OTTER_POWER_DRIVER_RECORD /var/lib/otter/power-driver
+#   OTTER_POWER_ROLE      the role, instead of reading host.conf
+set -euo pipefail
+
+prog=otter-power
+version=0.1.0
+schema=1
+
+SYSFS=${OTTER_POWER_SYSFS:-/sys/class/power_supply}
+CPUFREQ=${OTTER_POWER_CPUFREQ:-/sys/devices/system/cpu/cpu0/cpufreq}
+ETC=${OTTER_POWER_ETC:-/etc/otter}
+RUNDIR=${OTTER_POWER_RUN:-/run/otter/power}
+PPDCTL=${OTTER_POWER_PPDCTL:-powerprofilesctl}
+DRIVER_RECORD=${OTTER_POWER_DRIVER_RECORD:-/var/lib/otter/power-driver}
+
+HOST_CONF=$ETC/host.conf
+POWER_CONF=$ETC/power.conf
+MANUAL=$RUNDIR/manual
+
+# The closed set the org.freedesktop.UPower.PowerProfiles API defines. PPD may
+# offer fewer of them (a driver without a performance profile lists two), so
+# "available" is always read from the daemon, never assumed from this list.
+PROFILES=(performance balanced power-saver)
+
+# A second owner of the same state. tlp and auto-cpufreq set governors and EPP
+# behind the profile API's back, so a machine running one of them has no single
+# answer to "what profile is this" - the class of bug this distro keeps filing.
+# tlp-pd and tuned-ppd provide the API themselves, and both depend on the
+# daemon they front, so the binary check below catches them too.
+CONFLICTING=(tlp auto-cpufreq tuned-adm system76-power)
+
+AC_TYPES=(Mains USB)
+
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 2
+}
+
+warn() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+}
+
+has() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+    cat <<'EOF'
+usage: otter-power <command> [options]
+
+One driver, one policy: power-profiles-daemon carries the profile, and this
+command decides which one it should be.
+
+  status [--json]
+        The driver, the active profile, the profiles it offers, AC and battery,
+        the CPU governor and EPP - and why the profile is what it is. Exit 0
+        when the machine is doing what its role asks, 1 when it is not (or
+        already is what it should be), 2 when there is no working driver.
+
+  set <performance|balanced|power-saver>
+        Set the profile for this boot. With the rule on, this is a deliberate
+        override: the rule will not move it again until you reboot or run
+        `otter-power auto on`. Plasma's power applet sets the same profile.
+
+  auto on|off
+        The AC/battery rule, persistently. `off` leaves the profile entirely to
+        whoever sets it (the applet, `powerprofilesctl`, or `set`), and takes
+        root because it is machine policy. `on` clears any override and applies
+        the rule now.
+
+  apply
+        Internal: what the udev rule and otter-power.service run. It is not
+        meant to be typed; it does nothing when the rule is off, when a manual
+        override is in force, or when the driver already shows the right
+        profile.
+
+Exit codes follow otter-status: 0 healthy, 1 degraded, 2 broken or misuse.
+
+The rule, by role (from /etc/otter/host.conf):
+
+  client   balanced on AC, power-saver on battery
+  server   performance always, and no battery logic runs at all
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# This machine: role, AC, battery, CPU knobs.
+
+role() {
+    local r=${OTTER_POWER_ROLE:-}
+    if [[ -n $r ]]; then
+        printf '%s\n' "$r"
+        return 0
+    fi
+    r=
+    if [[ -r $HOST_CONF ]]; then
+        # host.conf is systemd's EnvironmentFile format: KEY="value". Parse it
+        # rather than source it - status runs unprivileged and has no business
+        # executing a root-owned file.
+        r=$(sed -nE 's/^[[:space:]]*OTTER_ROLE="?([A-Za-z_-]+)"?[[:space:]]*$/\1/p' \
+            "$HOST_CONF" | tail -n 1)
+    fi
+    printf '%s\n' "${r:-unknown}"
+}
+
+# ac_state -> online | offline | none
+#
+# A laptop's adapter can be a Mains supply or a USB-C one; both report `online`.
+# A machine with neither (a desktop) has no cable to move, and treating it as
+# mains is the honest reading of "no adapter present".
+ac_state() {
+    local d t online seen=0
+    shopt -s nullglob
+    for d in "$SYSFS"/*; do
+        [[ -r $d/type && -r $d/online ]] || continue
+        read -r t <"$d/type" || continue
+        [[ " ${AC_TYPES[*]} " == *" $t "* ]] || continue
+        read -r online <"$d/online" || continue
+        if [[ $online == 1 ]]; then
+            printf 'online\n'
+            return 0
+        fi
+        seen=1
+    done
+    if ((seen)); then printf 'offline\n'; else printf 'none\n'; fi
+}
+
+# supply_mode -> online | offline, the answer the rule works from.
+#
+# A machine can have a battery and no adapter *device*: a USB-C-only laptop
+# whose port is not exposed as a power supply, or a host that hides it. In that
+# case the battery's own state is the only evidence there is, and "discharging"
+# is the honest reading of "not plugged in". A machine with neither adapter nor
+# battery (a desktop) is mains by definition.
+supply_mode() {
+    local a
+    a=$(ac_state)
+    case $a in
+        online|offline)
+            printf '%s\n' "$a"
+            return 0
+            ;;
+    esac
+    if battery_present && [[ $(battery_status) == Discharging ]]; then
+        printf 'offline\n'
+    else
+        printf 'online\n'
+    fi
+}
+
+# battery_percent -> a whole number, or nothing when the machine has no battery
+battery_percent() {
+    local d t now full
+    shopt -s nullglob
+    for d in "$SYSFS"/*; do
+        [[ -r $d/type ]] || continue
+        read -r t <"$d/type" || continue
+        [[ $t == Battery ]] || continue
+        if [[ -r $d/capacity ]]; then
+            read -r now <"$d/capacity" && { printf '%s\n' "$now"; return 0; }
+        fi
+        for pair in "energy_now energy_full" "charge_now charge_full"; do
+            set -- $pair
+            if [[ -r $d/$1 && -r $d/$2 ]]; then
+                read -r now <"$d/$1" || continue
+                read -r full <"$d/$2" || continue
+                ((full > 0)) && { printf '%s\n' "$((now * 100 / full))"; return 0; }
+            fi
+        done
+        return 0
+    done
+    return 0
+}
+
+battery_present() {
+    local d t
+    shopt -s nullglob
+    for d in "$SYSFS"/*; do
+        [[ -r $d/type ]] || continue
+        read -r t <"$d/type" || continue
+        [[ $t == Battery ]] && return 0
+    done
+    return 1
+}
+
+battery_status() {
+    local d t
+    shopt -s nullglob
+    for d in "$SYSFS"/*; do
+        [[ -r $d/type && -r $d/status ]] || continue
+        read -r t <"$d/type" || continue
+        [[ $t == Battery ]] || continue
+        read -r t <"$d/status" && printf '%s\n' "$t"
+        return 0
+    done
+    return 0
+}
+
+sysfs_value() {
+    [[ -r $1 ]] || return 0
+    local v=
+    read -r v <"$1" || return 0
+    printf '%s\n' "$v"
+}
+
+governor() { sysfs_value "$CPUFREQ/scaling_governor"; }
+epp() { sysfs_value "$CPUFREQ/energy_performance_preference"; }
+
+# ---------------------------------------------------------------------------
+# The driver: who owns power profiles here, and what does it say.
+
+# conflict_owner -> the name of the daemon that owns power profiles, if not PPD
+conflict_owner() {
+    local c
+    for c in "${CONFLICTING[@]}"; do
+        if has "$c"; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    # The installer records what it found when it declined to install this
+    # stack ("which one won" has to survive the install, not just the console).
+    if [[ -r $DRIVER_RECORD ]]; then
+        c=$(sysfs_value "$DRIVER_RECORD")
+        if [[ -n $c && $c != none ]]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    fi
+    return 0
+}
+
+ppd_installed() { has "$PPDCTL"; }
+
+# ppd_profile -> the active profile, or nothing when the daemon does not answer
+ppd_profile() {
+    ppd_installed || return 0
+    local p=
+    p=$("$PPDCTL" get 2>/dev/null) || return 0
+    printf '%s\n' "$p"
+}
+
+ppd_version() {
+    ppd_installed || return 0
+    "$PPDCTL" version 2>/dev/null |
+        sed -nE 's/^daemon:[[:space:]]*//p' | tail -n 1
+}
+
+# ppd_available -> the profiles the daemon actually offers, in its own order
+ppd_available() {
+    ppd_installed || return 0
+    local line p
+    while IFS= read -r line; do
+        for p in "${PROFILES[@]}"; do
+            if [[ $line =~ ^[[:space:]*]+$p:[[:space:]]*$ ]]; then
+                printf '%s\n' "$p"
+            fi
+        done
+    done < <("$PPDCTL" list 2>/dev/null || true)
+}
+
+# dbus_profile -> the ActiveProfile property itself, which is the value Plasma's
+# power applet draws. `powerprofilesctl` reads the same property through the
+# same bus, but a second daemon (tlp-pd, tuned-ppd) could answer one path and
+# not the other; comparing the two is how UI/console disagreement is caught
+# instead of reported as a bug later.
+dbus_profile() {
+    local out=
+    if has busctl; then
+        out=$(busctl --system get-property org.freedesktop.UPower.PowerProfiles \
+            /org/freedesktop/UPower/PowerProfiles \
+            org.freedesktop.UPower.PowerProfiles ActiveProfile 2>/dev/null) || out=
+        out=${out#s \"}
+        out=${out%\"}
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if has gdbus; then
+        out=$(gdbus call --system --dest org.freedesktop.UPower.PowerProfiles \
+            --object-path /org/freedesktop/UPower/PowerProfiles \
+            --method org.freedesktop.DBus.Properties.Get \
+            org.freedesktop.UPower.PowerProfiles ActiveProfile 2>/dev/null) || out=
+        out=${out#(<\'}
+        out=${out%\'>,)}
+        printf '%s\n' "$out"
+        return 0
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# The policy.
+
+# auto_enabled -> 0 when the AC/battery rule is on. The default when the file or
+# the key is missing is on: the role defaults are the product, and an install
+# that has not written the file yet is not a person turning the rule off.
+auto_enabled() {
+    local v=
+    if [[ -r $POWER_CONF ]]; then
+        v=$(sed -nE 's/^[[:space:]]*OTTER_POWER_AUTO="?([A-Za-z]+)"?[[:space:]]*$/\1/p' \
+            "$POWER_CONF" | tail -n 1)
+    fi
+    [[ ${v:-on} != off ]]
+}
+
+manual_profile() {
+    [[ -r $MANUAL ]] || return 0
+    local p=
+    read -r p <"$MANUAL" || return 0
+    printf '%s\n' "$p"
+}
+
+# policy_profile -> what the profile should be, or nothing when nothing is owed
+# (the rule is off, no role is recorded, or nobody can be in charge).
+policy_profile() {
+    local m
+    if [[ -n $(conflict_owner) ]]; then return 0; fi
+    if ! auto_enabled; then return 0; fi
+    m=$(manual_profile)
+    if [[ -n $m ]]; then
+        printf '%s\n' "$m"
+        return 0
+    fi
+    case $(role) in
+        server) printf 'performance\n' ;;
+        client)
+            case $(supply_mode) in
+                offline) printf 'power-saver\n' ;;
+                *) printf 'balanced\n' ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
+}
+
+# policy_reason -> one sentence that explains the profile, for a human and for
+# the control panel. The point of the whole command.
+policy_reason() {
+    local c m
+    c=$(conflict_owner)
+    if [[ -n $c ]]; then
+        printf '%s owns power profiles on this machine: power-profiles-daemon is not in charge, and otter-power will not fight it\n' "$c"
+        return 0
+    fi
+    if ! auto_enabled; then
+        printf 'the AC rule is off: the profile is whatever was last selected, and otter-power leaves it alone (`otter-power auto on` re-arms the rule)\n'
+        return 0
+    fi
+    m=$(manual_profile)
+    if [[ -n $m ]]; then
+        printf 'manual override for this boot: %s was set by hand, so the rule is not applying (`otter-power auto on` re-arms it)\n' "$m"
+        return 0
+    fi
+    case $(role) in
+        server) printf 'server role: always performance, and no battery logic runs on a server\n' ;;
+        client)
+            case $(ac_state) in
+                online) printf 'client role on AC: the rule asks for balanced\n' ;;
+                offline) printf 'client role on battery: the rule asks for power-saver\n' ;;
+                none)
+                    if [[ $(supply_mode) == offline ]]; then
+                        printf 'client role with no AC adapter device, and the battery is discharging: treated as battery, so power-saver\n'
+                    else
+                        printf 'client role with no AC adapter device and no discharging battery: treated as mains, so balanced\n'
+                    fi
+                    ;;
+            esac
+            ;;
+        *)
+            printf 'no role in %s: there is no rule to apply (`otter-power set <profile>` and the applet still work)\n' "$HOST_CONF"
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Commands.
+
+log_change() {
+    if has logger; then
+        logger -t "$prog" -p daemon.info "$*" || true
+    fi
+}
+
+cmd_apply() {
+    local want cur c
+    c=$(conflict_owner)
+    if [[ -n $c ]]; then
+        log_change "not touching the profile: $c owns power profiles on this machine"
+        return 0
+    fi
+    ppd_installed || return 0
+    want=$(policy_profile)
+    [[ -n $want ]] || return 0
+    cur=$(ppd_profile)
+    [[ $cur != "$want" ]] || return 0
+
+    # udev's RUN child must never block the event queue: a driver that is not
+    # answering is a fact to report, not a reason to hang the boot.
+    if has timeout; then
+        timeout 20 "$PPDCTL" set "$want" || {
+            warn "could not set '$want' (powerprofilesctl set failed): the driver is not answering"
+            log_change "failed to move the profile from '${cur:-unknown}' to '$want'"
+            return 1
+        }
+    else
+        "$PPDCTL" set "$want" || {
+            warn "could not set '$want' (powerprofilesctl set failed)"
+            return 1
+        }
+    fi
+    log_change "profile ${cur:-unknown} -> $want ($(policy_reason))"
+    return 0
+}
+
+cmd_status() {
+    local as_json=0
+    case ${1:-} in
+        --json) as_json=1 ;;
+        '') ;;
+        *) die "usage: $prog status [--json]" ;;
+    esac
+
+    local r c installed ver profile wanted dbus avail pct status gov epp reason ac mains
+    local rc=0 driver= driver_text= supply_text= avail_text= policy_text=
+
+    r=$(role)
+    c=$(conflict_owner)
+    installed=no
+    ppd_installed && installed=yes
+    ver=$(ppd_version)
+    # With another daemon in charge there is no profile this command can read:
+    # tlp and auto-cpufreq own governors and EPP behind the profile API's back,
+    # so reporting power-profiles-daemon's value here would be a lie the whole
+    # point of the command is to avoid.
+    if [[ -n $c ]]; then
+        profile= wanted= dbus= avail=
+    else
+        profile=$(ppd_profile)
+        wanted=$(policy_profile)
+        dbus=$(dbus_profile)
+        avail=$(ppd_available | paste -sd, - 2>/dev/null || true)
+    fi
+    avail_text=${avail//,/ }
+    gov=$(governor)
+    epp=$(epp)
+    reason=$(policy_reason)
+
+    # On a server the battery is not read at all: a mains-powered box has no
+    # cable to react to, and a machine whose policy depends on a battery it does
+    # not have is the bug this rule exists to prevent.
+    if [[ $r == server ]]; then
+        ac= mains= pct= status=
+        supply_text='not read: a server has no AC rule'
+    else
+        ac=$(ac_state)
+        mains=$(supply_mode)
+        pct=$(battery_percent)
+        status=$(battery_status)
+        case $ac in
+            online) supply_text="AC plugged in" ;;
+            offline) supply_text="AC unplugged" ;;
+            none) supply_text="no AC adapter device, read as $mains from the battery" ;;
+        esac
+        if battery_present; then
+            supply_text="$supply_text, battery ${pct:-?}%${status:+ (${status})}"
+        else
+            supply_text="$supply_text, no battery"
+        fi
+    fi
+
+    if [[ -n $c ]]; then
+        driver=$c
+        driver_text="$c (owns power profiles on this machine: power-profiles-daemon is not in charge)"
+        rc=2
+    elif [[ $installed == no ]]; then
+        driver_text="none: power-profiles-daemon is not installed"
+        rc=2
+    elif [[ -z $profile ]]; then
+        driver_text="power-profiles-daemon${ver:+ $ver} (installed, but the daemon is not answering: is power-profiles-daemon.service running?)"
+        rc=2
+    else
+        driver=power-profiles-daemon
+        driver_text="power-profiles-daemon${ver:+ $ver} (running)"
+    fi
+
+    if [[ $rc == 0 ]]; then
+        if [[ -n $wanted && $profile != "$wanted" ]]; then
+            rc=1
+        fi
+        if [[ -n $profile && -z $dbus ]]; then
+            rc=1
+        elif [[ -n $dbus && $dbus != "$profile" ]]; then
+            rc=1
+        fi
+        if [[ $r == unknown ]]; then rc=1; fi
+    fi
+
+    if ((as_json)); then
+        jq -n \
+            --argjson schema "$schema" \
+            --arg version "$version" \
+            --arg role "$r" \
+            --arg driver "$driver" \
+            --argjson installed "$([[ $installed == yes ]] && echo true || echo false)" \
+            --arg driver_version "$ver" \
+            --arg profile "$profile" \
+            --arg wanted "$wanted" \
+            --arg dbus "$dbus" \
+            --arg available "$avail" \
+            --argjson auto "$(auto_enabled && echo true || echo false)" \
+            --arg manual "$(manual_profile)" \
+            --arg reason "$reason" \
+            --arg ac "$ac" \
+            --arg mains "$mains" \
+            --argjson battery "$([[ $r != server ]] && battery_present && echo true || echo false)" \
+            --arg percent "$pct" \
+            --arg battery_status "$status" \
+            --arg governor "$gov" \
+            --arg epp "$epp" \
+            --argjson code "$rc" \
+            'def n: if . == "" then null else . end;
+             {
+                schema: $schema,
+                version: $version,
+                role: (if $role == "unknown" then null else $role end),
+                driver: ($driver | n),
+                installed: $installed,
+                driver_version: ($driver_version | n),
+                profile: ($profile | n),
+                wanted: ($wanted | n),
+                dbus_profile: ($dbus | n),
+                available: ($available | split(",") | map(select(length > 0))),
+                auto: $auto,
+                manual: ($manual | n),
+                reason: $reason,
+                power_supply: (if $role == "server" then null else
+                    {
+                        ac: (if $mains == "" then null else ($mains == "online") end),
+                        mains: ($mains | n),
+                        adapter: ($ac | n),
+                        battery: $battery,
+                        percent: ($percent | if . == "" then null else tonumber end),
+                        status: ($battery_status | n)
+                    } end),
+                governor: ($governor | n),
+                epp: ($epp | n),
+                exit: $code,
+                healthy: ($code == 0)
+             }'
+        return "$rc"
+    fi
+
+    printf 'driver:   %s\n' "$driver_text"
+    if [[ -n $c ]]; then
+        printf 'profile:  unknown (%s exposes no profile API, so there is nothing to read)\n' "$c"
+    else
+        printf 'profile:  %s\n' "${profile:-unknown}"
+    fi
+    printf 'wanted:   %s\n' "${wanted:-nothing: no rule is owed}"
+    printf 'why:      %s\n' "$reason"
+    if [[ -n $avail_text ]]; then printf 'profiles: %s\n' "$avail_text"; fi
+    printf 'supply:   %s\n' "$supply_text"
+    [[ -n $gov ]] && printf 'governor: %s\n' "$gov"
+    [[ -n $epp ]] && printf 'epp:      %s\n' "$epp"
+    if auto_enabled; then
+        policy_text='auto on'
+    else
+        policy_text='auto off'
+    fi
+    if [[ -n $(manual_profile) ]]; then
+        policy_text="$policy_text, manual override $(manual_profile) (this boot)"
+    fi
+    printf 'policy:   %s\n' "$policy_text"
+    if [[ -n $profile && -n $dbus && $dbus != "$profile" ]]; then
+        printf 'disagree: powerprofilesctl says %s, the D-Bus property the Plasma applet reads says %s\n' \
+            "$profile" "$dbus"
+    fi
+    if [[ -n $profile && -z $dbus ]]; then
+        printf 'disagree: the D-Bus ActiveProfile could not be read, so UI and console agreement was not checked\n'
+    fi
+    printf 'exit %s: %s\n' "$rc" "$(case $rc in 0) printf healthy ;; 1) printf 'degraded: something above wants attention' ;; *) printf 'broken: there is no working driver' ;; esac)"
+    return "$rc"
+}
+
+cmd_set() {
+    local p=${1:-} c avail
+    [[ -n $p ]] || die "usage: $prog set <performance|balanced|power-saver>"
+    case $p in
+        performance|balanced|power-saver) ;;
+        *) die "unknown profile '$p': the profiles are performance, balanced and power-saver" ;;
+    esac
+    c=$(conflict_owner)
+    if [[ -n $c ]]; then
+        die "$c owns power profiles on this machine: otter-power does not set a profile through power-profiles-daemon while it is here"
+    fi
+    ppd_installed ||
+        die "power-profiles-daemon is not installed (`pacman -S power-profiles-daemon python-gobject`)"
+    avail=$(ppd_available | paste -sd, - 2>/dev/null || true)
+    if [[ -n $avail && ,$avail, != *",$p,"* ]]; then
+        die "the driver does not offer '$p' (it offers ${avail//,/, })"
+    fi
+    "$PPDCTL" set "$p" || die "powerprofilesctl set $p failed: the driver is not answering"
+
+    if ! auto_enabled; then
+        # Nothing is going to move it again, so there is nothing to override.
+        printf 'profile:  %s (the AC rule is off, so nothing will move it)\n' "$p"
+        return 0
+    fi
+    if ! mkdir -p "$RUNDIR" 2>/dev/null || ! : >"$MANUAL" 2>/dev/null; then
+        warn "profile is $p, but this boot's override could not be recorded in $MANUAL: the AC rule will re-apply on the next power event (start otter-power.service to create it)"
+        printf 'profile:  %s\n' "$p"
+        return 0
+    fi
+    chmod 0666 "$MANUAL" 2>/dev/null || true
+    printf '%s\n' "$p" >"$MANUAL"
+    printf 'profile:  %s (this boot; `otter-power auto on` re-arms the AC rule)\n' "$p"
+}
+
+cmd_auto() {
+    local want=${1:-} current
+    case $want in
+        on|off) ;;
+        *) die "usage: $prog auto on|off" ;;
+    esac
+    [[ -w $POWER_CONF || ( ! -e $POWER_CONF && -w $ETC ) ]] ||
+        die "$POWER_CONF is not writable: the rule is machine policy, so changing it needs root"
+
+    install -d -m 0755 "$ETC"
+    if [[ -e $POWER_CONF ]]; then
+        # Rewrite the key in place, keeping the comments: someone reading the
+        # file should still find the explanation next to the setting.
+        sed -i -E "s/^[[:space:]]*OTTER_POWER_AUTO=.*/OTTER_POWER_AUTO=\"$want\"/" "$POWER_CONF"
+        grep -qE '^[[:space:]]*OTTER_POWER_AUTO=' "$POWER_CONF" ||
+            printf 'OTTER_POWER_AUTO="%s"\n' "$want" >>"$POWER_CONF"
+    else
+        printf 'OTTER_POWER_AUTO="%s"\n' "$want" >"$POWER_CONF"
+    fi
+    rm -f "$MANUAL" 2>/dev/null || true
+
+    if [[ $want == on ]]; then
+        current=$(ppd_profile)
+        cmd_apply >/dev/null || true
+        printf 'auto:     on (the AC rule applies again; profile %s)\n' "$(ppd_profile)"
+        [[ -n $current ]] || warn "power-profiles-daemon did not report a profile: is the daemon running?"
+    else
+        printf 'auto:     off (the rule is off until `otter-power auto on`; the profile stays as it is)\n'
+    fi
+}
+
+main() {
+    local cmd=${1:-}
+    [[ -n $cmd ]] || { usage >&2; exit 2; }
+    shift || true
+    case $cmd in
+        status) cmd_status "${1:-}" ;;
+        set) cmd_set "${1:-}" ;;
+        auto) cmd_auto "${1:-}" ;;
+        apply) cmd_apply ;;
+        version) printf '%s %s\n' "$prog" "$version" ;;
+        help|-h|--help) usage ;;
+        *) die "unknown command '$cmd' (try: $prog help)" ;;
+    esac
+}
+
+main "$@"

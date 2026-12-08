@@ -1,0 +1,30 @@
+[Unit]
+Description=Otter power policy (the role's profile, applied at boot)
+Documentation=file:/usr/share/doc/otter-power/README.md
+# Enabled by this package's own power-profiles-daemon.service.wants/ link, so
+# this unit starts exactly when the driver does: at boot on both roles, and
+# again if the driver is restarted. Applying the rule before the driver is up
+# would fail silently, which is the one outcome a policy may not have.
+After=power-profiles-daemon.service
+PartOf=power-profiles-daemon.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# The per-boot override is written by `otter-power set`, which an ordinary
+# desktop user runs: the polkit action PPD ships allows an active session to
+# switch profiles without a password, and a policy command that asks for one
+# would be worse than the applet it sits beside. So the directory is root's
+# (0755: nobody can create a file in it) and the override file is created
+# world-writable before the first login. /run is tmpfs, so the override ends at
+# reboot by construction, which is exactly what "for this boot" means.
+#
+# RuntimeDirectory= would be the tidy way to do this, and it is wrong here: a
+# oneshot unit has its runtime directory removed when it becomes inactive, which
+# would delete the override moments after creating it.
+ExecStartPre=/usr/bin/install -d -m 0755 /run/otter/power
+ExecStartPre=/usr/bin/install -m 0666 /dev/null /run/otter/power/manual
+ExecStart=/usr/bin/otter-power apply
+
+[Install]
+WantedBy=power-profiles-daemon.service

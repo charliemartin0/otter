@@ -1,0 +1,81 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-power
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter power: one driver, one policy verb, and the role defaults that follow it'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# power-profiles-daemon is the driver: it is what Plasma's power applet,
+# `powerprofilesctl` and the machines Otter installs on already expect, and it is
+# what CachyOS's own `game-performance` uses. python-gobject is its command's
+# importer (`powerprofilesctl` is a Python script and the daemon package only
+# suggests `gi`), so a machine can have the daemon running and no working console
+# command without it.
+#
+# Both are optdepends, not depends, for the reason otter-wifi gives about
+# NetworkManager: scripts/build-repo.sh builds packages in name order against the
+# host's pacman, so a build host would have to install a power daemon to compile
+# one shell file. The command fails by name if the CLI is missing, and both
+# places that install it - otter-installer's lib/power.sh, and the same list in
+# the README for a hand install - install all three.
+#
+# jq shapes --json, systemd answers busctl and the unit, bash is the
+# implementation, coreutils gives `install` and `timeout`.
+depends=('bash' 'coreutils' 'jq' 'systemd')
+optdepends=('power-profiles-daemon: the driver this command owns the policy for'
+            'python-gobject: what powerprofilesctl imports')
+
+# One owner of the same state, refused by the package manager as well as by the
+# installer. tlp and auto-cpufreq write governors and EPP behind the profile
+# API's back; tlp-pd and tuned-ppd provide the same D-Bus interface from another
+# daemon. Any two of those and "what profile is this machine on" has two
+# answers, which is the disagreement otter#124 exists to end. The old rule for
+# this distro is that the installer reports which daemon won instead of adding a
+# second - this list is the enforcement the installer cannot skip.
+conflicts=('tlp' 'auto-cpufreq' 'tuned' 'tuned-ppd' 'tlp-pd' 'system76-power')
+
+# The policy file is a person's setting: `otter-power auto off` writes it, so an
+# upgrade must not silently turn the rule back on. The units and the udev rule
+# are policy, not configuration, and have no backup: an upgrade replaces them.
+backup=('etc/otter/power.conf')
+
+# Neither unit is enabled by a script: the package ships its own enablement
+# links, so a chroot install (which is what otter-installer does) needs no
+# `systemctl enable` and a machine cannot end up installed but unscheduled.
+#   multi-user.target.wants/power-profiles-daemon.service  start the driver on
+#     every role, including a server that never reaches graphical.target
+#   power-profiles-daemon.service.wants/otter-power.service  apply the role's
+#     profile as soon as the driver is up
+
+# The policy is the product here: the AC rule against a fake sysfs tree, the
+# parity of powerprofilesctl / D-Bus / this command, the refusal when another
+# daemon is present, and the unit/udev wiring. makepkg runs it through check() on
+# every build, including scripts/build-repo.sh in CI. No root, no daemon, no
+# laptop.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-power" "$pkgdir/usr/bin/otter-power"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-power/README.md"
+    install -Dm0644 "$startdir/files/60-otter-power.rules" \
+        "$pkgdir/usr/lib/udev/rules.d/60-otter-power.rules"
+    install -Dm0644 "$startdir/files/otter-power.service" \
+        "$pkgdir/usr/lib/systemd/system/otter-power.service"
+    install -Dm0644 "$startdir/files/50-otter.conf" \
+        "$pkgdir/usr/lib/systemd/system/power-profiles-daemon.service.d/50-otter.conf"
+    install -Dm0644 "$startdir/files/power.conf" "$pkgdir/etc/otter/power.conf"
+
+    install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+    ln -s ../power-profiles-daemon.service \
+        "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/power-profiles-daemon.service"
+    install -d "$pkgdir/usr/lib/systemd/system/power-profiles-daemon.service.wants"
+    ln -s ../otter-power.service \
+        "$pkgdir/usr/lib/systemd/system/power-profiles-daemon.service.wants/otter-power.service"
+
+    bash -n "$pkgdir/usr/bin/otter-power"
+}
