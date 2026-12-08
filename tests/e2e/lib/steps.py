@@ -12,8 +12,9 @@ import os
 import re
 import subprocess
 import time
+from pathlib import Path
 
-from . import identity, installer
+from . import console, guest as guestlib, identity, installer
 
 
 class Context:
@@ -389,6 +390,97 @@ def step_pair(ctx, step):
     return f"paired with code {code}"
 
 
+TOKEN_PROMPT = r"GitHub token \(input is not echoed[^)]*\): "
+
+
+def step_github(ctx, step):
+    """Drive the wizard's GitHub step and prove what it proved, from the guest.
+
+    The token comes from OTTER_GITHUB_TOKEN and is typed only after the wizard's
+    own prompt is on the console, so what reaches the tty is what the program's
+    ``read -s`` is waiting for. It is registered as a run secret, so every line
+    of the evidence is scrubbed of it — a console log is evidence, not a place to
+    keep a credential.
+
+    The step is re-opened with ``--redo``: a real first boot asks it once, and a
+    person who skipped it (or a harness that declined it to get a login) comes
+    back with exactly this. Everything after the prompt is asserted from the
+    guest's own shell, not from the wizard's claims: --state, --prove,
+    otter-secret list, and gh/git inside the kit as the agent user.
+    """
+    vm = ctx.vm(step["vm"])
+    guest = ctx.session(vm)
+    serial = guest.serial
+    token = _need_env("OTTER_GITHUB_TOKEN")
+    ctx.run.add_secret(token)
+    timeout = int(step.get("timeout", 600))
+
+    serial.note("wizard: re-opening the GitHub step as a second visit does (--redo --step github)")
+    serial.send("sudo -n otter-first-boot --redo --step github")
+    serial.expect(TOKEN_PROMPT, 180)
+    # read -s turns the tty echo off when the read starts; typing only after the
+    # prompt is on the console is what makes "the value is not echoed" a real
+    # claim rather than a race the harness happened to win.
+    time.sleep(0.5)
+    serial.send(token, secret=True)
+    serial.expect(r"github: verified inside the kit", timeout)
+    serial.expect(console.SH, 60)
+
+    prove = guest.run("sudo -n otter-holt token --prove", timeout=300)
+    m = re.search(r"prove=ok repo=(\S+)", prove.output)
+    if not m:
+        raise AssertionError(f"{vm.ident}: otter-holt token --prove did not pass:\n{prove.output}")
+    repo = m.group(1)
+
+    state = guest.run("sudo -n otter-holt token --state", timeout=120)
+    for want in ("stored=present", "loaded=yes", "mode=600", "dir_mode=700"):
+        if want not in state.output:
+            raise AssertionError(f"{vm.ident}: token --state does not say {want}:\n{state.output}")
+
+    listing = guest.run("sudo -n otter-secret list", timeout=120)
+    if "github-token" not in listing.output:
+        raise AssertionError(f"{vm.ident}: otter-secret list does not show the github-token:\n{listing.output}")
+    if token[:12] in listing.output:
+        raise AssertionError(f"{vm.ident}: otter-secret list printed a prefix of the token")
+
+    uid = guest.run("id -u otter-agent", timeout=60).output.strip()
+    if not uid.isdigit():
+        raise AssertionError(f"{vm.ident}: otter-agent has no uid: {uid!r}")
+    as_agent = f"sudo -n env XDG_RUNTIME_DIR=/run/user/{uid} runuser -u otter-agent --"
+
+    gh = guest.run(f"{as_agent} podman exec kit gh auth status", timeout=180)
+    if "Logged in to github.com" not in gh.output:
+        raise AssertionError(f"{vm.ident}: gh is not logged in inside the kit as the agent user:\n{gh.output}")
+
+    lsr = guest.run(f"{as_agent} podman exec kit git ls-remote --heads https://github.com/{repo}", timeout=300)
+    refs = [ln for ln in lsr.output.splitlines() if "\trefs/heads/" in ln]
+    if not refs:
+        raise AssertionError(f"{vm.ident}: git ls-remote read no heads from {repo} inside the kit:\n{lsr.output}")
+
+    again = guest.run("sudo -n otter-first-boot --step github", timeout=120)
+    if "already has a token" not in again.output:
+        raise AssertionError(f"{vm.ident}: a stored token was not recognised as stored:\n{again.output}")
+    return f"prove=ok {repo} ({len(refs)} refs), gh logged in as the agent user, list shows the entry"
+
+
+def step_reboot(ctx, step):
+    """Reboot the guest and assert the first boot does not ask again.
+
+    The wizard holds the serial console with ``Before=serial-getty@ttyS0``, so a
+    second boot that asked anything would show the question before the login
+    prompt. That is what the console log between the two is checked for.
+    """
+    vm = ctx.vm(step["vm"])
+    guest = ctx.session(vm)
+    log = Path(guest.serial.logpath)
+    before = log.stat().st_size if log.exists() else 0
+    ctx.sessions[vm.ident] = guest.reboot(timeout=step.get("timeout", 900))
+    text = log.read_text(errors="replace")[before:]
+    if any(ask in text for ask in guestlib.WIZARD_ASKED):
+        raise AssertionError(f"{vm.ident}: a second boot asked a first-boot question again")
+    return "rebooted; the first boot did not ask again"
+
+
 STEPS = {
     "install": step_install,
     "boot": step_boot,
@@ -404,6 +496,8 @@ STEPS = {
     "revoke_client": step_revoke_client,
     "status": step_status,
     "pair": step_pair,
+    "github": step_github,
+    "reboot": step_reboot,
 }
 
 

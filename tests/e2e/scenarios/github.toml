@@ -1,0 +1,32 @@
+name = "github"
+summary = "the first boot's GitHub step stores the kit's token and proves it inside the kit"
+proves = [
+    "the wizard's GitHub step reads a fine-grained token with the echo off and stores it through otter-secret (0600 for otter-agent, a 0700 directory)",
+    "the token is proved the way a broken clone is: gh auth status and git ls-remote of a private repository, inside the kit as the agent user",
+    "otter-secret list shows the entry and never the value, and a stored token is not asked for again",
+    "a second boot runs no first-boot question at all",
+]
+extends = "pair"
+interactive = true
+requires = ["OTTER_TS_SERVER_AUTH_KEY", "OTTER_GITHUB_TOKEN"]
+
+[[steps]]
+do = "github"
+vm = "server"
+timeout = 900
+
+[[steps]]
+do = "reboot"
+vm = "server"
+
+[[steps]]
+do = "run"
+vm = "server"
+cmd = "sudo -n otter-first-boot --step github | grep -q 'already has a token' && echo no-nag-after-reboot"
+expect_exit = 0
+
+[[steps]]
+do = "run"
+vm = "server"
+cmd = "test -e /var/lib/otter/first-boot/done && echo wizard-finished; sudo -n otter-holt token --state | sed -n 's/^\\(stored\\|loaded\\)=/\\1=/p'"
+expect_exit = 0

@@ -77,7 +77,17 @@ class Session:
         return login(self.vm, serial, self.evidence, self.password, self.user)
 
 
-WIZARD = r"(?:Pair this machine with Capy now\? |Install the essentials now\? )"
+# The first boot's questions, in the order the wizard asks them: pairing (a
+# yes/no), the kit's GitHub token (a line prompt, skipped with Enter), then the
+# app picker (a yes/no). The token prompt is here so a test that only wants a
+# login never sits through it; WIZARD_TOKEN is what a step sends instead.
+WIZARD_YESNO = r"(?:Pair this machine with Capy now\? |Install the essentials now\? )"
+WIZARD_TOKEN = r"GitHub token \(input is not echoed[^)]*\): "
+WIZARD = rf"(?:{WIZARD_YESNO}|{WIZARD_TOKEN})"
+# The same questions as plain text, for telling a console log apart from a
+# second boot that asked again.
+WIZARD_ASKED = ("Pair this machine with Capy now?", "Install the essentials now?",
+                "GitHub token (input is not echoed")
 
 
 def login(vm, serial, run, password, user="otter", timeout=900):
@@ -92,6 +102,11 @@ def login(vm, serial, run, password, user="otter", timeout=900):
         if m.group(0).endswith(b"? "):
             serial.note(f"first boot asked {m.group(0).decode().strip()!r}; answering no")
             serial.send("n")
+            continue
+        if re.search(WIZARD_TOKEN, m.group(0).decode()):
+            serial.note("first boot asked for the kit's GitHub token; answering with Enter (skip)")
+            time.sleep(0.5)
+            serial.send("")
             continue
         break
     if m.group(0).endswith(b"login: "):

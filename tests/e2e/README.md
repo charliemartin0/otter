@@ -43,6 +43,7 @@ The preflight prints the concrete number it found for each requirement and exits
 | --- | --- | --- |
 | `OTTER_TS_SERVER_AUTH_KEY` | every scenario | one Tailscale auth key carrying `tag:raft-server`, typed into the installer |
 | `OTTER_TS_OAUTH_CLIENT_ID`, `OTTER_TS_OAUTH_CLIENT_SECRET` | `join`, `revoke` | the scoped OAuth client `otter-raft` mints client keys with (`docs/raft.md`) |
+| `OTTER_GITHUB_TOKEN` | `github` | a **fine-grained** GitHub token with `contents: read` on at least one private repository. Typed at the wizard's hidden prompt, registered as a run secret, and scrubbed from every file in the run directory |
 | `VM_MEMORY` | all | memory per VM, default `3G` |
 | `VM_CPUS` | all | vCPUs per VM, default `4` |
 | `E2E_PASSWORD` (or `OTTER_PW`) | all | the admin password the harness types into the installer, default `ottertest123` |
@@ -62,6 +63,7 @@ server install.
 | `join` | server, client | a client installs with an invalid key and continues *without* a tailnet; the server mints one single-use key and the client joins with it; the node carries `tag:raft-client`; the server saw `SSH_CLIENT` from the **guest's own** tailnet address; `otter-raft clients` lists it and the client's `otter-status` exits 0 |
 | `revoke` | server, two clients | a second client joins, so the server has two; `otter-raft revoke` removes one from the tailnet and the list; the revoked guest no longer reaches the server as its own address (a probe that still answers as the host is a fail, see below); the other client still answers with its own address |
 | `pair` | server | `sudo otter-holt pair` prints a code and a link, waits for one human approval, takes the confirmation, writes the credential and leaves holt running; `otter-status` exits 0. **Interactive:** run unattended it prints `SKIPPED` and exits `77` |
+| `github` | server | the first boot's GitHub step (`--redo --step github`) reads a fine-grained token with the echo off and stores it through `otter-secret`; `otter-holt token --prove` passes (`gh auth status` and `git ls-remote` of a private repository inside the kit as the agent user); `otter-secret list` shows the entry and no prefix of the value; a second visit and a second boot do not ask again. **Interactive:** extends `pair`, so it needs one approval too |
 
 Two facts about a shared tailnet shape what `join` and `revoke` assert. First,
 `otter-client join` proves the path to the first *online* member carrying
