@@ -2,7 +2,7 @@
 
 pkgname=otter-installer
 pkgver=0.1.0
-pkgrel=18
+pkgrel=19
 pkgdesc='Otter installer: role, Tailscale and per-host config, run from the live ISO'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -50,7 +50,6 @@ package() {
     install -Dm0644 "$startdir/lib/network.sh" "$pkgdir/usr/lib/otter-installer/network.sh"
 
     # Files the installer copies into the installed system, verbatim.
-    install -Dm0644 "$startdir/files/20-wired.network" "$pkgdir/usr/share/otter/installer/20-wired.network"
     install -Dm0644 "$startdir/files/mkinitcpio.conf" "$pkgdir/usr/share/otter/installer/mkinitcpio.conf"
     install -Dm0644 "$startdir/files/sshd-otter.conf" "$pkgdir/usr/share/otter/installer/sshd-otter.conf"
     # The client role's desktop is data, not code: the CI preflight resolves the
@@ -58,6 +57,8 @@ package() {
     install -Dm0644 "$startdir/files/desktop.packages" "$pkgdir/usr/share/otter/installer/desktop.packages"
     # The client role's firmware, likewise data: the same preflight resolves it.
     install -Dm0644 "$startdir/files/client-firmware.packages" "$pkgdir/usr/share/otter/installer/client-firmware.packages"
+    # And the server's, which is the Wi-Fi half (#74): the same preflight.
+    install -Dm0644 "$startdir/files/server-firmware.packages" "$pkgdir/usr/share/otter/installer/server-firmware.packages"
 
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-installer/README.md"
 

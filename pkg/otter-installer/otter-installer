@@ -663,6 +663,12 @@ phase_base() {
 phase_packages() {
     if [[ $ROLE == server ]]; then
         server_install_holt
+        # #74: a server is not exempt from the network it is installed over. The
+        # Wi-Fi firmware and the stack that drives it go on the disk with the
+        # role's own packages, so a cupboard machine with no cable comes up on
+        # the wireless network the install used (carry_wifi_into_target).
+        install_server_network
+        install_server_firmware
     else
         install_client_desktop_packages
         install_client_firmware
@@ -675,6 +681,11 @@ phase_configure() {
     [[ -n $SSH_KEY_FILE ]] || password_auth=yes
 
     configure_base "$HOSTNAME"
+
+    # Both roles run NetworkManager since #74 - the same stack the live
+    # environment uses, so the person learns one command (`otter-wifi`) and the
+    # installed machine's failure modes are the ones the install already showed.
+    configure_network_manager
 
     # A connection that came up over Wi-Fi belongs to the installed machine too,
     # or the reboot lands on a box with no network - and a server with no network
@@ -695,7 +706,6 @@ phase_configure() {
         create_kit_dirs
         configure_sshd "$password_auth"
         server_multi_user
-        server_assert_no_firmware
         server_build_image
         server_enable_holt
         server_motd

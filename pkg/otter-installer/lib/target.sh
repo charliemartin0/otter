@@ -901,7 +901,9 @@ configure_base() {
 127.0.1.1        $hostname.localdomain $hostname
 EOF
 
-    install -m 0644 "$SHARE/20-wired.network" "$TARGET/etc/systemd/network/20-wired.network"
+    # No .network file: since #74 both roles run NetworkManager, which brings up
+    # a DHCP connection for an ethernet device on its own (configure_network_manager
+    # in lib/network.sh is what enables it, and what a server needs to join Wi-Fi).
     ln -sfn /run/systemd/resolve/stub-resolv.conf "$TARGET/etc/resolv.conf"
 
     printf 'LANG=en_US.UTF-8\n' >"$TARGET/etc/locale.conf"
@@ -912,7 +914,7 @@ EOF
 set -euo pipefail
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen >/dev/null
-systemctl enable systemd-networkd.service systemd-resolved.service >/dev/null
+systemctl enable systemd-resolved.service >/dev/null
 systemctl enable fstrim.timer >/dev/null 2>&1 || true
 systemctl enable tailscaled.service >/dev/null
 EOF

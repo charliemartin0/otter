@@ -400,6 +400,7 @@ Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   pairing   sudo otter-pair        (the kit is parked at pairing-needed until then)
   github    sudo otter-secret set github-token   (the token the kit's agents clone with)
   wizard    sudo otter-first-boot --redo   (pairing, the GitHub token, then the app picker)
+  wifi      sudo otter-wifi connect   (no ethernet socket? join a wireless network)
   tailnet   sudo tailscale up --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE") --ssh
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   secrets   sudo otter-secret list         (what this machine stores; never a value)
@@ -430,8 +431,8 @@ client_install_packages() {
     # package line rather than in the desktop session's package list.
     in_target <<'EOF'
 set -euo pipefail
-pacman -S --noconfirm --needed otter-client otter-apps otter-update
-pacman -Q otter-client otter-apps otter-update
+pacman -S --noconfirm --needed otter-client otter-apps otter-update otter-wifi
+pacman -Q otter-client otter-apps otter-update otter-wifi
 EOF
     info "otter-client, otter-apps and otter-update installed into the target from [otter]"
 }
@@ -445,6 +446,8 @@ client_assert_install() {
         die "otter-apps is not executable in the target: the machine would have no app picker"
     in_target_sh 'test -x /usr/bin/otter-update' ||
         die "otter-update is not executable in the target: the machine could not check for or apply updates"
+    in_target_sh 'test -x /usr/bin/otter-wifi' ||
+        die "otter-wifi is not executable in the target: this machine could not join a wireless network"
     [[ -f $TARGET/etc/ssh/ssh_config.d/50-otter.conf ]] ||
         die "the target has no /etc/ssh/ssh_config.d/50-otter.conf: ssh would not be bounded"
     grep -q '^Include /etc/ssh/ssh_config.d/\*.conf' "$TARGET/etc/ssh/ssh_config" ||

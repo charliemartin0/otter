@@ -16,9 +16,10 @@ the CachyOS kernel and packages, then Arch `[core]`/`[extra]`.
 - `airootfs/etc/mkinitcpio.conf.d/archiso.conf` — the archiso initramfs hooks.
 - `syslinux/`, `efiboot/` — BIOS and UEFI boot menus, pointing at
   `vmlinuz-linux-cachyos` / `initramfs-linux-cachyos.img`.
-- `airootfs/etc/systemd/network/20-wired.network` and the `multi-user.target.wants`
-  links next to it — the live environment's network: systemd-networkd and
-  systemd-resolved on DHCP.
+- `airootfs/etc/NetworkManager/conf.d/10-otter.conf` and the
+  `multi-user.target.wants` links next to it — the live environment's network:
+  NetworkManager (with its `wpa_supplicant` backend) handing DNS to
+  systemd-resolved, and `en*`/`eth*`/`usb*` devices on DHCP with nothing typed.
 - `airootfs/root/.bash_profile` — runs `otter-installer` on the console. Exit
   the installer and the console is a root shell: the documented escape hatch.
 
@@ -64,17 +65,15 @@ target is still a mount, writing into the target's own state directories. The
 installed machine owns the results and does not depend on the live environment
 having done it that way.
 
-**The live environment installs over a wired connection only.** It carries no
-device firmware of its own (no `linux-firmware-*` anywhere in
-`packages.x86_64`) and no Wi-Fi manager: systemd-networkd brings up a DHCP wired
-interface, and there is no NetworkManager and no `iwd`. A laptop with no
-ethernet port needs a USB dongle or a phone tether for the install itself; the
-*installed* client has its Wi-Fi firmware (otter#79). Making the live image
-usable over Wi-Fi takes a connection manager (`iwd` is 2 MiB) **and** the Wi-Fi
-firmware families (intel, atheros, broadcom, mediatek, realtek: about 254 MiB
-installed), so the ISO would grow from 567 MB to about 820 MB. That is a live
-stack decision this unit deliberately does not make; it is the second half of
-#79.
+**The live environment installs over Wi-Fi as well as wired.** It carries
+NetworkManager (with its `wpa_supplicant` backend), the five Wi-Fi firmware
+families (intel, atheros, broadcom, mediatek, realtek) and `wireless-regdb` in
+`packages.x86_64`, and `otter-wifi` is the console flow that associates a
+machine with no ethernet socket. That decision cost the image its slimness - the
+ISO is about 831 MB with the firmware, against 567 MB before - and it is what
+makes a socketless machine installable at all (otter#83, otter#96). A USB
+network adapter or a tethered phone needs nothing: the live DHCP profile matches
+`en*`, `eth*` and `usb*`, so `usb0` comes up by itself.
 
 ## The distro's own packages
 

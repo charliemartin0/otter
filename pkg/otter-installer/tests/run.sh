@@ -125,6 +125,28 @@ expect_eq "client firmware: the server's UEFI base list carries none of it" "" \
 expect_eq "client firmware: the server's BIOS base list carries none of it" "" \
     "$(base_packages bios | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
 
+# --- the server's firmware (#74) -------------------------------------------
+# A server is headless, and until #74 the installer read that as "no firmware at
+# all" - which also meant no Wi-Fi, so a cupboard machine with no ethernet
+# socket could not join the network, pair, be reached or be installed. Its list
+# is the Wi-Fi half and the regulatory database, and nothing a headless machine
+# has no hardware for.
+expect_eq "server firmware: the Wi-Fi families and the regulatory database" \
+    "linux-firmware-atheros
+linux-firmware-broadcom
+linux-firmware-intel
+linux-firmware-mediatek
+linux-firmware-realtek
+wireless-regdb" "$(server_firmware_packages)"
+expect_eq "server firmware: no GPU or Bluetooth package" "" \
+    "$(server_firmware_packages | grep -E '^(linux-firmware-(amdgpu|nvidia|other)|bluez)' || true)"
+expect_eq "server firmware: the linux-firmware meta is not pulled in" "" \
+    "$(server_firmware_packages | grep -x linux-firmware || true)"
+expect_eq "server firmware: a client-only GPU family stays off the server" "" \
+    "$(server_firmware_packages | grep -x linux-firmware-amdgpu || true)"
+expect_eq "server firmware: the server's base list carries no firmware either" "" \
+    "$(for fw in uefi bios; do base_packages "$fw"; done | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
+
 # --- the two loader entries ------------------------------------------------
 uefi_entry=$(boot_entry 7.3.7-2 1111-2222)
 expect_in "systemd-boot: kernel on the ESP root" "linux   /vmlinuz-7.3.7-2" "$uefi_entry"
@@ -597,6 +619,28 @@ chmod 0644 "$carried"
 ( assert_wifi_install ) >"$tmp/out" 2>&1
 expect_rc "network: a world-readable profile fails the install" 1 $?
 expect_in "network: and says why" "carries a passphrase" "$(cat "$tmp/out")"
+
+# --- the installed machine's network stack, one for both roles (#74) -------
+#
+# The server kept systemd-networkd and one wired DHCP file, which is the whole
+# reason it had no Wi-Fi: no cable, no network, no install. Both roles now run
+# the stack the live environment already proved on hardware.
+pkg=$here/..
+expect_eq "server network: NetworkManager and the Wi-Fi command" \
+    "networkmanager otter-wifi" "$(server_network_packages | tr '\n' ' ' | sed 's/ $//')"
+
+grep -q 'install_server_network' "$pkg/otter-installer"
+expect_rc "server network: the installer runs it for a server" 0 $?
+grep -q 'install_server_firmware' "$pkg/otter-installer"
+expect_rc "server firmware: the installer installs it for a server" 0 $?
+grep -q 'configure_network_manager' "$pkg/otter-installer"
+expect_rc "network: the configure phase sets up NetworkManager for every role" 0 $?
+grep -q '20-wired' "$pkg/lib/target.sh"
+expect_rc "network: no .network file is written into the target any more" 1 $?
+grep -q 'server_assert_no_firmware' "$pkg/otter-installer" "$pkg/lib/firmware.sh"
+expect_rc "server firmware: the old no-firmware assertion is gone" 1 $?
+grep -q 'otter-wifi' "$pkg/lib/role.sh"
+expect_rc "network: both roles get the Wi-Fi command" 0 $?
 
 chmod 0600 "$carried"
 printf 'permissions=user:root:;\n' >>"$carried"
