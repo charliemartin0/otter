@@ -1,0 +1,31 @@
+[Unit]
+Description=Otter panel: collect every node's contract across the tailnet
+Documentation=file:/usr/share/doc/otter-panel/README.md
+After=network-online.target tailscaled.service
+Wants=network-online.target
+# The loop restarts every pass; a crash loop ends in a minute rather than
+# spinning forever (systemd's 5-starts-in-10s default never trips at
+# RestartSec=5 - the lesson from the holt unit).
+StartLimitIntervalSec=300
+StartLimitBurst=12
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/otter-panel collect
+EnvironmentFile=-/etc/otter/panel.conf
+# tailscale ssh talks to the root-owned tailscaled socket and otter-status
+# reads the agent's image store; the collector is a system service, not a user
+# one, so it runs as root and drops nothing.
+User=root
+StateDirectory=otter/panel
+StateDirectoryMode=0700
+RuntimeDirectory=otter/panel
+RuntimeDirectoryMode=0755
+# The snapshot is read by the per-connection handler, which runs as a dynamic
+# unprivileged user: 0644 is what makes that possible.
+UMask=0022
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+{"schema":1,"role":"server","hostname":"otter-1",
+ "os":{"pretty":"Otter 0.1.0","build":"0.1.0-4"},
+ "tailscale":{"state":"running","reason":null,"node":"otter-1","ip":"100.64.0.1","tailnet":"tailnet-abc.ts.net","dns_name":"otter-1.tailnet-abc.ts.net"},
+ "kit":{"present":true,"image":"otter-holt:local","version":"0.1.0-5","services":{"holt":"active"}},
+ "sessions":null,
+ "storage":{"root_used_pct":41,"home_free_bytes":10737418240},
+ "uptime_seconds":86400,"generated_at":"2026-12-08T23:20:00Z",
+ "unavailable":{"sessions":"sessions are Capy cloud state; this machine keeps no local session record"}}
