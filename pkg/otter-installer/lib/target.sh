@@ -59,8 +59,11 @@ FREE_SIZE=
 ESP_OWN_DIR=EFI/otter
 
 # The ESP GUID, so a partition type is matched by what it is rather than by a
-# description.
+# description. lsblk prints PARTTYPE in lower case, sgdisk prints it in upper,
+# so the comparison is case-insensitive (is_esp_type).
 ESP_GUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+
+is_esp_type() { [[ ${1,,} == "${ESP_GUID,,}" ]]; }
 
 # A root below the first is refused before anything is written; below the
 # second it is allowed with a warning. Both are estimates of what the role's
@@ -218,7 +221,7 @@ esp_candidates() {
     while IFS= read -r line; do
         eval "$line"
         [[ ${TYPE:-} == part ]] || continue
-        [[ ${PARTTYPE:-} == "$ESP_GUID" ]] || continue
+        is_esp_type "${PARTTYPE:-}" || continue
         [[ -n $live && /dev/${PKNAME:-} == "$live" ]] && continue
         if (($#)); then
             wanted=0
@@ -287,7 +290,7 @@ esp_problem() {
         printf '%s is not a partition\n' "$dev"
         return 1
     fi
-    if [[ $DEV_PARTTYPE != "$ESP_GUID" ]]; then
+    if ! is_esp_type "$DEV_PARTTYPE"; then
         printf '%s is not an EFI system partition (its type is not the ESP type)\n' "$dev"
         return 1
     fi
@@ -370,7 +373,7 @@ target_problem() {
                 printf '%s is mounted at %s; unmount it first\n' "$dev" "$DEV_MOUNTPOINT"
                 return 1
             fi
-            if [[ $DEV_PARTTYPE == "$ESP_GUID" ]]; then
+            if is_esp_type "$DEV_PARTTYPE"; then
                 printf '%s is an EFI system partition, not a root filesystem (it is what --esp names)\n' "$dev"
                 return 1
             fi
@@ -729,7 +732,7 @@ resume_candidates() {
 # a partition the firmware would not start.
 resolve_recorded_esp() {
     local candidates
-    if [[ -n ${ESP_PART:-} ]] && device_attrs "$ESP_PART" && [[ $DEV_PARTTYPE == "$ESP_GUID" ]]; then
+    if [[ -n ${ESP_PART:-} ]] && device_attrs "$ESP_PART" && is_esp_type "$DEV_PARTTYPE"; then
         return 0
     fi
     candidates=$(esp_candidates "$DISK" | cut -d'|' -f1)
@@ -1175,7 +1178,7 @@ assert_boot() {
                     die "systemd-boot is not in /$ESP_OWN_DIR on the ESP: the firmware would find nothing to start"
                 [[ -f $TARGET/boot/loader/entries/$(entry_name) ]] ||
                     die "/loader/entries/$(entry_name) is missing from the ESP: the firmware would find no entry"
-                device_attrs "$ESP_PART" && [[ $DEV_PARTTYPE == "$ESP_GUID" ]] ||
+                device_attrs "$ESP_PART" && is_esp_type "$DEV_PARTTYPE" ||
                     die "$ESP_PART is not an EFI system partition"
                 [[ -d /sys/firmware/efi ]] ||
                     die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a machine whose firmware would not start what was installed"

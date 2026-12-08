@@ -209,7 +209,9 @@ part_line() {
     printf 'NAME="%s" TYPE="part" SIZE="%s" FSTYPE="%s" LABEL="%s" PARTTYPE="%s" MOUNTPOINT="%s" PKNAME="%s" PARTN="%s"' \
         "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8"
 }
-ESP_TYPE=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+# lsblk prints PARTTYPE in lower case; sgdisk prints it in upper. Both are real
+# input, and an upper-case-only fixture hid a bug that refused the live ESP.
+ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
 
 MACHINE[/dev/vda]=$(disk_line vda 30G)
 MACHINE[/dev/vda3]=$(part_line vda3 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)
@@ -275,6 +277,12 @@ expect_in "target: and says what it is not" "not a block device" "$out"
 
 LSBLK_OUT=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)$'\n'$(part_line vda3 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)
 expect_eq "esp: only partitions typed as an ESP are offered" "/dev/vda1|512M|vfat|ESP|" "$(esp_candidates)"
+is_esp_type c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+expect_rc "esp: the type matches in lower case (lsblk)" 0 $?
+is_esp_type C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+expect_rc "esp: and in upper case (sgdisk)" 0 $?
+is_esp_type 0fc63daf-8483-4772-8e79-3d69d8477de4
+expect_rc "esp: a Linux filesystem type is not an ESP" 1 $?
 
 LSBLK_OUT=$(part_line sda1 512M vfat ESP "$ESP_TYPE" '' sda 1)
 LIVE=/dev/sda
