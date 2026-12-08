@@ -1,0 +1,344 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/charliemartin0/otter/pkg/otter-status/schema/otter-status.schema.json",
+  "title": "Otter node contract, schema 1",
+  "description": "What an Otter machine says about itself, in counts and states. This is the part of `otter-status --json` that may leave the machine: a collector aggregates it across a tailnet, so it carries no session content, no repository names, no journal lines and no secrets. `otter-status --json --contract` emits exactly this object; plain `otter-status --json` emits it plus the machine's own check report, whose members are the optional ones below. A field that could not be produced is null AND named in `unavailable` with the reason, so a consumer can tell 'none' from 'cannot count'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "role",
+    "hostname",
+    "os",
+    "tailscale",
+    "kit",
+    "sessions",
+    "storage",
+    "uptime_seconds",
+    "generated_at",
+    "unavailable"
+  ],
+  "properties": {
+    "schema": {
+      "description": "The contract's version. A consumer that does not know this number must not guess.",
+      "type": "integer",
+      "enum": [
+        1
+      ]
+    },
+    "role": {
+      "description": "This machine's Otter role, from /etc/otter/host.conf. `unknown` is a machine that was not installed as part of a raft.",
+      "type": "string",
+      "enum": [
+        "server",
+        "client",
+        "unknown"
+      ]
+    },
+    "hostname": {
+      "description": "The node's recorded name (host.conf OTTER_HOSTNAME), else the kernel's.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*$"
+    },
+    "os": {
+      "description": "The distribution and its build.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pretty",
+        "build"
+      ],
+      "properties": {
+        "pretty": {
+          "description": "/etc/os-release PRETTY_NAME.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build": {
+          "description": "The Otter release this machine runs (/usr/lib/otter/version OTTER_RELEASE), else os-release BUILD_ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "tailscale": {
+      "description": "The tailnet's state, carried verbatim from `otter-tailnet status --json` (#120/#123), which owns every transition and is the only program that talks to tailscaled. Exactly five states: absent (no binary or unit); needs_login with reason logged_out, stopped or starting; running with node, ip, tailnet and dns_name; expired (the node key expired); error. null only when the verb is not installed or produced no document - never a state re-derived from `tailscale status`.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "reason",
+        "node",
+        "ip",
+        "tailnet",
+        "dns_name"
+      ],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "absent",
+            "needs_login",
+            "running",
+            "expired",
+            "error"
+          ]
+        },
+        "reason": {
+          "description": "otter-tailnet's reason for needs_login: logged_out, stopped or starting.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node": {
+          "description": "The node's host name on the tailnet, as otter-tailnet reports it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ip": {
+          "description": "This node's IPv4 tailnet address.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^100\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$"
+        },
+        "tailnet": {
+          "description": "The tailnet's DNS suffix, e.g. tailnet-abc.ts.net.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns_name": {
+          "description": "This node's MagicDNS name as otter-tailnet reports it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "kit": {
+      "description": "The kit: the package and unit that run Capy's device on a server.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "present",
+        "image",
+        "version",
+        "services"
+      ],
+      "properties": {
+        "present": {
+          "description": "holt.service is installed. A client answers false, which is not a failure.",
+          "type": "boolean"
+        },
+        "image": {
+          "description": "The kit image reference, when it is in the agent's image store.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "The otter-holt release this machine ships, i.e. the kit implementation's version. The Dock version baked into the image stays in the local `image` check, because reading it costs a container run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "services": {
+          "description": "Systemd unit name -> `systemctl is-active` answer. Empty on a machine with no kit.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "active",
+              "reloading",
+              "inactive",
+              "failed",
+              "activating",
+              "deactivating",
+              "maintenance",
+              "unknown"
+            ]
+          }
+        }
+      }
+    },
+    "sessions": {
+      "description": "Capy session counts. null on every Otter machine today: a session runs in Capy's cloud against the kit's device and no machine keeps a local session record, so the count is null with the reason in `unavailable`, never a fabricated zero.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "threads",
+        "working",
+        "idle",
+        "approvals_waiting"
+      ],
+      "properties": {
+        "threads": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "working": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "idle": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "approvals_waiting": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "storage": {
+      "description": "Space, as percentages and byte counts - no mount paths beyond the two documented here.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "root_used_pct",
+        "home_free_bytes"
+      ],
+      "properties": {
+        "root_used_pct": {
+          "description": "Percent used on /, truncated to an integer.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "home_free_bytes": {
+          "description": "Bytes free on the filesystem holding $HOME.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "uptime_seconds": {
+      "description": "Seconds since boot, truncated to an integer.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "generated_at": {
+      "description": "When the node produced this object, RFC 3339 in UTC.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "unavailable": {
+      "description": "Dotted field path -> why it is null. Empty when every field was produced. A consumer must render a null field as 'not reported', never as zero.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "version": {
+      "description": "otter-status's own version. Present only in the local `--json` form.",
+      "type": "string"
+    },
+    "exit": {
+      "description": "The health code the same run would exit with. Present only in the local `--json` form.",
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        2
+      ]
+    },
+    "healthy": {
+      "description": "exit == 0. Present only in the local `--json` form.",
+      "type": "boolean"
+    },
+    "checks": {
+      "description": "This machine's check report: local detail, including journal lines and hints. Never carried off the machine. Present only in the local `--json` form.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "status",
+          "summary",
+          "hint",
+          "detail"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "bad",
+              "unknown"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "server": {
+      "description": "The resolver's whole answer on a client. Local detail; its shape is docs/status.md's. Present only in the local `--json` form.",
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  }
+}

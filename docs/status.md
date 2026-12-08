@@ -7,6 +7,7 @@ and what identity the server sees. GitHub #48, milestone v0.2 (S4).
 
     otter-status                 # every check, in words
     otter-status --json          # the same, as one JSON object
+    otter-status --json --contract  # the node contract alone, for a collector
     otter-status --check path    # one check, and its own exit code
 
 ## Exit codes
@@ -108,15 +109,31 @@ the key: mint a new one with the right tag and re-join with `--reset`
 
 ## Reading the JSON
 
+One `--json` run carries two things.
+
+**The node contract** is what this machine says about itself: `schema`, `role`,
+`hostname`, `os`, `tailscale`, `kit`, `sessions`, `storage`, `uptime_seconds`,
+`generated_at` and `unavailable`. It is counts and states, never content, and it
+is the only part that may leave the machine. `--json --contract` emits it alone
+and runs no checks, which is the shape a collector fetches from every node over
+the tailnet (`otter-panel`). The shape is fixed by
+`pkg/otter-status/schema/otter-status.schema.json` and validated on both roles
+by the package's tests. A field a machine cannot produce is `null` **and** named
+in `unavailable` with the reason, so a consumer can tell "none" from "cannot
+count" — `sessions` is the standing example: a session runs in Capy's cloud
+against the kit's device, no node keeps a local session record, and a health
+command must not phone home with the kit's credential to count them.
+
+**This machine's check report** is local detail: `version`, `exit`, `healthy`,
+`checks[]` (`name`, `status`, `summary`, `hint`, `detail`) and, on a client,
+`server` — the resolver's whole answer, including `identity.own_node`. `detail`
+is where the last five journal errors, the update list and the resolver's
+diagnosis live, so this half stays on the machine and is never the thing a
+collector carries.
+
     otter-status --json | jq -r '.exit, (.checks[] | "\(.name) \(.status) \(.summary)")'
     otter-status --json | jq '.checks[] | select(.status != "ok")'
-
-The document carries `version`, `role`, `hostname`, `generated`, `exit`,
-`healthy`, `checks[]` (`name`, `status`, `summary`, `hint`, `detail`) and, on a
-client, `server` — the resolver's whole answer, including `identity.own_node`.
-
-`detail` is where the last five journal errors, the update list, and the
-resolver's diagnosis live.
+    otter-status --json --contract | jq -r '"\(.role) \(.hostname) \(.tailscale.state) \(.kit.version)"'
 
 ## What this does not do
 
