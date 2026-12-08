@@ -22,9 +22,9 @@ same distribution must not look like two products:
 
 ```
 ==> Bundles
-  1) essentials   5 of 5 selected   1Password, Capy, Firefox, Proton VPN, Slack
+  1) essentials   4 of 4 selected   Capy, Firefox, Proton VPN, Slack
   2) browsers     3 of 3 selected   Chromium, Firefox, Helium
-  3) dev          0 of 2 selected   git tooling, Zed
+  3) dev          1 of 1 selected   Zed
 
   i install what is selected   q quit without installing
 Bundle (number, i, q) [i]:
@@ -35,11 +35,10 @@ use:
 
 ```
 ==> essentials
-  1) [x] 1password        1Password                  aur: 1password
-  2) [x] capy             Capy                       appimage: capy.ai/download/linux/x64/appimage
-  3) [x] firefox          Firefox                    repo: firefox
-  4) [x] protonvpn        Proton VPN                 repo: proton-vpn-gtk-app
-  5) [x] slack            Slack                      aur: slack-desktop
+  1) [x] capy             Capy                       appimage: capy.ai/download/linux/x64/appimage
+  2) [x] firefox          Firefox                    repo: firefox
+  3) [x] protonvpn        Proton VPN                 repo: proton-vpn-gtk-app
+  4) [x] slack            Slack                      aur: slack-desktop
 
   b back   a all   n none   i install the selection
 ```
@@ -81,29 +80,23 @@ package. The catalog is that decision: seven items, all `default = true`.
 
 | Item | Source | Why it is here |
 | --- | --- | --- |
-| 1Password | `aur: 1password` | Passwords and passkeys. No repository package, no AppImage, no Flathub build: the AUR builds 1Password's own signed tarball |
 | Capy | `appimage` | The agent app, from Capy's own release channel |
 | Chromium | `repo: chromium` | The browser for the one site that insists on it |
 | Firefox | `repo: firefox` | The browser |
 | Helium | `aur: helium-browser-bin` | The private browser; upstream's AppImage is the fallback |
 | Proton VPN | `repo: proton-vpn-gtk-app` | The official client, from Arch's own `extra` |
 | Slack | `aur: slack-desktop` | Team chat; AUR-only, which is the tax this package removes |
+| Zed | `repo: zed` | The editor |
 
-Nothing else ships. An editor and the git tools stay in the catalog's `dev`
-bundle, off by default, because a distribution that picks a person's editor has
-made a decision that was not its to make: `sudo otter-apps install --bundle dev`
-is one command.
+Nothing else ships, and one thing that used to be offered is now simply there:
+**git, ripgrep and fd are role packages**, installed by `otter-installer` on both
+roles (a kit clones repositories and an agent searches them, and a client with
+git and no editor is not a working machine). They are not catalog items, not
+toggles, and not something a person is asked about: `pacman -Q git ripgrep fd`
+answers for them.
 
-The two entries that needed research rather than a guess:
+The entry that needed research rather than a guess:
 
-- **1Password** publishes a Linux tarball and its `.deb`/`.rpm` repositories, and
-  nothing else that pacman can use: no distro package, no AppImage, no official
-  Flathub build. The AUR's `1password` is a package of exactly the vendor's
-  tarball (`downloads.1password.com/linux/tar/stable/x86_64/1password-<version>.x64.tar.gz`,
-  GPG-signed by `3FEF9748469ADBE15DA7CA80AC2D62742012EA22`) into `/opt/1Password`,
-  with a polkit policy for the desktop's system unlock. It is `x86_64` only
-  because the tarball is. There is no `latest` URL, so this cannot be an AppImage
-  channel that resolves a version: a package is what can compare versions.
 - **Proton VPN** ships official Linux clients, and **Arch packages them**: `extra`
   carries `proton-vpn-gtk-app` (the GTK app from Proton's own repository) and
   `proton-vpn-cli`. The AUR route people remember is gone - `protonvpn-gui` and
@@ -115,6 +108,14 @@ The two entries that needed research rather than a guess:
   `gnome-keyring`'s `org.freedesktop.secrets` - the official client's login
   keyring, on a desktop that otherwise runs KDE's. That is the price of the
   official app, not a choice the catalog makes.
+
+**1Password is not here, and that is a decision rather than an oversight**: its
+owner uses the browser extension. It was researched first, so nobody has to do it
+again: 1Password publishes a GPG-signed tarball and `.deb`/`.rpm` repositories
+and nothing pacman can use (no distribution package, no AppImage, no official
+Flathub build). The AUR's `1password` packages that tarball into `/opt/1Password`
+and is what a second attempt should use - and it cannot be an AppImage channel,
+because the download URL carries the version and has no `latest` alias.
 
 ## The catalog is data
 
@@ -194,9 +195,9 @@ of the browser shelf.
 
 | Bundle | Items | What the name promises |
 | --- | --- | --- |
-| `essentials` | 1Password, Capy, Firefox, Proton VPN, Slack | the machine is a daily driver: passwords, the agent app, a browser, chat, a VPN |
+| `essentials` | Capy, Firefox, Proton VPN, Slack | the machine is a daily driver: the agent app, a browser, chat, a VPN |
 | `browsers` | Chromium, Firefox, Helium | the three browsers a client ships with, as a shelf to take from |
-| `dev` | git tooling, Zed | what a person opts into; nothing here is default |
+| `dev` | Zed | the editor, on its own so `--bundle dev` is one word for it |
 
 ## Running it without a person
 
@@ -310,8 +311,8 @@ installing anything.
 
 ### The items that are not simply a repository package
 
-Capy and Helium have an AppImage path; 1Password and Proton VPN, which have no
-such path, are described in **The daily set** above.
+Capy and Helium have an AppImage path; Proton VPN, which has none, is described
+in **The daily set** above.
 
 **Capy** has no AUR package and no distribution package, and its own docs say so:
 the Linux choices are a `.deb`, an AppImage and a tarball. The catalog names the

@@ -175,13 +175,13 @@ Once a token is stored the step never asks again: it reads
   the repositories, the AUR and Capy's releases. The catalog is the list, so
   this screen and the picker cannot disagree:
 
-  1password      1Password                  aur: 1password
   capy           Capy                       appimage: capy.ai/download/linux/x64/appimage
   chromium       Chromium                   repo: chromium
   firefox        Firefox                    repo: firefox
   helium         Helium                     aur: helium-browser-bin, appimage: github.com/imputnet/...
   protonvpn      Proton VPN                 repo: proton-vpn-gtk-app
   slack          Slack                      aur: slack-desktop
+  zed            Zed                        repo: zed
 
   This takes a few minutes, and one failed item does not stop the rest.
   Change the set later with 'sudo otter-apps'.

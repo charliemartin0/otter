@@ -1,8 +1,13 @@
-# The editor. Zed is in extra now, so the fast path is the repository; the AUR
-# is not named because a package that is in extra does not need one.
+# The editor, and the only item in the catalog's `dev` bundle. Zed is in extra,
+# so the repository is the source; the AUR is not named because a package that is
+# in extra does not need one.
+#
+# It is on by default: git, ripgrep and fd are installed by the role rather than
+# offered here, and a machine with git and no editor is not a working one.
 name = "zed"
 title = "Zed"
 summary = "A fast editor, from the distribution's own repository."
 bundles = ["dev"]
 sources = ["repo"]
 repo_packages = ["zed"]
+default = true

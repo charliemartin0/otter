@@ -288,22 +288,22 @@ printf '\notter-apps tests\n'
 printf '\n catalog\n'
 CATALOG=$here/packages.d
 check "the shipped catalog parses" run_app list
-check "it reports its item count" contains "$work/last.out" "9 items in "
+check "it reports its item count" contains "$work/last.out" "7 items in "
 check "every bundle is offered" contains "$work/last.out" "essentials"
 check "and the browser shelf" contains "$work/last.out" "browsers"
 check "an installed item is recognised" contains "$work/last.out" "pending"
-check "1Password is the AUR's signed tarball" contains "$work/last.out" "aur: 1password"
 check "Proton VPN is extra's own package" contains "$work/last.out" "repo: proton-vpn-gtk-app"
+check "the editor is a catalog item" contains "$work/last.out" "zed"
+check "the git tools are not one" not_contains "$work/last.out" "git-tooling"
 
 # The daily set as data: the first boot's list comes from here, not from a
 # sentence in another program.
 check "defaults prints the daily set" run_app defaults
 check "which starts with the Capy app" contains "$work/last.out" "capy"
-check "and carries the password manager" contains "$work/last.out" "1password"
 check "and the VPN" contains "$work/last.out" "protonvpn"
 check "and the three browsers" contains "$work/last.out" "helium"
-check "but not what a person opts into" not_contains "$work/last.out" "zed"
-check "nor the git tools" not_contains "$work/last.out" "git-tooling"
+check "and the editor" contains "$work/last.out" "zed"
+check "but not the git tools, which the role installs" not_contains "$work/last.out" "git-tooling"
 
 bad=$(scratch bad-field)
 cat >"$bad/typo.toml" <<'EOF'
@@ -682,24 +682,23 @@ EOF
     # nothing a person has to opt into.
     wipe_state
     printf 'i\ny\n' | script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
-    check "the picker opens on the daily set" contains "$work/last.out" "essentials   5 of 5 selected"
+    check "the picker opens on the daily set" contains "$work/last.out" "essentials   4 of 4 selected"
     check "with the browser shelf too" contains "$work/last.out" "browsers     3 of 3 selected"
-    check "and the dev pair left out" contains "$work/last.out" "dev          0 of 2 selected"
-    check "the selection was the seven" contains "$work/last.out" "Install 7 application(s)?"
-    for pkg in 1password chromium firefox helium-browser-bin proton-vpn-gtk-app slack-desktop; do
+    check "and the editor" contains "$work/last.out" "dev          1 of 1 selected"
+    check "the selection was the whole catalog" contains "$work/last.out" "Install 7 application(s)?"
+    for pkg in chromium firefox helium-browser-bin proton-vpn-gtk-app slack-desktop zed; do
         check "installing the daily set: $pkg" contains "$STUB_DIR/installed.pacman" "$pkg"
     done
-    check "and nothing a person opts into" not_contains "$STUB_DIR/installed.pacman" "zed"
-    check "nor the git tools" not_contains "$STUB_DIR/installed.pacman" "ripgrep"
+    check "and no git tools, which the role installs" not_contains "$STUB_DIR/installed.pacman" "ripgrep"
 
-    # A bundle still adds its own items to what is already selected: `a` in dev
-    # is the two the daily set does not carry.
+    # `n` in a bundle clears that bundle's items and nothing else: the selection
+    # is left with six of the seven, and the editor is the one that went.
     wipe_state
-    printf '3\na\ni\ny\n' | script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
-    check "the picker installs the bundle it was given" contains "$work/last.out" "Ready to install"
-    check "and installs all of it" contains "$STUB_DIR/installed.pacman" "ripgrep"
-    check "and the editor" contains "$STUB_DIR/installed.pacman" "zed"
-    check "on top of the daily set" contains "$work/last.out" "Install 9 application(s)?"
+    printf '3\nn\nb\ni\ny\n' | script -qec "$work/pick" /dev/null >"$work/last.out" 2>&1
+    check "the picker installs what it was left with" contains "$work/last.out" "Ready to install"
+    check "the count follows the toggle" contains "$work/last.out" "Install 6 application(s)?"
+    check "and the cleared item is not installed" not_contains "$STUB_DIR/installed.pacman" "zed"
+    check "while the rest still are" contains "$STUB_DIR/installed.pacman" "firefox"
 fi
 
 printf '\n'
