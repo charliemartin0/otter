@@ -1,15 +1,22 @@
 # shellcheck shell=bash
-# otter-installer: everything it does to the target disk.
+# otter-installer: everything it does to the target.
 #
-# One GPT disk and one layout per firmware mode:
+# A whole disk, and one layout per firmware mode:
 #
 #   UEFI  partition 1 is a 1 GiB FAT32 EFI system partition mounted at /boot
 #         (systemd-boot, kernel, initramfs), partition 2 the ext4 root.
 #   BIOS  partition 1 is a 1 MiB BIOS boot partition (GRUB's core image),
 #         partition 2 the ext4 root with /boot as a directory on it.
 #
+# ... or a partition that already exists, or one new partition in a disk's free
+# space, which is how Otter gets installed next to a machine's existing system
+# instead of over it. Those are "alongside" installs (TARGET_MODE below): the
+# partition table is not rewritten, the existing EFI system partition is used
+# as it is, and the only files added outside the new root are inside our own
+# directory on that ESP.
+#
 # Both are GPT, both have the ext4 root labelled otter-root: a resume finds the
-# disk by that label rather than by remembering a device name.
+# root by that label rather than by remembering a device name.
 
 # The live medium's own disk is never offered as a target. Always succeeds: a
 # caller under 'set -e' must not die because the live medium is a CD-ROM with
@@ -24,15 +31,130 @@ live_medium_disk() {
     return 0
 }
 
-# list_target_disks -> one line per whole disk: /dev/vda|12G|QEMU HARDDISK
+# ---------------------------------------------------------------------------
+# The target. Three kinds, and the difference is what the installer may write:
+#
+#   disk       a whole disk: erased and laid out as Otter's own (the default
+#              path, exactly as it was).
+#   partition  a partition that already exists: it becomes Otter's root, and
+#              nothing outside it is written except the shared ESP.
+#   space      one new partition created in a disk's free space, with every
+#              existing partition left at the same start and size.
+#
+# The last two are alongside installs. They need a UEFI console and an EFI
+# system partition that already exists, because the disk's boot record belongs
+# to the system that is already there: a BIOS install writes the MBR, so it
+# cannot be done alongside.
+
+TARGET_MODE=disk
+ROOT_PART=
+ROOT_PARTUUID=
+ESP_PART=
+FREE_SIZE=
+
+# The directory this install owns on a shared ESP. A whole-disk install puts
+# its kernel at the ESP's root (/boot); an alongside one keeps everything it
+# adds under here - one subdirectory per root partition - so neither the other
+# system's files nor a second Otter root's are overwritten.
+ESP_OWN_DIR=EFI/otter
+
+# The ESP GUID, so a partition type is matched by what it is rather than by a
+# description. lsblk prints PARTTYPE in lower case, sgdisk prints it in upper,
+# so the comparison is case-insensitive (is_esp_type).
+ESP_GUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+
+is_esp_type() { [[ ${1,,} == "${ESP_GUID,,}" ]]; }
+
+# A root below the first is refused before anything is written; below the
+# second it is allowed with a warning. Both are estimates of what the role's
+# packages need, not measurements.
+MIN_ROOT_BYTES=$((8 * 1024 * 1024 * 1024))
+COMFORT_ROOT_BYTES=$((20 * 1024 * 1024 * 1024))
+# An ESP needs room for one kernel, one initramfs and one loader copy. Below
+# this the bootloader phase would fail with the system already installed into
+# the partition, so it is refused while nothing has been written yet.
+MIN_ESP_FREE_BYTES=$((100 * 1024 * 1024))
+
+alongside() { [[ $TARGET_MODE != disk ]]; }
+
+# A block device is stubbed in the tests, which run as an unprivileged user
+# with no disks (makepkg runs them on every build).
+is_block_device() { [[ -b $1 ]]; }
+
+# block_attrs <dev> -> lsblk's own KEY="value" line for that device, or
+# nothing. Every field the installer decides on is read from this one call, so
+# a test can stub one function and describe a whole machine.
+block_attrs() {
+    lsblk -P -no NAME,TYPE,SIZE,FSTYPE,LABEL,PARTTYPE,MOUNTPOINT,PKNAME,PARTN -- "$1" 2>/dev/null |
+        head -n1
+}
+
+# device_attrs <dev> -> DEV_* from block_attrs; fails when lsblk knows nothing.
+device_attrs() {
+    local line NAME='' TYPE='' SIZE='' FSTYPE='' LABEL='' PARTTYPE='' MOUNTPOINT='' PKNAME='' PARTN=''
+    DEV_NAME='' DEV_TYPE='' DEV_SIZE='' DEV_FSTYPE='' DEV_LABEL='' DEV_PARTTYPE='' DEV_MOUNTPOINT='' DEV_PKNAME='' DEV_PARTN=''
+    line=$(block_attrs "$1")
+    [[ -n $line ]] || return 1
+    eval "$line"
+    DEV_NAME=${NAME:-}
+    DEV_TYPE=${TYPE:-}
+    DEV_SIZE=${SIZE:-}
+    DEV_FSTYPE=${FSTYPE:-}
+    DEV_LABEL=${LABEL:-}
+    DEV_PARTTYPE=${PARTTYPE:-}
+    DEV_MOUNTPOINT=${MOUNTPOINT:-}
+    DEV_PKNAME=${PKNAME:-}
+    DEV_PARTN=${PARTN:-}
+}
+
+device_bytes() {
+    lsblk -bno SIZE -- "$1" 2>/dev/null | head -n1
+}
+
+# human_size <bytes> -> 40G / 512M / 900K. One decimal only when it helps.
+human_size() {
+    local bytes=${1:-0}
+    awk -v b="$bytes" 'BEGIN {
+        split("B K M G T", unit, " ");
+        i = 1;
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        if (b == int(b)) printf "%d%s\n", b, unit[i];
+        else printf "%.1f%s\n", b, unit[i];
+    }'
+}
+
+# size_to_bytes <40G> -> bytes. sgdisk's suffixes are binary, and so are these.
+size_to_bytes() {
+    local spec=$1 num unit
+    [[ $spec =~ ^([0-9]+)([KMGTkmgt]?)$ ]] || return 1
+    num=${BASH_REMATCH[1]}
+    unit=${BASH_REMATCH[2]^^}
+    case $unit in
+        '') printf '%s' "$num" ;;
+        K) printf '%s' "$((num * 1024))" ;;
+        M) printf '%s' "$((num * 1024 * 1024))" ;;
+        G) printf '%s' "$((num * 1024 * 1024 * 1024))" ;;
+        T) printf '%s' "$((num * 1024 * 1024 * 1024 * 1024))" ;;
+        *) return 1 ;;
+    esac
+}
+
+disk_in_list() {
+    list_target_disks | cut -d'|' -f1 | grep -qxF -- "$1"
+}
+
+# list_target_disks -> one line per whole disk: /dev/vda|12G|QEMU HARDDISK|61.2G
+# The last field is the disk's unallocated space ("none" when it has none): the
+# number a person needs to know to install alongside rather than over.
 list_target_disks() {
-    local live line NAME SIZE MODEL TYPE
+    local live line NAME SIZE MODEL TYPE free
     live=$(live_medium_disk)
     while IFS= read -r line; do
         eval "$line"
         [[ ${TYPE:-} == disk ]] || continue
         [[ -n $live && /dev/$NAME == "$live" ]] && continue
-        printf '/dev/%s|%s|%s\n' "$NAME" "${SIZE:-?}" "${MODEL:-?}"
+        free=$(disk_free_size "/dev/$NAME" || true)
+        printf '/dev/%s|%s|%s|%s\n' "$NAME" "${SIZE:-?}" "${MODEL:-?}" "${free:-none}"
     done < <(lsblk -P -dno NAME,SIZE,MODEL,TYPE)
 }
 
@@ -51,6 +173,313 @@ disk_is_busy() {
     mounts=$(lsblk -no MOUNTPOINT "$disk" "$(part_path "$disk" 1)" "$(part_path "$disk" 2)" 2>/dev/null |
         grep -v '^$' || true)
     [[ -n $mounts ]]
+}
+
+# ---------------------------------------------------------------------------
+# Reading a disk's table, without writing anything.
+#
+# sgdisk --print is the only place a GPT says how much unallocated space it
+# has, and --pretend is how a change is rehearsed: it applies the change in
+# memory and prints the table it would produce, leaving the disk as it was.
+
+gpt_table() { sgdisk --print -- "$1" 2>/dev/null; }
+
+gpt_sector_bytes() {
+    gpt_table "$1" | sed -n 's/^Sector size (logical): \([0-9][0-9]*\) bytes$/\1/p' | head -n1
+}
+
+# gpt_free_sectors <disk> -> unallocated sectors, when the table reports any.
+gpt_free_sectors() {
+    gpt_table "$1" | sed -n 's/^Total free space is \([0-9][0-9]*\) sectors.*$/\1/p' | head -n1
+}
+
+# disk_free_bytes <disk> -> the unallocated bytes a GPT reports; fails when the
+# disk has no GPT table or no free space.
+disk_free_bytes() {
+    local sectors sector_bytes
+    sectors=$(gpt_free_sectors "$1") || return 1
+    [[ -n $sectors && $sectors -gt 0 ]] || return 1
+    sector_bytes=$(gpt_sector_bytes "$1")
+    [[ -n $sector_bytes ]] || sector_bytes=512
+    printf '%s' "$((sectors * sector_bytes))"
+}
+
+disk_free_size() {
+    local bytes
+    bytes=$(disk_free_bytes "$1") || return 1
+    human_size "$bytes"
+}
+
+# esp_candidates [dev...] -> one line per EFI system partition:
+# /dev/vda1|512M|vfat|ESP|/boot/efi
+#
+# With no arguments every partition lsblk reports is considered; with devices
+# only their own partitions are. The live medium's ESP is never offered.
+esp_candidates() {
+    local line NAME='' TYPE='' SIZE='' FSTYPE='' LABEL='' PARTTYPE='' MOUNTPOINT='' PKNAME='' live wanted d
+    live=$(live_medium_disk)
+    while IFS= read -r line; do
+        eval "$line"
+        [[ ${TYPE:-} == part ]] || continue
+        is_esp_type "${PARTTYPE:-}" || continue
+        [[ -n $live && /dev/${PKNAME:-} == "$live" ]] && continue
+        if (($#)); then
+            wanted=0
+            for d in "$@"; do
+                if [[ /dev/${PKNAME:-} == "$d" || /dev/${NAME:-} == "$d" ]]; then wanted=1; fi
+            done
+            ((wanted)) || continue
+        fi
+        printf '/dev/%s|%s|%s|%s|%s\n' "$NAME" "${SIZE:-?}" "${FSTYPE:-?}" "${LABEL:-}" "${MOUNTPOINT:-}"
+    done < <(lsblk -P -no NAME,TYPE,SIZE,FSTYPE,LABEL,PARTTYPE,MOUNTPOINT,PKNAME)
+}
+
+# esp_for <device> -> the sole ESP on that device's disk (the device may be the
+# disk itself or a partition on it), when there is exactly one. A second one,
+# or none, is the caller's question to ask.
+esp_for() {
+    local disk candidates
+    if device_attrs "$1" && [[ $DEV_TYPE == part ]]; then
+        disk=/dev/$(lsblk -no PKNAME -- "$1" 2>/dev/null | head -n1)
+    else
+        disk=$1
+    fi
+    [[ -n $disk ]] || return 1
+    candidates=$(esp_candidates "$disk" | cut -d'|' -f1)
+    [[ -n $candidates ]] || return 1
+    [[ $(wc -l <<<"$candidates") -eq 1 ]] || return 1
+    printf '%s' "$candidates"
+}
+
+# esp_free_bytes <part> -> bytes free on that filesystem.
+#
+# Read-only: it is mounted for the measurement and unmounted again, because a
+# FAT filesystem says how full it is no other way. A filesystem that cannot be
+# mounted read-only (a dirty one) reports nothing rather than being forced.
+esp_free_bytes() {
+    local part=$1 dir bytes=''
+    dir=$(mktemp -d "$RUN_DIR/esp.XXXXXX") || return 1
+    if mount -t vfat -o ro -- "$part" "$dir" 2>/dev/null; then
+        bytes=$(df -B1 --output=avail -- "$dir" 2>/dev/null | tail -n1 | tr -d ' ')
+        umount -- "$dir" 2>/dev/null || true
+    fi
+    rmdir -- "$dir" 2>/dev/null || true
+    [[ -n $bytes ]] || return 1
+    printf '%s' "$bytes"
+}
+
+# esp_problem <dev> -> the reason it cannot be the ESP of an install, when it
+# cannot. The type is read from the partition table, so a vfat partition that
+# is not an ESP is still refused: the firmware would not trust it.
+esp_problem() {
+    local dev=$1 live
+    if [[ $dev != /dev/* ]]; then
+        printf '%s is not a device name (it should look like /dev/vda1)\n' "$dev"
+        return 1
+    fi
+    if ! is_block_device "$dev"; then
+        printf '%s is not a block device\n' "$dev"
+        return 1
+    fi
+    if ! device_attrs "$dev"; then
+        printf '%s cannot be read: lsblk reports nothing for it\n' "$dev"
+        return 1
+    fi
+    live=$(live_medium_disk)
+    if [[ $DEV_TYPE != part ]]; then
+        printf '%s is not a partition\n' "$dev"
+        return 1
+    fi
+    if ! is_esp_type "$DEV_PARTTYPE"; then
+        printf '%s is not an EFI system partition (its type is not the ESP type)\n' "$dev"
+        return 1
+    fi
+    if [[ -n $live && /dev/$DEV_PKNAME == "$live" ]]; then
+        printf '%s is on the live medium\n' "$dev"
+        return 1
+    fi
+    if [[ $dev == "${ROOT_PART:-}" ]]; then
+        printf '%s is the root partition of this install\n' "$dev"
+        return 1
+    fi
+    return 0
+}
+
+# esp_room_problem <dev> -> the reason the ESP cannot hold this install, when
+# there is one. Read-only, and silent when it cannot be measured: the
+# bootloader phase measures the real thing again with the ESP mounted.
+esp_room_problem() {
+    local have
+    have=$(esp_free_bytes "$1") || return 0
+    [[ -n $have ]] || return 0
+    ((have >= MIN_ESP_FREE_BYTES)) && return 0
+    printf 'it has %s free, and a kernel, an initramfs and a loader need %s' \
+        "$(human_size "$have")" "$(human_size "$MIN_ESP_FREE_BYTES")"
+    return 1
+}
+
+# describe_partition <dev> -> "12G, no filesystem" / "12G, ext4, label 'data'"
+describe_partition() {
+    local bytes size what
+    device_attrs "$1" || return 1
+    bytes=$(device_bytes "$1")
+    if [[ -n $bytes ]]; then size=$(human_size "$bytes"); else size=${DEV_SIZE:-?}; fi
+    what=${DEV_FSTYPE:-no filesystem}
+    [[ -n $DEV_LABEL ]] && what="$what, label '$DEV_LABEL'"
+    printf '%s, %s' "$size" "$what"
+}
+
+# ---------------------------------------------------------------------------
+# Whether a device can be a target at all, and why not.
+#
+# Nothing here writes: it is the same evidence the prompts and the plan screen
+# use, and it is re-read immediately before the first write (assert_partition_
+# ready) so a partition that changed under us is refused rather than erased.
+
+# target_problem <dev> -> prints the reason and fails when there is one.
+target_problem() {
+    local dev=$1 live parent bytes
+    if [[ $dev != /dev/* ]]; then
+        printf '%s is not a device name (it should look like /dev/vda or /dev/nvme0n1p5)\n' "$dev"
+        return 1
+    fi
+    if ! is_block_device "$dev"; then
+        printf '%s is not a block device\n' "$dev"
+        return 1
+    fi
+    if ! device_attrs "$dev"; then
+        printf '%s cannot be read: lsblk reports nothing for it\n' "$dev"
+        return 1
+    fi
+    live=$(live_medium_disk)
+    case $DEV_TYPE in
+        disk)
+            if ! disk_in_list "$dev"; then
+                printf '%s is not a whole disk this installer can see (a partition, or the live medium?)\n' "$dev"
+                return 1
+            fi
+            if disk_is_busy "$dev"; then
+                printf '%s has partitions mounted; refusing to touch it\n' "$dev"
+                return 1
+            fi
+            ;;
+        part)
+            parent=$DEV_PKNAME
+            if [[ -n $live && /dev/$parent == "$live" ]]; then
+                printf '%s is on the live medium: it cannot be the install target\n' "$dev"
+                return 1
+            fi
+            if [[ -n $DEV_MOUNTPOINT ]]; then
+                printf '%s is mounted at %s; unmount it first\n' "$dev" "$DEV_MOUNTPOINT"
+                return 1
+            fi
+            if is_esp_type "$DEV_PARTTYPE"; then
+                printf '%s is an EFI system partition, not a root filesystem (it is what --esp names)\n' "$dev"
+                return 1
+            fi
+            case $DEV_FSTYPE in
+                crypto_LUKS)
+                    printf '%s is a LUKS container: encrypted data of some other system, and this installer never destroys one\n' "$dev"
+                    return 1
+                    ;;
+                LVM2_member | linux_raid_member | zfs_member | swap)
+                    printf "%s is %s, part of another system's storage; refusing to format it\n" "$dev" "$DEV_FSTYPE"
+                    return 1
+                    ;;
+                '')
+                    ;;
+                *)
+                    # Our own label is the one filesystem that is this
+                    # installer's to reformat (a --force reinstall); anything
+                    # else is somebody's data until the person says otherwise.
+                    if [[ $DEV_LABEL != otter-root ]] && ((!WIPE_PARTITION)); then
+                        printf '%s already has a %s filesystem on it: the data of another system. Pass --wipe-partition to format it anyway\n' "$dev" "$DEV_FSTYPE"
+                        return 1
+                    fi
+                    ;;
+            esac
+            bytes=$(device_bytes "$dev")
+            if [[ -z $bytes ]]; then
+                printf '%s: cannot read its size\n' "$dev"
+                return 1
+            fi
+            if ((bytes < MIN_ROOT_BYTES)); then
+                printf '%s is %s, below the %s an install needs\n' "$dev" \
+                    "$(human_size "$bytes")" "$(human_size "$MIN_ROOT_BYTES")"
+                return 1
+            fi
+            ;;
+        *)
+            printf '%s is a %s, not a disk or a partition\n' "$dev" "${DEV_TYPE:-device}"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# free_space_problem <disk> <size> -> the reason the disk's free space cannot
+# take a partition of that size, when it cannot.
+free_space_problem() {
+    local disk=$1 size=$2 bytes have
+    if [[ $disk != /dev/* ]] || ! is_block_device "$disk"; then
+        printf '%s is not a block device\n' "$disk"
+        return 1
+    fi
+    if ! device_attrs "$disk"; then
+        printf '%s cannot be read: lsblk reports nothing for it\n' "$disk"
+        return 1
+    fi
+    if [[ $DEV_TYPE != disk ]]; then
+        printf '%s is not a whole disk: free space is a region of a disk\n' "$disk"
+        return 1
+    fi
+    if ! bytes=$(size_to_bytes "$size"); then
+        printf "'%s' is not a size (try 40G or 20000M)\n" "$size"
+        return 1
+    fi
+    if ((bytes < MIN_ROOT_BYTES)); then
+        printf 'a %s root is below the %s an install needs\n' \
+            "$(human_size "$bytes")" "$(human_size "$MIN_ROOT_BYTES")"
+        return 1
+    fi
+    have=$(disk_free_bytes "$disk") || {
+        printf '%s has no GPT free space to install into\n' "$disk"
+        return 1
+    }
+    if ((bytes > have)); then
+        printf '%s has %s of free space, less than the %s asked for\n' \
+            "$disk" "$(human_size "$have")" "$(human_size "$bytes")"
+        return 1
+    fi
+    return 0
+}
+
+# partition_table_rows <sgdisk --print output> -> the partition rows only
+partition_table_rows() {
+    grep -E '^ *[0-9]+ +[0-9]+ +[0-9]+' <<<"$1" || true
+}
+
+# partition_table_is_additive <before> <after> <slot> -> 0 when the only
+# difference between the two tables is one new partition in <slot>.
+#
+# This is the whole safety of a free-space install: every existing row has to
+# appear unchanged - number, start, end, type code and name - and exactly one
+# row may be new.
+partition_table_is_additive() {
+    local before=$1 after=$2 slot=$3 line new=0 added=''
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        grep -qxF -- "$line" <<<"$after" || return 1
+    done < <(partition_table_rows "$before")
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        grep -qxF -- "$line" <<<"$before" && continue
+        new=$((new + 1))
+        added=$line
+    done < <(partition_table_rows "$after")
+    ((new == 1)) || return 1
+    [[ $(awk '{print $1}' <<<"$added") == "$slot" ]] || return 1
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -78,6 +507,28 @@ firmware_summary() {
         bios) printf 'BIOS/legacy: GRUB on a 1 MiB BIOS boot partition, one ext4 root' ;;
         *) die "internal: unknown firmware '$1'" ;;
     esac
+}
+
+# The same line for the screen, which for an alongside install cannot promise
+# an ESP of its own: it uses the one the machine already has.
+plan_firmware_summary() {
+    local fw=${1:-$FW}
+    if alongside; then
+        case $fw in
+            uefi)
+                if [[ -n ${ROOT_PART:-} ]]; then
+                    printf 'UEFI: systemd-boot and the kernel in /%s on %s, one ext4 root in %s' \
+                        "$ESP_OWN_DIR" "${ESP_PART:-the ESP}" "$ROOT_PART"
+                else
+                    printf 'UEFI: systemd-boot and the kernel in /%s on %s, one ext4 root in the new partition' \
+                        "$ESP_OWN_DIR" "${ESP_PART:-the ESP}"
+                fi
+                ;;
+            *) firmware_summary "$fw" ;;
+        esac
+        return
+    fi
+    firmware_summary "$fw"
 }
 
 # ---------------------------------------------------------------------------
@@ -113,82 +564,222 @@ partition_disk() {
         args+=(-n "$n:0:$end" -t "$n:$type" -c "$n:$name")
     done < <(partition_spec "$fw")
     sgdisk "${args[@]}" -- "$disk" >/dev/null
-    partprobe -- "$disk" 2>/dev/null || true
+    # partprobe is parted's and the live ISO does not carry parted; blockdev is
+    # util-linux's and is always there. Either way the kernel's own re-read on
+    # close is what usually does it.
+    partprobe -- "$disk" 2>/dev/null || blockdev --rereadpt "$disk" 2>/dev/null || true
     udevadm settle
 }
 
+# create_partition_in_free_space <disk> <size> -> sets ROOT_PART.
+#
+# The rehearsal is the safety. sgdisk --pretend applies the exact command in
+# memory, and the table it would produce is compared with the real one before
+# a byte is written: every existing partition must keep its start, its end, its
+# type and its name, and the only new row may be the one asked for. A command
+# that would move or renumber anything is refused with the disk untouched.
+create_partition_in_free_space() {
+    local disk=$1 size=$2 before pretend after slot reason
+    before=$(gpt_table "$disk")
+    [[ -n $before ]] || die "cannot read a GPT partition table on $disk: nothing was written"
+    slot=$(awk '/^ *[0-9]+ +[0-9]+ +[0-9]+/ { if ($1 > m) m = $1 } END { print m + 1 }' <<<"$before")
+    ((slot <= 128)) || die "$disk has no free partition slot left (128 are in use): nothing was written"
+
+    # -p last, and not after --: sgdisk applies the print in command-line order,
+    # so printing first shows the table as it was and the rehearsal proves
+    # nothing (measured against gptfdisk 1.0.10).
+    if ! pretend=$(sgdisk --pretend -n "$slot:0:+$size" -t "$slot:8300" -c "$slot:OTTER root" "$disk" -p 2>&1); then
+        printf '%s\n' "$pretend" >&2
+        die "sgdisk refuses to put $size on $disk: nothing was written"
+    fi
+    partition_table_is_additive "$before" "$pretend" "$slot" || {
+        reason=$(diff <(partition_table_rows "$before") <(partition_table_rows "$pretend") | sed 's/^/    /')
+        printf '%s\n' "$reason" >&2
+        die "refusing to partition $disk: the new partition would not be the only change (nothing was written)"
+    }
+
+    sgdisk -n "$slot:0:+$size" -t "$slot:8300" -c "$slot:OTTER root" -- "$disk" >/dev/null
+    partprobe -- "$disk" 2>/dev/null || blockdev --rereadpt "$disk" 2>/dev/null || true
+    udevadm settle
+
+    after=$(gpt_table "$disk")
+    partition_table_is_additive "$before" "$after" "$slot" ||
+        die "the partition table of $disk is not what was rehearsed: stopping before the new partition is formatted"
+    ROOT_PART=$(part_path "$disk" "$slot")
+    info "created $ROOT_PART ($size) in the free space on $disk; every existing partition is unchanged"
+}
+
+# The last check before the first write. Everything the prompt validated is
+# re-read here, so a partition that was mounted, filled or swapped since is
+# refused instead of formatted.
+assert_partition_ready() {
+    local problem
+    if problem=$(target_problem "$ROOT_PART"); then
+        return 0
+    fi
+    die "refusing to format $ROOT_PART: $problem"
+}
+
 format_and_mount() {
-    local disk=$1 fw=$2 root esp
-    root=$(part_path "$disk" 2)
-    [[ -b $root ]] || die "partitioning $disk produced $root: not a block device"
+    local disk=$1 fw=$2
+    ROOT_PART=$(part_path "$disk" 2)
+    [[ -b $ROOT_PART ]] || die "partitioning $disk produced $ROOT_PART: not a block device"
 
     umount -R -- "$TARGET" 2>/dev/null || true
-    mkfs.ext4 -q -F -L otter-root "$root"
+    mkfs.ext4 -q -F -L otter-root "$ROOT_PART"
     # The type is named rather than detected. udev probes a partition the
     # moment it appears, which is before mkfs has run, and mount's libblkid
     # cache then still says "no filesystem": the mount falls back to trying
     # every type in /proc/filesystems and fails with a squashfs error on a
     # partition that is perfectly good vfat (measured in a VM, 2026-12-07).
-    mount -t ext4 -- "$root" "$TARGET"
+    mount -t ext4 -- "$ROOT_PART" "$TARGET"
     install -d -m 0755 "$TARGET/boot"
 
     if [[ $fw == uefi ]]; then
-        esp=$(part_path "$disk" 1)
-        [[ -b $esp ]] || die "partitioning $disk produced $esp: not a block device"
-        mkfs.fat -F32 -n OTTER_ESP "$esp" >/dev/null
-        [[ $(blkid -p -o value -s TYPE "$esp") == vfat ]] ||
-            die "mkfs.fat left no FAT filesystem on $esp"
-        mount -t vfat -- "$esp" "$TARGET/boot"
+        ESP_PART=$(part_path "$disk" 1)
+        [[ -b $ESP_PART ]] || die "partitioning $disk produced $ESP_PART: not a block device"
+        mkfs.fat -F32 -n OTTER_ESP "$ESP_PART" >/dev/null
+        [[ $(blkid -p -o value -s TYPE "$ESP_PART") == vfat ]] ||
+            die "mkfs.fat left no FAT filesystem on $ESP_PART"
+        mount -t vfat -- "$ESP_PART" "$TARGET/boot"
     fi
 }
 
-# ---------------------------------------------------------------------------
-# Finding an existing install on a disk, for --resume. The root filesystem
-# carries the label otter-root, so the disk can be found again without a device
-# name surviving a reboot.
-
-otter_part_on() {
-    local disk=$1 want=$2 part
-    while read -r part; do
-        [[ -n $part ]] || continue
-        [[ $(blkid -o value -s LABEL "$part" 2>/dev/null || true) == "$want" ]] || continue
-        printf '%s' "$part"
-        return 0
-    done < <(lsblk -lnpo NAME,TYPE "$disk" 2>/dev/null | awk '$2 == "part" { print $1 }')
-    return 1
-}
-
-# mount_existing_install <disk> -> 0 when the disk carries an otter root with a
-# readable state file; the target is then mounted and the state loaded.
-#
-# The ESP is mounted too for a UEFI install, because the bootloader phase reads
-# it; a disk whose ESP is missing is a disk this installer cannot finish, and
-# saying so here is better than failing inside bootctl.
-mount_existing_install() {
-    local disk=$1 root esp
-    root=$(otter_part_on "$disk" otter-root) || return 1
-    [[ -b $root ]] || return 1
+# format_alongside <firmware> -> the partition phase for a partition target:
+# format that partition, mount it, mount the existing ESP, and make our own
+# directory on the ESP. Nothing else is written: not the table, not the ESP's
+# other files, not its label.
+format_alongside() {
+    local fw=$1
+    if [[ $fw != uefi ]]; then
+        die "an alongside install needs UEFI: a BIOS/legacy install writes the disk's
+    master boot record, which belongs to the system already on it. Install onto a
+    whole disk instead, or boot the ISO in UEFI mode."
+    fi
+    [[ -n $ROOT_PART && -b $ROOT_PART ]] || die "internal: an alongside install has no root partition"
+    [[ -n $ESP_PART && -b $ESP_PART ]] || die "an alongside install needs an existing EFI system partition"
+    assert_partition_ready
 
     umount -R -- "$TARGET" 2>/dev/null || true
-    mount -t ext4 -- "$root" "$TARGET" || return 1
+    mkfs.ext4 -q -F -L otter-root "$ROOT_PART"
+    mount -t ext4 -- "$ROOT_PART" "$TARGET"
+    install -d -m 0755 "$TARGET/boot"
+    mount -t vfat -- "$ESP_PART" "$TARGET/boot" ||
+        die "cannot mount the EFI system partition $ESP_PART: it is not readable as FAT"
+    read_root_partuuid
+    install -d -m 0755 "$TARGET/$(kern_subdir)"
+}
+
+# prepare_target <firmware> -> the partition phase's whole body, per mode.
+prepare_target() {
+    case $TARGET_MODE in
+        disk)
+            partition_disk "$DISK" "$1"
+            format_and_mount "$DISK" "$1"
+            ;;
+        partition)
+            format_alongside "$1"
+            ;;
+        space)
+            create_partition_in_free_space "$DISK" "$FREE_SIZE"
+            format_alongside "$1"
+            ;;
+        *) die "internal: unknown target mode '$TARGET_MODE'" ;;
+    esac
+}
+
+
+# ---------------------------------------------------------------------------
+# Finding an existing install, for --resume. The root filesystem carries the
+# label otter-root, so it can be found again without a device name surviving a
+# reboot - and since #81 the search is over partitions, not over disks: an
+# otter root may be one partition among several, and its disk belongs to
+# somebody else.
+
+# otter_root_parts -> one line per partition labelled otter-root:
+# /dev/vda2|12G|ext4|/mnt (the last field is its mountpoint, often empty)
+otter_root_parts() {
+    local line NAME='' TYPE='' SIZE='' FSTYPE='' LABEL='' MOUNTPOINT=''
+    while IFS= read -r line; do
+        eval "$line"
+        [[ ${TYPE:-} == part ]] || continue
+        [[ ${LABEL:-} == otter-root ]] || continue
+        printf '/dev/%s|%s|%s|%s\n' "$NAME" "${SIZE:-?}" "${FSTYPE:-?}" "${MOUNTPOINT:-}"
+    done < <(lsblk -P -no NAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT)
+}
+
+# resume_candidates [dev] -> the partitions a resume may continue, one per
+# line. With a device, only that device (a partition) or that disk's
+# partitions; otherwise every partition on the machine labelled otter-root.
+resume_candidates() {
+    local part
+    if (($#)); then
+        if device_attrs "$1" && [[ $DEV_TYPE == part ]]; then
+            [[ $DEV_LABEL == otter-root ]] && printf '%s\n' "$1"
+            return 0
+        fi
+        otter_root_parts | cut -d'|' -f1 | while read -r part; do
+            [[ /dev/$(lsblk -no PKNAME -- "$part" 2>/dev/null | head -n1) == "$1" ]] && printf '%s\n' "$part"
+        done
+        return 0
+    fi
+    otter_root_parts | cut -d'|' -f1
+}
+
+# The ESP a resume mounts: the device the state file recorded while it is still
+# an EFI system partition, otherwise the one ESP on the install's disk. An
+# ambiguity is a refusal, never a guess: the wrong ESP means a boot entry for
+# a partition the firmware would not start.
+resolve_recorded_esp() {
+    local candidates
+    if [[ -n ${ESP_PART:-} ]] && device_attrs "$ESP_PART" && is_esp_type "$DEV_PARTTYPE"; then
+        return 0
+    fi
+    candidates=$(esp_candidates "$DISK" | cut -d'|' -f1)
+    [[ -n $candidates ]] || return 1
+    [[ $(wc -l <<<"$candidates") -eq 1 ]] || return 1
+    ESP_PART=$candidates
+    warn "the EFI system partition recorded in the state file is gone; using $ESP_PART, the one on $DISK"
+    return 0
+}
+
+# mount_existing_install <part> -> 0 when that partition carries an otter root
+# with a readable state file; the target is then mounted and the state loaded.
+#
+# The ESP is mounted too for a UEFI install, because the bootloader phase reads
+# it; an install whose ESP is missing is one this installer cannot finish, and
+# saying so here is better than failing inside the bootloader phase.
+mount_existing_install() {
+    local part=$1 disk
+    [[ -b $part ]] || return 1
+    disk=$(lsblk -no PKNAME -- "$part" 2>/dev/null | head -n1)
+
+    umount -R -- "$TARGET" 2>/dev/null || true
+    mount -t ext4 -- "$part" "$TARGET" || return 1
     if ! state_load; then
         umount -- "$TARGET" 2>/dev/null || true
         return 1
     fi
 
+    ROOT_PART=$part
+    [[ -n $disk ]] && DISK=/dev/$disk
+    if alongside; then
+        read_root_partuuid
+    fi
+
     if [[ $FW == uefi ]]; then
-        esp=$(otter_part_on "$disk" OTTER_ESP) || {
+        if ! resolve_recorded_esp; then
+            warn "no single EFI system partition on ${DISK:-?} to continue from: that disk has none, or more than one"
             umount -R -- "$TARGET" 2>/dev/null || true
             return 1
-        }
+        fi
         install -d -m 0755 "$TARGET/boot"
-        mount -t vfat -- "$esp" "$TARGET/boot" || {
+        mount -t vfat -- "$ESP_PART" "$TARGET/boot" || {
             umount -R -- "$TARGET" 2>/dev/null || true
             return 1
         }
     fi
 
-    DISK=$disk
     return 0
 }
 
@@ -329,22 +920,67 @@ EOF
 # CachyOS's linux-cachyos keeps vmlinuz under /usr/lib/modules and ships no
 # mkinitcpio preset (profiles/otter/.../customize_airootfs.sh documents this
 # for the ISO), so the installed system gets an explicit kernel + initramfs
-# pair in /boot, which both loaders then read.
+# pair, which both loaders then read.
+#
+# A whole-disk install keeps that pair at the ESP's root (/boot) and owns the
+# ESP. An alongside install keeps it in /boot/EFI/otter on a shared ESP: inside
+# our own directory, so nothing else on that partition is replaced.
 
 KERNEL=
+KERNEL_DIR= # inside the target: /boot for a whole disk, /boot/EFI/otter/<uuid> alongside
+BOOT_ENTRY_WAY= # alongside only: "shared" (the machine's own menu lists Otter) or "firmware"
 BOOT_CONSOLE='console=tty0 console=ttyS0,115200n8'
+
+kern_subdir() {
+    if alongside; then
+        printf 'boot/%s/%s' "$ESP_OWN_DIR" "$ROOT_PARTUUID"
+    else
+        printf 'boot'
+    fi
+}
+
+# The path a systemd-boot entry uses: relative to the ESP's own root.
+kernel_entry_prefix() {
+    if alongside; then
+        printf '/%s/%s/' "$ESP_OWN_DIR" "$ROOT_PARTUUID"
+    else
+        printf '/'
+    fi
+}
+
+# The loader entry's file name. A whole-disk install has the ESP to itself and
+# keeps otter.conf; an alongside install names its entry after its own root
+# partition, so two Otter roots sharing one ESP keep their own entries.
+entry_name() {
+    if alongside; then
+        printf 'otter-%s.conf' "$ROOT_PARTUUID"
+    else
+        printf 'otter.conf'
+    fi
+}
+
+# The root partition's PARTUUID is what an alongside install names its files
+# after: it survives a reformat and a rename of the device, and it is what tells
+# two roots on one ESP apart.
+read_root_partuuid() {
+    ROOT_PARTUUID=$(blkid -s PARTUUID -o value -- "$ROOT_PART" 2>/dev/null || true)
+    [[ -n $ROOT_PARTUUID ]] ||
+        die "cannot read the partition UUID of $ROOT_PART: an alongside install needs it to name its files on the ESP"
+}
 
 install_kernel() {
     install -m 0644 "$SHARE/mkinitcpio.conf" "$TARGET/etc/mkinitcpio.conf"
-    KERNEL=$(in_target <<'EOF'
+    KERNEL_DIR=$(kern_subdir)
+    KERNEL=$(in_target "$KERNEL_DIR" <<'EOF'
 set -euo pipefail
+kdir=$1
 shopt -s nullglob
 for moddir in /usr/lib/modules/*/; do
     [[ -f ${moddir}pkgbase ]] || continue
     pkgbase=$(<"${moddir}pkgbase")
-    cp -f "${moddir}vmlinuz" "/boot/vmlinuz-${pkgbase}"
+    cp -f "${moddir}vmlinuz" "/${kdir}/vmlinuz-${pkgbase}"
     mkinitcpio -k "${moddir}vmlinuz" -c /etc/mkinitcpio.conf \
-        -g "/boot/initramfs-${pkgbase}.img" >/dev/null
+        -g "/${kdir}/initramfs-${pkgbase}.img" >/dev/null
     printf '%s\n' "$pkgbase"
 done
 EOF
@@ -352,12 +988,14 @@ EOF
     [[ -n $KERNEL ]] || die "no kernel package installed in the target: nothing to boot"
 }
 
-# The systemd-boot entry, on the ESP: its root is the ESP itself.
+# The systemd-boot entry: its root is the ESP, so the paths are relative to the
+# ESP's root - /vmlinuz-<kernel> on a whole-disk install, /EFI/otter/... on a
+# shared one.
 boot_entry() {
-    local kernel=$1 uuid=$2
+    local kernel=$1 uuid=$2 prefix=${3:-/}
     printf 'title   Otter\n'
-    printf 'linux   /vmlinuz-%s\n' "$kernel"
-    printf 'initrd  /initramfs-%s.img\n' "$kernel"
+    printf 'linux   %svmlinuz-%s\n' "$prefix" "$kernel"
+    printf 'initrd  %sinitramfs-%s.img\n' "$prefix" "$kernel"
     printf 'options root=UUID=%s rw %s\n' "$uuid" "$BOOT_CONSOLE"
 }
 
@@ -372,8 +1010,23 @@ grub_entry() {
     printf '}\n'
 }
 
+# efi_entry_at <esp-part-number> <path fragment> -> 0 when the firmware already
+# lists an Otter entry pointing at that loader on that partition of the ESP.
+efi_entry_at() {
+    local part=$1 fragment=$2
+    command -v efibootmgr >/dev/null 2>&1 || return 1
+    [[ -d /sys/firmware/efi/efivars ]] || return 1
+    efibootmgr -v 2>/dev/null |
+        grep -i -- 'Otter' | grep -F -- "HD($part,GPT" | grep -Fi -- "$fragment" >/dev/null
+}
+
 install_boot_uefi() {
     local uuid=$1 disk=$2
+
+    if alongside; then
+        install_boot_uefi_alongside "$uuid"
+        return
+    fi
 
     in_target <<'EOF'
 set -euo pipefail
@@ -409,6 +1062,84 @@ EOF
     info "bootloader: systemd-boot on the ESP, entry /boot/loader/entries/otter.conf (kernel $KERNEL)"
 }
 
+# esp_has_own_loader <esp-mountpoint> -> 0 when that ESP already holds a loader
+# or a menu of its own, which is what makes loader.conf (its default entry and
+# timeout) somebody else's file. An ESP with nothing on it but what this install
+# just wrote is fair game.
+esp_has_own_loader() {
+    local mnt=$1 entry
+    [[ -e $mnt/loader/loader.conf ]] && return 0
+    [[ -e $mnt/EFI/systemd/systemd-bootx64.efi ]] && return 0
+    for entry in "$mnt"/loader/entries/*.conf; do
+        [[ -e $entry ]] || continue
+        [[ ${entry##*/} == otter*.conf ]] && continue
+        return 0
+    done
+    return 1
+}
+
+# UEFI on an ESP that belongs to the machine's existing system.
+#
+# Only three things are added to that partition: our own systemd-boot copy, the
+# kernel and initramfs, and a loader entry - all of them at paths that are
+# ours, except the entry, which lives where systemd-boot reads entries from.
+# EFI/systemd (another system's loader), EFI/BOOT (its firmware fallback) and
+# loader.conf (which entry is default and how long the menu waits) are left
+# exactly as they are, so the existing system's boot does not change.
+install_boot_uefi_alongside() {
+    local uuid=$1 esp_disk esp_num loader entry name path shared=1
+    esp_disk=$(lsblk -no PKNAME -- "$ESP_PART" 2>/dev/null | head -n1)
+    esp_num=$(lsblk -no PARTN -- "$ESP_PART" 2>/dev/null | head -n1)
+    [[ -n $esp_disk && -n $esp_num ]] || die "cannot tell which partition $ESP_PART is: refusing to write a boot entry"
+    [[ -n ${ROOT_PARTUUID:-} ]] || read_root_partuuid
+
+    name=$(entry_name)
+    loader=$TARGET/boot/$ESP_OWN_DIR/systemd-bootx64.efi
+    entry=$TARGET/boot/loader/entries/$name
+    esp_has_own_loader "$TARGET/boot" || shared=0
+
+    # Whose menu is this ESP? If another system already boots a systemd-boot
+    # from it, that menu reads /loader/entries, so our entry appears in it, and
+    # nothing else is needed: no loader copy, no loader.conf (its default entry
+    # and timeout are its owner's), and no firmware entry - an "Otter" firmware
+    # entry that lands in a menu whose default is the other system would be a
+    # lie.
+    install -d -m 0755 "$TARGET/boot/loader/entries" "$TARGET/$(kern_subdir)"
+    boot_entry "$KERNEL" "$uuid" "$(kernel_entry_prefix)" >"$entry"
+    if ((shared)); then
+        BOOT_ENTRY_WAY=shared
+        info "bootloader: the machine's own boot menu now lists Otter; its default entry is unchanged"
+        info "bootloader: entry /loader/entries/$name on $ESP_PART (kernel $KERNEL)"
+        return
+    fi
+
+    # No loader of its own: ours becomes the way in, so it gets its own copy, a
+    # config that starts Otter, and a firmware boot entry that starts it.
+    [[ -f $TARGET/usr/lib/systemd/boot/efi/systemd-bootx64.efi ]] ||
+        die "systemd's own EFI loader is not in the target: nothing the firmware could start"
+    BOOT_ENTRY_WAY=firmware
+    install -d -m 0755 "$TARGET/boot/$ESP_OWN_DIR"
+    install -m 0644 "$TARGET/usr/lib/systemd/boot/efi/systemd-bootx64.efi" "$loader"
+    printf 'default %s\ntimeout 3\neditor no\n' "$name" >"$TARGET/boot/loader/loader.conf"
+    info "bootloader: no other loader on $ESP_PART, so this ESP starts Otter"
+
+    path='\EFI\otter\systemd-bootx64.efi'
+    if command -v efibootmgr >/dev/null 2>&1 && [[ -d /sys/firmware/efi/efivars ]]; then
+        if efi_entry_at "$esp_num" 'otter\systemd-bootx64.efi'; then
+            info "bootloader: the firmware's own boot entry for Otter is already there"
+        elif efibootmgr -c -d "/dev/$esp_disk" -p "$esp_num" -L Otter -l "$path" >/dev/null 2>&1; then
+            info "bootloader: firmware boot entry 'Otter' written to NVRAM"
+        else
+            warn "this firmware refused a boot entry for Otter. The install is complete; the machine can be pointed at $path on $ESP_PART by hand:"
+            warn "  efibootmgr -c -d /dev/$esp_disk -p $esp_num -L Otter -l '$path'"
+        fi
+    else
+        warn "no efibootmgr or no EFI variables on this console: nothing can add Otter to the firmware's boot menu from here.
+  The install is complete; add it by hand with: efibootmgr -c -d /dev/$esp_disk -p $esp_num -L Otter -l '$path'"
+    fi
+    info "bootloader: systemd-boot in /$ESP_OWN_DIR on $ESP_PART, entry /loader/entries/$name (kernel $KERNEL)"
+}
+
 install_boot_bios() {
     local uuid=$1 disk=$2
 
@@ -436,23 +1167,42 @@ EOF
 
 assert_boot() {
     local fw=$1
-    [[ -f $TARGET/boot/vmlinuz-$KERNEL ]] ||
-        die "the kernel is missing from $TARGET/boot: nothing to boot"
-    [[ -f $TARGET/boot/initramfs-$KERNEL.img ]] ||
-        die "the initramfs is missing from $TARGET/boot: the machine would not reach its root"
+    [[ -f $TARGET/$KERNEL_DIR/vmlinuz-$KERNEL ]] ||
+        die "the kernel is missing from /$KERNEL_DIR: nothing to boot"
+    [[ -f $TARGET/$KERNEL_DIR/initramfs-$KERNEL.img ]] ||
+        die "the initramfs is missing from /$KERNEL_DIR: the machine would not reach its root"
     case $fw in
         uefi)
-            [[ -f $TARGET/boot/EFI/systemd/systemd-bootx64.efi ]] ||
-                die "systemd-boot is not on the ESP: bootctl install did not finish"
-            [[ -f $TARGET/boot/loader/entries/otter.conf ]] ||
-                die "/boot/loader/entries/otter.conf is missing: the firmware would find no entry"
-            # C12A7328-F81F-11D2-BA4B-00A0C93EC93B is the EFI system partition
-            # type; the GUID, not its description, so the check does not depend
-            # on how sgdisk words it.
-            sgdisk -i 1 "$DISK" 2>/dev/null | grep -qi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ||
-                die "partition 1 of $DISK is not an EFI system partition"
-            [[ -d /sys/firmware/efi ]] ||
-                die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a disk with no loader the firmware can start"
+            if alongside; then
+                [[ -f $TARGET/boot/loader/entries/$(entry_name) ]] ||
+                    die "/loader/entries/$(entry_name) is missing from the ESP: nothing would list the entry"
+                # Whose loader lists it matters: ours must be the file the
+                # firmware entry points at, and on a machine that already has a
+                # systemd-boot there is no copy of ours at all - the assertion
+                # is that a loader which reads /loader/entries is there.
+                if [[ ${BOOT_ENTRY_WAY:-} == firmware ]]; then
+                    [[ -f $TARGET/boot/$ESP_OWN_DIR/systemd-bootx64.efi ]] ||
+                        die "systemd-boot is not in /$ESP_OWN_DIR on the ESP: the firmware would find nothing to start"
+                elif ! esp_has_own_loader "$TARGET/boot"; then
+                    die "no systemd-boot on $ESP_PART reads /loader/entries: the entry would be listed by nothing"
+                fi
+                device_attrs "$ESP_PART" && is_esp_type "$DEV_PARTTYPE" ||
+                    die "$ESP_PART is not an EFI system partition"
+                [[ -d /sys/firmware/efi ]] ||
+                    die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a machine whose firmware would not start what was installed"
+            else
+                [[ -f $TARGET/boot/EFI/systemd/systemd-bootx64.efi ]] ||
+                    die "systemd-boot is not on the ESP: bootctl install did not finish"
+                [[ -f $TARGET/boot/loader/entries/otter.conf ]] ||
+                    die "/boot/loader/entries/otter.conf is missing: the firmware would find no entry"
+                # C12A7328-F81F-11D2-BA4B-00A0C93EC93B is the EFI system
+                # partition type; the GUID, not its description, so the check
+                # does not depend on how sgdisk words it.
+                sgdisk -i 1 "$DISK" 2>/dev/null | grep -qi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ||
+                    die "partition 1 of $DISK is not an EFI system partition"
+                [[ -d /sys/firmware/efi ]] ||
+                    die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a disk with no loader the firmware can start"
+            fi
             ;;
         bios)
             [[ -f $TARGET/boot/grub/grub.cfg ]] ||
@@ -469,6 +1219,24 @@ assert_boot() {
         *) die "internal: unknown firmware '$fw'" ;;
     esac
 }
+
+# Room check for a shared ESP, re-measured at the moment it matters: the plan
+# screen measured it before anything was written, and this is the same measure
+# with the ESP actually mounted. The kernel and the initramfs are the big files,
+# so this runs before they are copied.
+assert_esp_room() {
+    local need have
+    alongside || return 0
+    need=$MIN_ESP_FREE_BYTES
+    have=$(df -B1 --output=avail -- "$TARGET/boot" 2>/dev/null | tail -n1 | tr -d ' ')
+    [[ -n $have ]] || return 0
+    if ((have < need)); then
+        die "$ESP_PART has $(human_size "$have") free, less than the $(human_size "$need") a kernel, an initramfs and a loader need.
+    The install is complete up to this phase; free space on the ESP (or delete
+    another system's old kernels there), then continue with: otter-installer --resume"
+    fi
+}
+
 
 # ---------------------------------------------------------------------------
 # Accounts. The agent user takes uid 1000 *before* the admin account exists

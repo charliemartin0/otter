@@ -1,8 +1,10 @@
 # otter-installer
 
-The program the otter live ISO runs on its console. It installs otter onto one
-disk, applies the machine's role, records the result in `/etc/otter/host.conf`
-on the installed system, and tells the person what the machine does next.
+The program the otter live ISO runs on its console. It installs otter onto a
+whole disk, or into a partition (or a piece of free space) alongside the
+machine's existing system, applies the role, records the result in
+`/etc/otter/host.conf` on the installed system, and tells the person what the
+machine does next.
 
 The person-facing page is `docs/install.md`. This one is for whoever changes the
 installer.
@@ -16,9 +18,13 @@ The default path asks three things, and every one has a default Enter accepts:
 
 | Question | Default |
 | --- | --- |
-| Disk (the list, with the erase warning) | the first whole disk, `1` |
+| Target (the disk list with each disk's free space, and the erase warning) | the first whole disk, `1` |
 | Role | `server` |
 | Host name | `otter` (server) / `otter-client` (client) |
+
+The target question's prompt text has not changed, so an existing console driver
+still answers it; a partition name instead of a number is the alongside path,
+and a second question (the ESP) appears only for that path.
 
 Everything else is derived: the admin account is `otter` with a generated
 password (`--admin-user`, `--admin-password`/`OTTER_ADMIN_PASSWORD` and
@@ -26,17 +32,42 @@ password (`--admin-user`, `--admin-password`/`OTTER_ADMIN_PASSWORD` and
 key prompt and no pairing. `lib/state.sh` holds the phase bookkeeping;
 `otter-installer` holds the questions and the phase bodies.
 
-The disk question is the only destructive one and carries its own warning in
+The target question is the only destructive one and carries its own warning in
 place of a second "type ERASE" confirmation: the default is the first disk, and
-the plan screen names the disk again before `partition` runs.
+the plan screen names the target again - with what it will and will not write -
+before `partition` runs.
+
+## Targets: a disk, a partition, or free space
+
+`lib/target.sh` holds all three (`TARGET_MODE` = `disk`, `partition`, `space`)
+and the rule that separates them: a whole disk is the installer's to
+`sgdisk --zap-all`, and anything else is not. An alongside install formats the
+partition it was given, and mounts the machine's existing ESP instead of making
+one; its files live in `/EFI/otter` on that ESP and its entry in
+`/loader/entries/otter.conf`, so another system's loader, fallback path and
+`loader.conf` are untouched.
+
+Free space is the one place the installer changes a table it does not own, so it
+does it through a rehearsal: `sgdisk --pretend` first, compare the table it would
+produce with the real one (`partition_table_is_additive`: every existing row
+unchanged, exactly one new row in the expected slot), and only then run it. The
+real table is compared again afterwards.
+
+Every decision about whether a device may be a target is `target_problem` in the
+same file - one lsblk line per device, no writes - and it is re-read by
+`assert_partition_ready` immediately before the first `mkfs`, so a partition
+that changed while the questions were being answered is refused rather than
+formatted.
 
 ## What it installs
 
-One GPT disk, in the layout the firmware booted under (lib/target.sh):
+A GPT disk in the layout the firmware booted under, or - alongside - the
+partition you name plus the ESP that exists (lib/target.sh):
 
 | | UEFI | BIOS / legacy |
 | --- | --- | --- |
 | Partition 1 | 1 GiB FAT32 (`OTTER_ESP`), type `ef00` | 1 MiB BIOS boot partition, type `ef02` |
+| Alongside | the existing ESP is used as it is; nothing is created | refused: GRUB's i386-pc install writes the MBR |
 | Partition 2 | ext4 root (`otter-root`), mounted at `/` | ext4 root (`otter-root`), mounted at `/` |
 | `/boot` | the ESP | a directory on the root filesystem |
 | Loader | systemd-boot, plus `EFI/BOOT/BOOTX64.EFI` for firmware that loses its NVRAM entry | GRUB `i386-pc` in the BIOS boot partition |
@@ -44,8 +75,9 @@ One GPT disk, in the layout the firmware booted under (lib/target.sh):
 The mode comes from `/sys/firmware/efi`, which the kernel exposes only when the
 firmware booted it through EFI. A UEFI machine booted through CSM is a BIOS
 install. `assert_boot` re-checks the evidence at the end, so an install cannot
-finish with a loader its firmware would not start. No dual-boot, no LVM, no
-btrfs subvolumes, no encryption.
+finish with a loader its firmware would not start. No LVM, no btrfs subvolumes,
+no encryption, and no bootloader editing outside what is listed above: an
+alongside install never runs `grub-install` or touches another system's menu.
 
 The base system is installed with `pacstrap` from the network mirrors the ISO
 carries, plus `[otter]` from the ISO itself: `scripts/build-iso.sh` bakes the
@@ -56,8 +88,8 @@ the target's own `pacman.conf` with no network.
 
 ## Phases, the state file, and resume
 
-Six steps, recorded on the target disk at `/.otter-install-state` as each one
-finishes:
+Six steps, recorded on the target filesystem at `/.otter-install-state` as each
+one finishes:
 
     partition  base  packages  configure  bootloader  done
 
@@ -85,9 +117,13 @@ be installed again. `--phase <name>` re-runs one on purpose, which is how the
 tests below check it.
 
 `--auto` takes the same defaults on the same code path with no console reads and
-no reboot countdown; `--disk`, `--role`, `--hostname`, `--admin-user`,
-`--admin-password`, `--ssh-key`, `--no-reboot` are the rest of the interface
-(`--help`).
+no reboot countdown; `--target` (`--disk` still works), `--free`, `--esp`,
+`--wipe-partition`, `--role`, `--hostname`, `--admin-user`, `--admin-password`,
+`--ssh-key`, `--no-reboot` are the rest of the interface (`--help`).
+
+`--auto` with a partition target takes the sole ESP on that partition's disk and
+refuses when there are two: guessing which ESP is the machine's is not a default
+worth having.
 
 ## Network
 
@@ -196,6 +232,11 @@ change for #7.
 
 ## Per-host config
 
+The state file names the partition (`target=`, `target_mode=`, `esp=`) as well
+as the disk, because an alongside install is one partition among several on a
+disk that is not the installer's. A resume searches partitions for the
+`otter-root` label and refuses to guess when there is more than one.
+
 `/etc/otter/host.conf` on the installed machine, 0644, shell-sourceable and a
 valid systemd `EnvironmentFile`:
 
@@ -224,10 +265,14 @@ host name its role default offers.
 firmware-to-layout decision, both loader entry formats (systemd-boot paths are
 relative to the ESP, GRUB's to the root filesystem), the client's firmware
 package list by name (a line lost there is a client with no Wi-Fi, and no VM run
-would notice), the generated password, the default host names, and the state
-file/phases — including that marking a phase
-twice records it once and that the next phase after a partial run is the right
-one. It needs no root, no disk and no network, and `makepkg` runs it through
+would notice), the generated password, the default host names, the state
+file/phases — including that marking a phase twice records it once and that the
+next phase after a partial run is the right one — and, since #81, which devices
+may be a target at all, the free-space rehearsal's additive check, and the rule
+that decides whether a shared ESP's `loader.conf` is ours to write. A whole
+machine is described by one stubbed `block_attrs` line per device, so all of it
+runs as an unprivileged user with no disks. It needs no root, no disk and no
+network, and `makepkg` runs it through
 `check()` on every build, so `scripts/build-repo.sh` (and the ISO job in CI)
 runs it.
 
