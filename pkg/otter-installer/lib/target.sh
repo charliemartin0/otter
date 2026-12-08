@@ -561,7 +561,10 @@ partition_disk() {
         args+=(-n "$n:0:$end" -t "$n:$type" -c "$n:$name")
     done < <(partition_spec "$fw")
     sgdisk "${args[@]}" -- "$disk" >/dev/null
-    partprobe -- "$disk" 2>/dev/null || true
+    # partprobe is parted's and the live ISO does not carry parted; blockdev is
+    # util-linux's and is always there. Either way the kernel's own re-read on
+    # close is what usually does it.
+    partprobe -- "$disk" 2>/dev/null || blockdev --rereadpt "$disk" 2>/dev/null || true
     udevadm settle
 }
 
@@ -593,7 +596,7 @@ create_partition_in_free_space() {
     }
 
     sgdisk -n "$slot:0:+$size" -t "$slot:8300" -c "$slot:OTTER root" -- "$disk" >/dev/null
-    partprobe -- "$disk" 2>/dev/null || true
+    partprobe -- "$disk" 2>/dev/null || blockdev --rereadpt "$disk" 2>/dev/null || true
     udevadm settle
 
     after=$(gpt_table "$disk")
