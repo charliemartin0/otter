@@ -78,8 +78,9 @@ usage: $prog <verb>
             github.com from inside the kit whether the token still works;
             --prove runs the two commands a broken clone is made of inside the
             kit - gh auth status, then git ls-remote of a private repository
-            (--repo OWNER/REPO, or $OTTER_HOLT_PROBE_REPO, or the first
-            private one the token can see) - and prints prove=ok or why not
+            (--repo OWNER/REPO, or OTTER_HOLT_PROBE_REPO in holt.conf, or the
+            first private one the token can see) - and prints prove=ok or why
+            not
   doctor    report the health of the unit, the kit, the image and the
             credentials seam; run it as root (or as the agent user)
 

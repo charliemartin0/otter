@@ -317,6 +317,18 @@ has 'loaded=absent' "and that nothing holds one"
 rc=$?
 [[ $rc == 2 ]] && ok "token --state refuses further arguments" || notok "token --state refuses further arguments"
 
+# --- --help: the verb list another program greps -------------------------
+# otter-pair refuses to pair unless `otter-holt --help` names `pair-run`, so a
+# usage text that cannot be printed is a machine that cannot be paired. This
+# test is here because a $VARIABLE in the usage heredoc met `set -u` and took
+# `--help` down with it on a fresh install (2026-12-08).
+
+"$holt" --help >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "--help exits 0" || notok "--help exits 0 (exit $rc: $(tail -n1 "$work/err"))"
+has 'pair-run' "--help still names pair-run, which otter-pair greps for"
+has 'token' "--help names the token verb"
+
 # --- token --prove: the two commands a broken clone is made of -----------
 # The kit is stubbed: `podman ps` reports a running kit and `podman exec`
 # replays fixture files, so the classification below is the program's, not a
