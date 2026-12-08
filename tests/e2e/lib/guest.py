@@ -65,24 +65,18 @@ class Session:
             self.serial.send(self.password, secret=True)
         except TimeoutError:
             pass
-        try:
-            while True:
-                self.serial._pump(1.0)
-        except EOFError:
-            pass
-        finally:
-            self.serial.close(note=False)
+        self.serial.close(note=False)
         serial = console.Serial(self.vm.sock, self.evidence.path(f"{self.vm.ident}.console.log"))
-        # login() waits for the login prompt itself and answers it; consuming it
-        # here first left the prompt unanswered and the wait never satisfied
-        # (found at $14:12, the second boot of the github scenario).
-        return login(self.vm, serial, self.evidence, self.password, self.user, timeout=timeout)
+        # Wait for the machine, not for the socket: qemu keeps the chardev open
+        # across a guest reboot, so an EOF wait never returns (found at $14:12).
+        serial.expect(re.escape(self.vm.hostname) + r" login: ", timeout)
+        serial.send(self.user)
+        serial.expect(console.PASSWORD, 60)
+        serial.send(self.password, secret=True)
+        serial.expect(console.SH, 240)
+        return _shell(self.vm, serial, self.evidence, self.password, self.user)
 
 
-# The first boot's questions, in the order the wizard asks them: pairing (a
-# yes/no), the kit's GitHub token (a line prompt, skipped with Enter), then the
-# app picker (a yes/no). The token prompt is here so a test that only wants a
-# login never sits through it; WIZARD_TOKEN is what a step sends instead.
 WIZARD_YESNO = r"(?:Pair this machine with Capy now\? |Install the essentials now\? )"
 WIZARD_TOKEN = r"GitHub token \(input is not echoed[^)]*\): "
 WIZARD = rf"(?:{WIZARD_YESNO}|{WIZARD_TOKEN})"
@@ -116,6 +110,11 @@ def login(vm, serial, run, password, user="otter", timeout=900):
         serial.expect(console.PASSWORD, 60)
         serial.send(password, secret=True)
         serial.expect(console.SH, 240)
+    return _shell(vm, serial, run, password, user)
+
+
+def _shell(vm, serial, run, password, user="otter"):
+    """The two conventional settings every scenario relies on, then a session."""
     time.sleep(0.5)
     serial.send("stty cols 200 rows 50 2>/dev/null || true")
     serial.expect(console.SH, 60)
