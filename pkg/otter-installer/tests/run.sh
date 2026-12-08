@@ -26,6 +26,12 @@ trap cleanup EXIT
 . "$lib/state.sh"
 # shellcheck source=/dev/null
 . "$lib/target.sh"
+# shellcheck source=/dev/null
+. "$lib/firmware.sh"
+
+# The installer reads its package lists from /usr/share/otter/installer on an
+# ISO; the tests read the same files from the source tree.
+SHARE=$here/../files
 
 TARGET=$tmp/target
 mkdir -p "$TARGET"
@@ -83,6 +89,31 @@ expect_eq "layout: BIOS gets no EFI system partition" "" "$(partition_spec bios 
 
 partition_spec dos >/dev/null 2>&1
 expect_rc "layout: an unknown firmware mode has no layout" 1 $?
+
+# --- the client's firmware ------------------------------------------------
+# #79: an installed client had no Wi-Fi, no GPU firmware and no Bluetooth,
+# because linux-firmware is only an optional dependency of the kernel. Nothing
+# in a VM notices - virtio needs no firmware - so the list itself is the thing
+# that has to be asserted. Written out rather than counted: losing a line has to
+# fail by name.
+expect_eq "client firmware: the Wi-Fi, GPU and Bluetooth set" \
+    "linux-firmware-amdgpu
+linux-firmware-atheros
+linux-firmware-broadcom
+linux-firmware-intel
+linux-firmware-mediatek
+linux-firmware-nvidia
+linux-firmware-other
+linux-firmware-realtek
+wireless-regdb
+bluez
+bluez-utils" "$(firmware_packages)"
+expect_eq "client firmware: the linux-firmware meta is not pulled in" "" \
+    "$(firmware_packages | grep -x linux-firmware || true)"
+expect_eq "client firmware: the server's UEFI base list carries none of it" "" \
+    "$(base_packages uefi | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
+expect_eq "client firmware: the server's BIOS base list carries none of it" "" \
+    "$(base_packages bios | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
 
 # --- the two loader entries ------------------------------------------------
 uefi_entry=$(boot_entry 7.3.7-2 1111-2222)

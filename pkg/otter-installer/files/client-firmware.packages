@@ -1,0 +1,50 @@
+# The client role's device firmware, and the Bluetooth stack that goes with it.
+#
+# Installed into the target by lib/firmware.sh during the `packages` phase, and
+# only for the client role: a server's target is a wired, headless machine and
+# gets none of this (lib/firmware.sh asserts that it stayed that way).
+#
+# Linux lists linux-firmware as an *optional* dependency of itself, so nothing
+# ever pulls it in by accident: an installed client without this list boots to a
+# desktop with no Wi-Fi and possibly no accelerated graphics, which is exactly
+# how #79 was found. Every VM run passed because virtio needs no firmware.
+#
+# Arch splits linux-firmware into one package per vendor family; the meta
+# package (linux-firmware) depends on all twelve. These are the families a
+# machine a person sits at actually loads firmware from, and not the obsolete or
+# server-only ones (amd, cirrus, liquidio, ti). About 400 MiB installed, against
+# about 420 MiB for the meta, so the reason for the split is not the size alone:
+# the list says what a client is for, and a family that proves unnecessary can
+# be removed without arguing with a meta package.
+#
+#   intel      iwlwifi (Intel Wi-Fi, Wi-Fi 7 included), i915 and xe GPU firmware
+#   nvidia     the GSP firmware nouveau loads on NVIDIA GPUs
+#   amdgpu     Radeon GPUs
+#   atheros    Qualcomm Atheros Wi-Fi and Bluetooth (ath10k, ath11k, qca)
+#   broadcom   brcmfmac Wi-Fi (many laptops and Macs), cypress, bnx2 ethernet
+#   mediatek   MediaTek and Ralink Wi-Fi (mt76, rt2x00)
+#   realtek    Realtek Wi-Fi (rtw88, rtw89), rtlwifi and rtl_nic ethernet
+#   other      the unsorted leftovers: DVB tuners, ISH, assorted devices
+#
+# linux-firmware-whence (the vendor licences) arrives as their dependency.
+linux-firmware-amdgpu
+linux-firmware-atheros
+linux-firmware-broadcom
+linux-firmware-intel
+linux-firmware-mediatek
+linux-firmware-nvidia
+linux-firmware-other
+linux-firmware-realtek
+
+# The channel and power limits per country, which cfg80211 reads before it will
+# let a Wi-Fi device transmit. An optional dependency of the kernel for the same
+# reason linux-firmware is, so it has to be named. Pulls in `iw`.
+wireless-regdb
+
+# bluetoothd starts at boot on a client (lib/desktop.sh). bluez-utils carries
+# bluetoothctl, btmgmt and btmon: without it the daemon runs and nobody can pair
+# anything from a console. The KDE applet (bluedevil) is not in the desktop set,
+# so a client's Bluetooth is usable from a terminal, not from the panel - that
+# is a desktop-package decision, not a firmware one.
+bluez
+bluez-utils
