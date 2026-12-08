@@ -1174,10 +1174,18 @@ assert_boot() {
     case $fw in
         uefi)
             if alongside; then
-                [[ -f $TARGET/boot/$ESP_OWN_DIR/systemd-bootx64.efi ]] ||
-                    die "systemd-boot is not in /$ESP_OWN_DIR on the ESP: the firmware would find nothing to start"
                 [[ -f $TARGET/boot/loader/entries/$(entry_name) ]] ||
-                    die "/loader/entries/$(entry_name) is missing from the ESP: the firmware would find no entry"
+                    die "/loader/entries/$(entry_name) is missing from the ESP: nothing would list the entry"
+                # Whose loader lists it matters: ours must be the file the
+                # firmware entry points at, and on a machine that already has a
+                # systemd-boot there is no copy of ours at all - the assertion
+                # is that a loader which reads /loader/entries is there.
+                if [[ ${BOOT_ENTRY_WAY:-} == firmware ]]; then
+                    [[ -f $TARGET/boot/$ESP_OWN_DIR/systemd-bootx64.efi ]] ||
+                        die "systemd-boot is not in /$ESP_OWN_DIR on the ESP: the firmware would find nothing to start"
+                elif ! esp_has_own_loader "$TARGET/boot"; then
+                    die "no systemd-boot on $ESP_PART reads /loader/entries: the entry would be listed by nothing"
+                fi
                 device_attrs "$ESP_PART" && is_esp_type "$DEV_PARTTYPE" ||
                     die "$ESP_PART is not an EFI system partition"
                 [[ -d /sys/firmware/efi ]] ||
