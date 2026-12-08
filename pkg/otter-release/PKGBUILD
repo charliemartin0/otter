@@ -2,7 +2,7 @@
 
 pkgname=otter-release
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Otter release identity: /etc/os-release and /usr/lib/otter/version'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -32,10 +32,10 @@ package() {
     install -dm0755 "$pkgdir/etc"
     cat >"$pkgdir/etc/os-release" <<EOF2
 NAME="Otter"
-PRETTY_NAME="Otter ${pkgver} (live)"
+PRETTY_NAME="Otter ${pkgver}"
 ID=otter
 ID_LIKE="cachyos arch"
-VERSION="${pkgver} (v0.1 live image)"
+VERSION="${pkgver}"
 VERSION_ID="${pkgver}"
 BUILD_ID=rolling
 ANSI_COLOR="38;2;125;176;255"
@@ -64,5 +64,17 @@ EOF2
     # the one thing that must not drift from pkgver.
     grep -qxF 'ID=otter' "$pkgdir/etc/os-release"
     grep -qxF "VERSION_ID=\"${pkgver}\"" "$pkgdir/etc/os-release"
+
+    # This file is what pacstrap installs on a customer's disk, so it says
+    # "Otter 0.1.0" and nothing else: a machine that boots from a disk is not
+    # a live medium (CHA-162). The live ISO adds its own "(live)" marker in
+    # customize_airootfs.sh, which runs after this package is installed and
+    # therefore cannot be overwritten by it.
+    grep -qxF "PRETTY_NAME=\"Otter ${pkgver}\"" "$pkgdir/etc/os-release"
+    grep -qxF "VERSION=\"${pkgver}\"" "$pkgdir/etc/os-release"
+    ! grep -qF '(live)' "$pkgdir/etc/os-release" || {
+        echo "ERROR: /etc/os-release claims to be a live medium: an installed Otter must not" >&2
+        exit 1
+    }
     grep -qxF "OTTER_RELEASE=\"${pkgver}-${pkgrel}\"" "$pkgdir/usr/lib/otter/version"
 }
