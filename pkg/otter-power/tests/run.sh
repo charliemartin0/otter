@@ -443,6 +443,35 @@ out=$(op status 2>&1)
 expect_eq 'driver silent: status is broken' 2 "$?"
 expect_in 'driver silent: names the unit to check' 'power-profiles-daemon.service running' "$out"
 
+# --- the JSON contract (schema 1) ------------------------------------------
+#
+# otter-verify asserts a reinstalled machine against this object, so the field
+# set is a contract: it may gain fields, never lose or rename one, and the doc
+# table has to name every field that is emitted. Both halves are checked here,
+# because a contract that drifts from its table is worse than no table.
+
+reset_machine
+add_ac 1
+add_battery 70 Charging
+out=$(op status --json 2>&1)
+expect_eq 'json: schema 1' 1 "$(printf '%s' "$out" | jq -r '.schema')"
+expect_eq 'json: exactly these top-level fields' \
+    'auto available dbus_profile driver driver_version epp exit governor healthy installed manual power_supply profile reason role schema version wanted' \
+    "$(printf '%s' "$out" | jq -r 'keys | join(" ")')"
+expect_eq 'json: and these under power_supply' 'ac adapter battery mains percent status' \
+    "$(printf '%s' "$out" | jq -r '.power_supply | keys | join(" ")')"
+doc=$(cat "$pkgdir/README.md")
+for field in $(printf '%s' "$out" | jq -r 'keys | .[]'); do
+    expect_in "json: $field is documented" "\`$field\`" "$doc"
+done
+supply_doc=$(printf '%s\n' "$doc" | grep '^| `power_supply`')
+for field in $(printf '%s' "$out" | jq -r '.power_supply | keys | .[]'); do
+    expect_in "json: power_supply.$field is in the documented shape" "$field" "$supply_doc"
+done
+# `reason` is the point of the object: a verifier that gets a blank one learns
+# nothing about a machine that is not doing what its role asks.
+expect_eq 'json: the reason is never empty' false "$(printf '%s' "$out" | jq -r '.reason == ""')"
+
 # --- the wiring that makes the cable an event ------------------------------
 
 rules=$(cat "$pkgdir/files/60-otter-power.rules")

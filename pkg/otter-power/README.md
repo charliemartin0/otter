@@ -79,6 +79,92 @@ and a disagreement between the first two is exit `1` with a `disagree:` line.
 A second daemon answering one path and not the other is exactly the case that
 makes a window and a console disagree, and it is cheap to catch here.
 
+## Two defects this package exists for
+
+Both were found by reading the real packages, not by testing, and both are the
+kind of thing that reads as "the feature is broken" instead of "the plumbing is
+wrong". They are why the drop-in and the installer's package list look the way
+they do.
+
+**A server would never have started the daemon.** `power-profiles-daemon` 0.30's
+own unit is:
+
+    [Unit]
+    After=multi-user.target display-manager.target
+    [Install]
+    WantedBy=graphical.target
+
+A client reaches `graphical.target` through SDDM, so upstream's enablement works
+there. A server's final target is `multi-user.target` and it has no display
+manager, so `graphical.target` is never reached, the daemon never starts, and the
+machine keeps whatever governor the kernel booted with — while `otter-power
+status` reports "not running" and nothing else is wrong. Adding the unit to
+`multi-user.target.wants` *without* touching the ordering is worse than doing
+nothing: `After=multi-user.target` plus being *wanted by* `multi-user.target` is
+an ordering cycle. Hence `50-otter.conf`, which resets `After=` (an empty
+assignment is the only way to remove an ordering in a drop-in) and orders after
+`upower.service` instead, plus the package-owned `multi-user.target.wants` link.
+
+**`powerprofilesctl` can be installed and still be a traceback.** The CLI is a
+Python script (`from gi.repository import Gio, GLib`) and the daemon package lists
+`python-gobject` only as an **optdepends**. So `powerprofilesctl get` on a machine
+that installed just `power-profiles-daemon` prints `ModuleNotFoundError: No module
+named 'gi'`, the daemon runs fine, and every check that shells out to the CLI
+fails for a reason that has nothing to do with power. That is why
+`otter-installer`'s `lib/power.sh` installs `power-profiles-daemon
+python-gobject otter-power` as one list, and why `status` says "is
+power-profiles-daemon installed" rather than "the driver is broken".
+
+## The JSON contract
+
+`status --json` is **schema 1** and is offered to anything that wants to assert a
+machine's power state — `otter-verify` after a reinstall is the first consumer.
+Within schema 1 a field is never removed or renamed; a field that cannot be read
+is `null` with `reason` saying why, never an omitted key.
+
+| field | type | meaning |
+| --- | --- | --- |
+| `schema` | number | `1` |
+| `version` | string | the `otter-power` package version that produced this |
+| `role` | string or null | `client`, `server`, or null when `/etc/otter/host.conf` has no usable `OTTER_ROLE` |
+| `driver` | string or null | `power-profiles-daemon`, the foreign daemon that owns power profiles, or null when there is no working driver |
+| `installed` | boolean | `powerprofilesctl` exists on this machine |
+| `driver_version` | string or null | the daemon's own version, from `powerprofilesctl version` |
+| `profile` | string or null | the active profile the console reads (`powerprofilesctl get`) |
+| `wanted` | string or null | what the role's rule asks for, after the override and `auto` are applied; null when nothing is owed |
+| `dbus_profile` | string or null | the D-Bus `ActiveProfile` property — the value the Plasma applet draws |
+| `available` | array of strings | the profiles the daemon offers, in its order; empty when it cannot be asked |
+| `auto` | boolean | the AC/battery rule is on |
+| `manual` | string or null | the per-boot override, if one was recorded |
+| `reason` | string | one sentence saying *why* the profile is what it is; never empty |
+| `power_supply` | object or null | `{ac, mains, adapter, battery, percent, status}` on a client; `null` on a server, which does not read a battery at all |
+| `governor` | string or null | `scaling_governor` of cpu0 |
+| `epp` | string or null | `energy_performance_preference` of cpu0 |
+| `exit` | number | the same 0/1/2 `status` returns |
+| `healthy` | boolean | `exit == 0` |
+
+`power_supply.ac` is the boolean the rule works from; `adapter` is the raw
+sysfs answer (`online`, `offline`, `none`) and `mains` is `ac` with the
+battery-status fallback applied, so a machine that hides its adapter is still
+explainable.
+
+A verifier should assert, per role:
+
+- `role` matches the install, and `driver` is `power-profiles-daemon` (**not**
+  a foreign daemon, and not null — a reinstall that pulled in tlp fails here);
+- `auto` is true unless a person turned it off;
+- `wanted` is what the role asks for: a client on AC `balanced` / on battery
+  `power-saver`, a server `performance`;
+- `profile` equals `dbus_profile` (UI and console agree — the disagreement this
+  command exists to catch);
+- on a server, `power_supply` is `null`, which is the "no battery logic" promise
+  made machine-checkable.
+
+Do not assert `exit == 0`: a machine whose rule has not been applied yet (first
+boot, driver started a second ago, a manual override in force) is honestly `1`,
+and a verifier that demands `0` will report a working machine as broken. Assert
+`exit != 2` and the fields above.
+
 ## Files
 
     /usr/bin/otter-power
@@ -108,8 +194,9 @@ profile the daemon is not showing, the UI and console disagree, or no role is
 recorded), `2` broken or misuse (no working driver, another daemon in charge,
 bad argument).
 
-`--json` is one object, schema 1, offered to the control panel as an optional
-field rather than added to `otter-status --json` (that contract is #118's):
+`--json` is one object, schema 1 — the contract table above — offered to the
+control panel as an optional field rather than added to `otter-status --json`
+(that contract is #118's):
 
 ```json
 {
