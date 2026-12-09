@@ -92,11 +92,28 @@ check(lnf["KPlugin"]["Id"] == "org.otter.desktop", "look-and-feel Id must be org
 check(lnf.get("KPackageStructure") == "Plasma/LookAndFeel", "KPackageStructure must be Plasma/LookAndFeel")
 check("X-Plasma-APIVersion" in lnf["KPlugin"], "the look-and-feel must declare X-Plasma-APIVersion")
 
+def button_lists(text):
+    return {
+        line.split("=", 1)[0]: line.split("=", 1)[1]
+        for line in text.splitlines()
+        if line.startswith("ButtonsOn")
+    }
+
+def check_buttons(text, label):
+    lists = button_lists(text)
+    check(lists.get("ButtonsOnRight") == "IAX",
+          f"{label} must set ButtonsOnRight=IAX (minimize, maximize, close)")
+    check("ButtonsOnLeft" in lists and lists["ButtonsOnLeft"] == "",
+          f"{label} must set ButtonsOnLeft empty")
+    for key, value in lists.items():
+        check("M" not in value, f"{label} must not add a menu button ({key}={value})")
+
 defaults = Path("files/look-and-feel/org.otter.desktop/contents/defaults").read_text()
 check("ColorScheme=Otter" in defaults, "defaults must select the Otter colour scheme")
 check("Theme=org.otter.desktop" in defaults, "defaults must select the Otter splash")
 check("font=Inter" in defaults, "defaults must set Inter for the UI font")
 check("fixed=JetBrains Mono" in defaults, "defaults must set JetBrains Mono for the fixed font")
+check_buttons(defaults, "look-and-feel defaults")
 
 layout = Path("files/look-and-feel/org.otter.desktop/contents/layouts/org.otter.desktop.js").read_text()
 check("org.kde.slideshow" in layout, "the layout must use the slideshow wallpaper plugin")
@@ -144,6 +161,7 @@ check("PreviewImage=" in lock, "the lock screen KCM reads PreviewImage for its t
 kwin = Path("files/xdg/kwinrc").read_text()
 check("[Input]" in kwin and "NaturalScroll=true" in kwin,
       "natural scrolling must be the system default")
+check_buttons(kwin, "system kwinrc")
 check("[Colors:Selection]" in light, "the light scheme needs a selection group")
 
 sddm = Path("files/sddm-theme/Main.qml").read_text()

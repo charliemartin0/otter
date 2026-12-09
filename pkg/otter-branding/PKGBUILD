@@ -2,7 +2,7 @@
 
 pkgname=otter-branding
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Otter desktop identity: graphite palette, copper accent, rotating public-domain art'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -91,8 +91,9 @@ package() {
         "$pkgdir/etc/sddm.conf.d/20-otter-theme.conf"
 
     # System-wide defaults, one layer below the person's own config: the global
-    # theme, the lock-screen wallpaper and natural scrolling are what a fresh
-    # user gets, and picking something else in System Settings keeps it.
+    # theme, the lock-screen wallpaper, natural scrolling and the titlebar
+    # buttons are what a fresh user gets, and picking something else in System
+    # Settings keeps it.
     install -Dm0644 "$_pkgroot/xdg/kdeglobals" "$pkgdir/etc/xdg/kdeglobals"
     install -Dm0644 "$_pkgroot/xdg/kwinrc" "$pkgdir/etc/xdg/kwinrc"
     install -Dm0644 "$_pkgroot/xdg/kscreenlockerrc" "$pkgdir/etc/xdg/kscreenlockerrc"

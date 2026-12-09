@@ -7,3 +7,11 @@
 # file then wins over this one.
 [Input]
 NaturalScroll=true
+
+# Titlebar buttons. Breeze's compiled default is close-only, so a fresh user
+# would otherwise get a single X until something wrote a button list. I is
+# minimize, A is maximize, X is close, on the right. The left side stays empty:
+# no menu, no shade, no keep-above. The person's own ~/.config/kwinrc wins.
+[org.kde.kdecoration2]
+ButtonsOnLeft=
+ButtonsOnRight=IAX
