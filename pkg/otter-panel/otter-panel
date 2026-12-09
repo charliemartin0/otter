@@ -1,0 +1,566 @@
+#!/usr/bin/env bash
+# otter-panel - the collector: what every Otter node on this tailnet says about
+# itself, merged into one read-only object on a unix socket.
+#
+#   otter-panel snapshot    one pass now: collect, write the cache, print the view
+#   otter-panel collect     the daemon loop: a pass every OTTER_PANEL_INTERVAL
+#   otter-panel http        one connection on stdin/stdout (systemd socket
+#                           activation, Accept=yes) - never run this by hand
+#
+# It reads `tailscale status --json` for the *inventory* (which nodes exist,
+# their MagicDNS names and addresses) and fetches `otter-status --json
+# --contract` from each of them over the tailnet, in parallel, with a per-node
+# timeout. The node's own contract is the only thing it asks for and the only
+# thing it stores: counts and states, never journal lines, hints or message
+# text. A report that carries more than the contract is projected down to it
+# before it is written, so the aggregate cannot be coarser than any node chose.
+#
+# This program never classifies a node's tailnet. The tailnet's state in the
+# header is `otter-tailnet status --json`'s answer (the one owner of that
+# transition, #120); the inventory is the netmap, which is a list, not a state.
+#
+# Unreachable is a state, not a disappearance: a node that cannot be reached
+# keeps its last successful report, and the view carries `reachable: false`,
+# `error` and the age of that report, so a dropped node renders as "last seen
+# 4m ago" instead of leaving the list.
+#
+# READ-ONLY, by decision. v1 has no shell, no start/stop, no button that changes
+# a node: a panel that can act on every machine on a tailnet is the most
+# valuable thing to steal in the system, and this version does not need to be
+# it. The socket is local and read-only, so it is world-readable (0666) and
+# there is no auth surface to get wrong; anything that mutates must be a new
+# design with its own authorization, not a flag here.
+set -uo pipefail
+
+prog=otter-panel
+version=0.1.0
+
+CONF=${OTTER_PANEL_CONF:-/etc/otter/panel.conf}
+HOST_CONF=${OTTER_HOST_CONF:-/etc/otter/host.conf}
+
+# Every default is here, so a machine with no panel.conf still runs; the file
+# only ever overrides.
+: "${OTTER_PANEL_TAGS:=tag:raft-server tag:raft-client}"
+: "${OTTER_PANEL_INTERVAL:=15}"
+: "${OTTER_PANEL_TIMEOUT:=8}"
+: "${OTTER_PANEL_STATE:=/var/lib/otter/panel}"
+: "${OTTER_PANEL_RUN:=/run/otter/panel}"
+: "${OTTER_PANEL_SOCKET:=/run/otter/panel.sock}"
+: "${OTTER_PANEL_SSH_USER:=root}"
+: "${OTTER_PANEL_TRANSPORT:=}"
+: "${OTTER_PANEL_CAPY_API:=https://api.capy.ai}"
+: "${OTTER_PANEL_CAPY_KEY_FILE:=/etc/otter/panel-capy.key}"
+: "${OTTER_PANEL_CAPY_PROJECT:=}"
+
+CONTRACT_SCHEMA=1
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 2
+}
+
+usage() {
+    cat <<'EOF'
+usage: otter-panel <snapshot|collect|http> [options]
+
+  snapshot   collect every node now, write the cache, print the merged view
+  collect    the daemon loop: a pass every OTTER_PANEL_INTERVAL seconds
+  http       one connection on stdin/stdout; systemd starts this per connection
+             through otter-panel.socket. Nobody types it.
+
+  --version | --help
+
+Configuration (/etc/otter/panel.conf, a systemd EnvironmentFile):
+
+  OTTER_PANEL_TAGS      tags that mean "an Otter node" (default: the two raft tags)
+  OTTER_PANEL_INTERVAL  seconds between passes in collect (default 15)
+  OTTER_PANEL_TIMEOUT   seconds a node has to answer (default 8)
+  OTTER_PANEL_STATE     where the per-node cache lives (default /var/lib/otter/panel)
+  OTTER_PANEL_RUN       where the snapshot is written (default /run/otter/panel)
+  OTTER_PANEL_SOCKET    the unix socket otter-panel.socket listens on
+  OTTER_PANEL_SSH_USER  the account a node answers as (default root)
+  OTTER_PANEL_TRANSPORT a command to ask a node instead of `tailscale ssh`
+                        (called as TRANSPORT NAME FQDN IP SELF; a test seam)
+
+The view is served read-only, over HTTP/1.1 on the unix socket:
+
+  curl --unix-socket /run/otter/panel.sock http://localhost/          # the view
+  curl --unix-socket /run/otter/panel.sock http://localhost/healthz   # liveness
+
+GET / returns the merged view, /healthz says how old the snapshot is. Nothing
+else is served, and nothing mutates a node: that is the v1 decision, not an
+omission.
+EOF
+}
+
+# --- the tailnet's own state ----------------------------------------------
+#
+# otter-tailnet owns the five states (#120) and is the only program that talks
+# to tailscaled about *state*. This collector reads the netmap for a list of
+# peers - which is not a state, it is an inventory - and asks the verb for the
+# header. When the verb is not installed the header says so instead of guessing.
+
+panel_tailnet() {
+    local doc
+    PANEL_TAILNET_GAP=''
+    if ! command -v otter-tailnet >/dev/null 2>&1; then
+        PANEL_TAILNET_GAP="otter-tailnet is not installed: this collector cannot report the tailnet's state"
+        PANEL_TAILNET=null
+        return 0
+    fi
+    doc=$(otter-tailnet status --json 2>/dev/null) || true
+    if [[ -z $doc ]]; then
+        PANEL_TAILNET_GAP="otter-tailnet status --json produced no document"
+        PANEL_TAILNET=null
+        return 0
+    fi
+    PANEL_TAILNET=$(printf '%s' "$doc" | jq -c '
+        (.state // "") as $s
+        | if ($s == "absent" or $s == "needs_login" or $s == "running"
+              or $s == "expired" or $s == "error") then
+            {state: $s, reason: (.reason // null), node: (.node // null),
+             ip: (.ip // null), tailnet: (.tailnet // null),
+             dns_name: (.dns_name // null)}
+          else empty end') || PANEL_TAILNET=''
+    if [[ -z $PANEL_TAILNET ]]; then
+        PANEL_TAILNET_GAP="otter-tailnet reported a state outside the five"
+        PANEL_TAILNET=null
+    fi
+}
+
+# --- the inventory ---------------------------------------------------------
+#
+# Tab-separated rows: self <TAB> name <TAB> fqdn <TAB> ip <TAB> online <TAB>
+# ssh <TAB> tags. Only peers carrying one of OTTER_PANEL_TAGS are Otter nodes;
+# the netmap's other members (a NAS, a phone) are not this panel's business.
+INVENTORY_ROWS=''
+INVENTORY_GAP=''
+panel_inventory() {
+    local doc
+    INVENTORY_ROWS=''
+    INVENTORY_GAP=''
+    if ! command -v tailscale >/dev/null 2>&1; then
+        INVENTORY_GAP="tailscale is not installed: there is no inventory to read"
+        return 1
+    fi
+    if ! doc=$(tailscale status --json 2>/dev/null) || [[ -z $doc ]]; then
+        INVENTORY_GAP="tailscale status --json gave no document: this machine is probably not on a tailnet"
+        return 1
+    fi
+    INVENTORY_ROWS=$(printf '%s' "$doc" | jq -r --arg tags "$OTTER_PANEL_TAGS" '
+        ($tags | split(" ") | map(select(. != ""))) as $wanted
+        | def row($flag):
+            . as $p
+            | (($p.Tags // []) | map(select(. as $t | $wanted | index($t))) | length) as $carries
+            | select($carries > 0)
+            | [ (if $flag then "self" else "peer" end),
+                (if ($p.HostName // "") != "" then $p.HostName
+                 elif ($p.DNSName // "") != "" then (($p.DNSName) | sub("\\.$"; "") | split(".") | .[0])
+                 else "unnamed" end),
+                (($p.DNSName // "") | sub("\\.$"; "")),
+                ((($p.TailscaleIPs // []) | map(select(startswith("100."))) | .[0]) // ""),
+                (($p.Online // false) | tostring),
+                (((($p.SSH_HostKeys // []) | length) > 0) | tostring),
+                (($p.Tags // []) | join(",")) ]
+            | @tsv;
+        ( (if (.Self // null) != null then [.Self] else [] end)[] | row(true) ),
+        ( (.Peer // {})[] | row(false) )
+        ') || {
+        INVENTORY_GAP="the netmap could not be read"
+        return 1
+    }
+    INVENTORY_ROWS=$(printf '%s\n' "$INVENTORY_ROWS" | sort -t$'\t' -k2,2)
+    return 0
+}
+
+# --- the transport: the one place a node is asked -------------------------
+#
+# A node is asked exactly one question - `otter-status --json --contract` - and
+# every ask goes through this function, so a test substitutes one shell
+# variable instead of a network. Tailscale's own SSH is the raft's documented
+# path (docs/design/server-role.md, D8): the account is root and the tailnet
+# ACL is what permits it.
+panel_fetch() {
+    local name=$1 fqdn=$2 ip=$3 self=$4
+    if [[ -n $OTTER_PANEL_TRANSPORT ]]; then
+        timeout "$OTTER_PANEL_TIMEOUT" "$OTTER_PANEL_TRANSPORT" "$name" "$fqdn" "$ip" "$self"
+        return
+    fi
+    if [[ $self == self ]]; then
+        timeout "$OTTER_PANEL_TIMEOUT" otter-status --json --contract
+        return
+    fi
+    timeout "$OTTER_PANEL_TIMEOUT" tailscale ssh "$OTTER_PANEL_SSH_USER@$fqdn" \
+        otter-status --json --contract
+}
+
+# A node's report, projected down to the contract. A node that sends its whole
+# `--json` (checks, hints, journal lines) as the panel's business is not the
+# panel's business: only the contract's members are kept, so nothing the node
+# did not choose to publish can reach the aggregate. A node that runs an older
+# `otter-status` has no `power` key and jq makes it null, which the window
+# renders as unknown rather than as a machine with no battery.
+panel_project() {
+    jq -c '{schema, role, hostname, os, tailscale, kit, power, network, sessions,
+            storage, uptime_seconds, generated_at, unavailable}' 2>/dev/null
+}
+
+node_key() {
+    local key
+    key=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')
+    printf '%s' "${key:-unnamed}"
+}
+
+# panel_node_collect <self> <name> <fqdn> <ip> <online>
+#
+# One node, one file: workers never share state, so the pass can run them in
+# parallel without a lock. On failure the previous report is kept and the age
+# of it becomes the answer - a node that drops off is "last seen", not gone.
+panel_node_collect() {
+    local self=$1 name=$2 fqdn=$3 ip=$4 online=$5
+    local key prev now doc err rc errfile cache last_seen report reachable
+    key=$(node_key "$name")
+    prev=$OTTER_PANEL_STATE/nodes/$key.json
+    now=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    errfile=$OTTER_PANEL_STATE/nodes/$key.err
+    mkdir -p -- "$OTTER_PANEL_STATE/nodes"
+
+    rc=0
+    doc=$(panel_fetch "$name" "$fqdn" "$ip" "$self" 2>"$errfile") || rc=$?
+    err=''
+    report=null
+    reachable=false
+    if ((rc == 0)) && [[ -n $doc ]]; then
+        local schema
+        schema=$(printf '%s' "$doc" | jq -r '.schema // 0' 2>/dev/null) || schema=0
+        if [[ $schema != "$CONTRACT_SCHEMA" ]]; then
+            err="the node speaks contract schema ${schema:-unknown}; this panel understands $CONTRACT_SCHEMA"
+        else
+            report=$(panel_project <<<"$doc")
+            if [[ -n $report ]]; then
+                reachable=true
+            else
+                err="the node's answer was not a contract document"
+            fi
+        fi
+    elif ((rc == 124)); then
+        err="no answer within ${OTTER_PANEL_TIMEOUT}s"
+    else
+        err=$(head -n1 -- "$errfile" 2>/dev/null | cut -c1-200)
+        [[ -n $err ]] || err="the transport exited $rc"
+    fi
+    rm -f -- "$errfile"
+
+    # last_seen is the last *successful* report; fetched_at is this attempt.
+    last_seen=$now
+    if [[ $reachable != true && -r $prev ]]; then
+        last_seen=$(jq -r '.last_seen // .fetched_at // empty' "$prev" 2>/dev/null) || last_seen=''
+        [[ -n $last_seen ]] || last_seen=$now
+        # Keep the last good report, not the empty one.
+        if [[ $report == null ]]; then
+            report=$(jq -c '.report // null' "$prev" 2>/dev/null) || report=null
+        fi
+    fi
+
+    cache=$(jq -cn \
+        --arg key "$key" --arg name "$name" --arg fqdn "$fqdn" --arg ip "$ip" \
+        --argjson online "$online" --argjson self "$([[ $self == self ]] && printf true || printf false)" \
+        --arg fetched "$now" --arg seen "$last_seen" \
+        --argjson reachable "$reachable" --arg error "$err" \
+        --argjson report "$report" '
+        {key: $key, name: $name,
+         fqdn: (if $fqdn == "" then null else $fqdn end),
+         ip: (if $ip == "" then null else $ip end),
+         self: $self, online: $online,
+         reachable: $reachable, fetched_at: $fetched,
+         last_seen: $seen,
+         error: (if $error == "" then null else $error end),
+         report: $report}') || {
+        warn "$name: could not write the cache entry"
+        return 1
+    }
+    printf '%s\n' "$cache" >"$prev.tmp" && mv -f -- "$prev.tmp" "$prev"
+}
+
+panel_pass() {
+    local rows ts now gap='{}' keys='' self name fqdn ip online ssh tags
+    mkdir -p -- "$OTTER_PANEL_STATE/nodes"
+    panel_inventory || true
+    local rows=$INVENTORY_ROWS
+    if [[ -n $rows ]]; then
+        while IFS=$'\t' read -r self name fqdn ip online ssh tags; do
+            [[ -n $name ]] || continue
+            keys+=${keys:+,}$(node_key "$name")
+            panel_node_collect "$self" "$name" "$fqdn" "$ip" "$online" &
+        done <<<"$rows"
+        wait
+    fi
+    if [[ -n ${INVENTORY_GAP:-} ]]; then
+        gap=$(jq -cn --arg d "$INVENTORY_GAP" '{inventory: $d}')
+    fi
+    panel_tailnet
+    panel_sessions
+    if [[ -n ${PANEL_TAILNET_GAP:-} ]]; then
+        gap=$(jq -cn --argjson g "$gap" --arg d "$PANEL_TAILNET_GAP" '$g + {tailnet: $d}')
+    fi
+
+    ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    now=$(date +%s)
+    # The list is the nodes the tailnet has now, joined to the cache. When the
+    # netmap itself could not be read, the cache is the list: a collector that
+    # blanked its panel because tailscaled hiccuped would be lying by omission.
+    local nodes='[]'
+    if compgen -G "$OTTER_PANEL_STATE/nodes/*.json" >/dev/null; then
+        nodes=$(cat -- "$OTTER_PANEL_STATE"/nodes/*.json | jq -s --argjson now "$now" \
+            --arg keys "$keys" --argjson gap "$gap" '
+            ($keys | split(",") | map(select(. != ""))) as $now_keys
+            | map(select(($gap.inventory != null) or (.key as $k | $now_keys | index($k))))
+            | map(. + {age_seconds: (if .last_seen == null then null
+                                   else (($now - (.last_seen | fromdateiso8601? // $now))
+                                         | if . < 0 then 0 else . end) end)})
+            | sort_by(.name)')
+    fi
+
+    jq -n \
+        --argjson schema "$CONTRACT_SCHEMA" \
+        --arg generated "$ts" \
+        --arg hostname "$(hostname 2>/dev/null || uname -n)" \
+        --arg version "$version" \
+        --argjson interval "$OTTER_PANEL_INTERVAL" \
+        --argjson tailnet "$PANEL_TAILNET" \
+        --argjson sessions "$PANEL_SESSIONS" \
+        --argjson gap "$gap" \
+        --argjson nodes "$nodes" \
+        --argjson now "$now" \
+        --arg socket "$OTTER_PANEL_SOCKET" '
+        {schema: $schema,
+         generated_at: $generated,
+         collector: {hostname: $hostname, version: $version,
+                     interval_seconds: $interval,
+                     socket: (if $socket == "" then null else $socket end),
+                     read_only: true},
+         tailnet: $tailnet,
+         sessions: (if $sessions == null then null
+                    else $sessions + {age_seconds:
+                        (if ($sessions.as_of // null) == null then null
+                         else (($now - ($sessions.as_of | fromdateiso8601? // $now))
+                               | if . < 0 then 0 else . end) end)} end),
+         unavailable: $gap,
+         counts: {
+             nodes: ($nodes | length),
+             online: ($nodes | map(select(.online)) | length),
+             reachable: ($nodes | map(select(.reachable)) | length),
+             stale: ($nodes | map(select(.reachable | not)) | length),
+             sessions_known: ($nodes | map(select(.report.sessions != null)) | length),
+             sessions_total: ($sessions.threads // null)
+         },
+         nodes: $nodes}'
+}
+
+# --- sessions, from Capy's own API ----------------------------------------
+#
+# A node cannot count its sessions: a session runs in Capy's cloud against the
+# kit's device and no machine keeps a local record, which is why the node
+# contract says `sessions: null` with that reason. The collector can know
+# better, so it asks Capy, and the aggregate says plainly where the number came
+# from.
+#
+# What this number is - and is not. The API lists threads with a status; it does
+# not say which machine a thread runs on (no field in ThreadEncoded or
+# SubagentEncoded names a device), so the aggregate is FLEET-WIDE. The window
+# must never print it against a node: a count attributed to the wrong machine is
+# worse than no count. `scope: "fleet"` is in the object for exactly that.
+#
+# The key is read from a 0600 file and handed to curl on *stdin* (`curl -K -`),
+# so it never appears in argv, in a log line, in the contract or in the view. No
+# key, or no project id, is a first-class state - `configured: false` with the
+# reason - never an error banner and never a zero.
+PANEL_SESSIONS=null
+
+# panel_api_get <path> <key>: the API's answer on stdout, the key on stdin.
+# OTTER_PANEL_CAPY_TRANSPORT replaces curl for tests, with the same contract.
+panel_api_get() {
+    local path=$1 key=$2
+    if [[ -n ${OTTER_PANEL_CAPY_TRANSPORT:-} ]]; then
+        printf 'Authorization: Bearer %s\n' "$key" | "$OTTER_PANEL_CAPY_TRANSPORT" "$path"
+        return
+    fi
+    # --fail-with-body: a 401 or a 404 exits non-zero *and* keeps the body, so
+    # the error line can be Capy's own `_tag` instead of "no answer".
+    printf 'header = "Authorization: Bearer %s"\n' "$key" |
+        curl -sS --fail-with-body -K - --max-time "$OTTER_PANEL_TIMEOUT" \
+            "${OTTER_PANEL_CAPY_API}${path}"
+}
+
+# panel_sessions: one page-walk of /api/v1/threads, summarised. Cached like a
+# node report: a failed read keeps the last good count and ages it.
+panel_sessions() {
+    local key='' project=$OTTER_PANEL_CAPY_PROJECT
+    local items='[]' body cursor='' pages=0 err='' summary='' truncated=false rc=0
+    PANEL_SESSIONS=null
+    if [[ -r $OTTER_PANEL_CAPY_KEY_FILE ]]; then
+        key=$(tr -d '[:space:]' <"$OTTER_PANEL_CAPY_KEY_FILE" 2>/dev/null) || key=''
+    fi
+    if [[ -z $key ]]; then
+        PANEL_SESSIONS=$(jq -cn '{configured: false,
+            reason: "no Capy API key configured (OTTER_PANEL_CAPY_KEY_FILE): sessions are not reported, which is not zero"}')
+        return 0
+    fi
+    if [[ -z $project ]]; then
+        PANEL_SESSIONS=$(jq -cn '{configured: false,
+            reason: "no project id configured (OTTER_PANEL_CAPY_PROJECT in panel.conf): sessions are not reported"}')
+        return 0
+    fi
+    while :; do
+        pages=$((pages + 1))
+        rc=0
+        body=$(panel_api_get \
+            "/api/v1/threads?projectId=${project}&limit=100${cursor:+&cursor=$cursor}" "$key" \
+            2>"$OTTER_PANEL_STATE/sessions.err") || rc=$?
+        if ((rc != 0)); then
+            # Capy's own words first (`{"_tag":"capy/Unauthorized"}`), then
+            # curl's line, then a plain statement: a 401 should read as Capy's
+            # refusal, not as "the API did not answer".
+            if [[ -n $body ]]; then
+                err=$(printf '%s' "$body" | jq -r '._tag // .message // .error // empty' 2>/dev/null | head -n1)
+            fi
+            if [[ -z $err ]]; then
+                err=$(head -n1 -- "$OTTER_PANEL_STATE/sessions.err" 2>/dev/null | cut -c1-200)
+            fi
+            err=${err:-"the Capy API did not answer"}
+            break
+        fi
+        if ! printf '%s' "$body" | jq -e '.items | type == "array"' >/dev/null 2>&1; then
+            err="the Capy API answered something that is not a thread page"
+            break
+        fi
+        items=$(jq -c --argjson new "$(printf '%s' "$body" | jq -c '.items')" '. + $new' <<<"$items")
+        cursor=$(printf '%s' "$body" | jq -r '.cursor // empty')
+        [[ -n $cursor ]] || break
+        if ((pages >= 5)); then
+            truncated=true
+            break
+        fi
+    done
+    rm -f -- "$OTTER_PANEL_STATE/sessions.err"
+
+    if [[ -n $err ]]; then
+        if [[ -r $OTTER_PANEL_STATE/sessions.json ]]; then
+            PANEL_SESSIONS=$(jq -c --arg e "$err" '. + {stale: true, error: $e}' \
+                "$OTTER_PANEL_STATE/sessions.json") || PANEL_SESSIONS=null
+            return 0
+        fi
+        PANEL_SESSIONS=$(jq -cn --arg e "$err" '{configured: true, source: "capy-api",
+            scope: "fleet", stale: false, unavailable: true, error: $e}')
+        return 0
+    fi
+
+    summary=$(printf '%s' "$items" | jq -c \
+        --arg as_of "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        --arg project "$project" --argjson truncated "$truncated" '
+        map(select(.archived != true)) as $t
+        | {configured: true, source: "capy-api", scope: "fleet",
+           project: $project, as_of: $as_of, stale: false, error: null,
+           threads: ($t | length),
+           working: ($t | map(select(.status == "working")) | length),
+           waiting: ($t | map(select(.status == "waiting")) | length),
+           idle: ($t | map(select(.status == "idle")) | length),
+           failed: ($t | map(select(.status == "failed")) | length),
+           approvals_waiting: ($t | map(select(.ask != null)) | length),
+           needs_you: ($t | map(select(.needsYou == true)) | length),
+           truncated: $truncated}')
+    if [[ -n $summary ]]; then
+        printf '%s\n' "$summary" >"$OTTER_PANEL_STATE/sessions.json"
+        PANEL_SESSIONS=$summary
+    fi
+}
+
+# --- serving ---------------------------------------------------------------
+#
+# HTTP/1.1 over the unix socket, GET only, two endpoints. The handler runs as a
+# dynamic unprivileged user (see otter-panel@.service) and can only read the
+# snapshot file, so the read-only promise is enforced by the sandbox as well as
+# by the code.
+
+respond() {
+    local code=$1 body=$2
+    local len
+    len=$(printf '%s' "$body" | LC_ALL=C wc -c)
+    printf 'HTTP/1.1 %s\r\n' "$code"
+    printf 'Content-Type: application/json\r\n'
+    printf 'Content-Length: %s\r\n' "$len"
+    printf 'Cache-Control: no-store\r\n'
+    printf 'Connection: close\r\n\r\n'
+    printf '%s' "$body"
+}
+
+panel_http() {
+    local line method target snapshot body age
+    snapshot=$OTTER_PANEL_RUN/snapshot.json
+    IFS= read -r -t 10 line || line=''
+    read -r method target _ <<<"$line"
+    if [[ ${method:-} != GET ]]; then
+        respond '405 Method Not Allowed' '{"error":"read-only: GET only"}'
+        return 0
+    fi
+    # Any query string is ignored; only the path matters.
+    target=${target%%\?*}
+    case $target in
+        / | '' | /panel | /panel.json)
+            if [[ ! -r $snapshot ]]; then
+                respond '503 Service Unavailable' \
+                    "{\"error\":\"no snapshot yet\",\"detail\":\"$prog has not completed a pass\"}"
+                return 0
+            fi
+            respond '200 OK' "$(cat -- "$snapshot")"
+            ;;
+        /healthz)
+            if [[ ! -r $snapshot ]]; then
+                respond '503 Service Unavailable' '{"ok":false,"reason":"no snapshot yet"}'
+                return 0
+            fi
+            age=$(( $(date +%s) - $(stat -c %Y -- "$snapshot" 2>/dev/null || date +%s) ))
+            body=$(jq -cn --argjson age "$age" --argjson interval "$OTTER_PANEL_INTERVAL" \
+                '{ok: ($age < ($interval * 4)), snapshot_age_seconds: $age,
+                  interval_seconds: $interval, read_only: true}')
+            respond '200 OK' "$body"
+            ;;
+        *)
+            respond '404 Not Found' '{"error":"not found: GET / or GET /healthz"}'
+            ;;
+    esac
+}
+
+# --- main ------------------------------------------------------------------
+
+command=${1:-}
+case $command in
+    snapshot)
+        mkdir -p -- "$OTTER_PANEL_RUN"
+        snapshot=$(panel_pass) || die "the pass failed"
+        printf '%s\n' "$snapshot" >"$OTTER_PANEL_RUN/snapshot.json.tmp" &&
+            mv -f -- "$OTTER_PANEL_RUN/snapshot.json.tmp" "$OTTER_PANEL_RUN/snapshot.json"
+        printf '%s\n' "$snapshot"
+        ;;
+    collect)
+        mkdir -p -- "$OTTER_PANEL_RUN"
+        while :; do
+            if snapshot=$(panel_pass); then
+                printf '%s\n' "$snapshot" >"$OTTER_PANEL_RUN/snapshot.json.tmp" &&
+                    mv -f -- "$OTTER_PANEL_RUN/snapshot.json.tmp" "$OTTER_PANEL_RUN/snapshot.json"
+            else
+                warn "the pass failed; keeping the previous snapshot"
+            fi
+            sleep "$OTTER_PANEL_INTERVAL"
+        done
+        ;;
+    http) panel_http ;;
+    --version) printf '%s %s\n' "$prog" "$version" ;;
+    -h | --help | help | '') usage ;;
+    *)
+        printf '%s: unknown command %s (try: %s --help)\n' "$prog" "$command" "$prog" >&2
+        exit 2
+        ;;
+esac

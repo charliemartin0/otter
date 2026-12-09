@@ -1,0 +1,43 @@
+{
+ "schema": 1,
+ "role": "client",
+ "hostname": "otter-client-b",
+ "os": {
+  "pretty": "Otter 0.1.0",
+  "build": "0.1.0-4"
+ },
+ "tailscale": {
+  "state": "expired",
+  "reason": "key_expired",
+  "node": "otter-client-b",
+  "ip": null,
+  "tailnet": null,
+  "dns_name": null
+ },
+ "kit": {
+  "present": false,
+  "image": null,
+  "version": null,
+  "services": {}
+ },
+ "power": {
+  "driver": "power-profiles-daemon",
+  "profile": "balanced",
+  "wanted": "balanced",
+  "ac": true,
+  "battery": 82,
+  "reason": "on AC: the client rule wants balanced"
+ },
+ "network": {
+  "wireless": true
+ },
+ "sessions": null,
+ "storage": null,
+ "uptime_seconds": null,
+ "generated_at": "2026-12-08T23:20:03Z",
+ "unavailable": {
+  "sessions": "sessions are Capy cloud state",
+  "storage.root_used_pct": "df could not read /",
+  "uptime_seconds": "/proc/uptime is not readable"
+ }
+}

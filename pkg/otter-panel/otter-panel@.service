@@ -1,0 +1,23 @@
+[Unit]
+Description=Otter panel: one read-only connection
+Documentation=file:/usr/share/doc/otter-panel/README.md
+Requires=otter-panel.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/otter-panel http
+StandardInput=socket
+StandardOutput=socket
+# The handler needs no privilege and no writes: it reads one file and answers.
+# systemd starts it per connection, so nothing long-lived holds the socket.
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

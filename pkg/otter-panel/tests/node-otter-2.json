@@ -1,0 +1,11 @@
+{"schema":1,"role":"server","hostname":"otter-2",
+ "os":{"pretty":"Otter 0.1.0","build":"0.1.0-4"},
+ "tailscale":{"state":"running","reason":null,"node":"otter-2","ip":"100.64.0.2","tailnet":"tailnet-abc.ts.net","dns_name":"otter-2.tailnet-abc.ts.net"},
+ "kit":{"present":true,"image":"otter-holt:local","version":"0.1.0-5","services":{"holt":"active"}},
+ "sessions":null,
+ "storage":{"root_used_pct":12,"home_free_bytes":21474836480},
+ "uptime_seconds":3600,"generated_at":"2026-12-08T23:20:01Z",
+ "unavailable":{"sessions":"sessions are Capy cloud state; this machine keeps no local session record"},
+ "version":"0.1.0","exit":0,"healthy":true,
+ "checks":[{"name":"journal","status":"warn","summary":"one error since it started","hint":"journalctl -u holt","detail":"holt[1]: Error: SESS-TEXT in /home/charlie/Projects/private-repo"}],
+ "server":null}

@@ -1,0 +1,8 @@
+{"schema":1,"role":"client","hostname":"raft-client",
+ "os":{"pretty":"Otter 0.1.0","build":"0.1.0-4"},
+ "tailscale":{"state":"needs_login","reason":"logged_out","node":"raft-client","ip":null,"tailnet":null,"dns_name":"raft-client.tailnet-abc.ts.net"},
+ "kit":{"present":false,"image":null,"version":null,"services":{}},
+ "sessions":null,
+ "storage":{"root_used_pct":63,"home_free_bytes":4294967296},
+ "uptime_seconds":120,"generated_at":"2026-12-08T23:20:02Z",
+ "unavailable":{"sessions":"sessions are Capy cloud state; this machine keeps no local session record","tailscale":"otter-tailnet is not installed: this machine cannot report its tailnet state"}}
