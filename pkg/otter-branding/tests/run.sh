@@ -38,6 +38,13 @@ grep -q 'evaluateScript' otter-branding &&
     ok "the layout is pushed through plasmashell" || bad "apply never applies the panel layout"
 grep -q 'kwriteconfig6' otter-branding &&
     ok "the config keys are written with kwriteconfig6" || bad "apply does not write config keys"
+grep -q -- '--notify' otter-branding &&
+    ok "config writes notify a running session" || bad "kwriteconfig6 is missing --notify"
+grep -q 'ensure_notification_config' otter-branding &&
+    grep -q 'ensure_notification_style' otter-branding &&
+    grep -q 'org.otter.desktop.notifications' otter-branding &&
+    ok "notification position and style are applied even when the stamp exists" ||
+    bad "apply does not keep notification position and style on a stamped upgrade"
 
 echo "== theme files"
 for path in \
@@ -45,6 +52,10 @@ for path in \
     files/look-and-feel/org.otter.desktop/contents/defaults \
     files/look-and-feel/org.otter.desktop/contents/layouts/org.otter.desktop.js \
     files/look-and-feel/org.otter.desktop/contents/splash/Splash.qml \
+    files/look-and-feel/org.otter.desktop/contents/notifications/NotificationStyle.qml \
+    files/plasmoids/org.otter.desktop.notifications/metadata.json \
+    files/plasmoids/org.otter.desktop.notifications/contents/ui/main.qml \
+    files/plasmoids/org.otter.desktop.notifications/contents/ui/NotificationStyle.qml \
     files/look-and-feel/org.otter.desktop/contents/splash/images/otter-mark.png \
     files/color-schemes/Otter.colors \
     files/color-schemes/Otter-Light.colors \
@@ -185,6 +196,56 @@ if bad:
     print("\n".join("FAIL " + b for b in bad), file=sys.stderr)
     sys.exit(1)
 print("ok   JSON, SVG, defaults, layout, schemes, QML")
+PY
+
+echo "== notifications"
+# Plasma 6.8.4 compiles the popup into the applet plugin. The component names
+# the qrc it was written against. When that plugin is installed, the path has
+# to still be in it: a Plasma minor that drops the file must fail here rather
+# than ship a popup this package can no longer restyle. The ISO builder does
+# not install plasma-workspace (see the PKGBUILD), so the live check runs only
+# where the plugin is present.
+python3 - <<'PY' || fail=1
+from pathlib import Path
+import sys
+
+bad = []
+def check(cond, msg):
+    if not cond:
+        bad.append(msg)
+
+style = Path("files/look-and-feel/org.otter.desktop/contents/notifications/NotificationStyle.qml").read_text()
+bundled = Path("files/plasmoids/org.otter.desktop.notifications/contents/ui/NotificationStyle.qml").read_text()
+check(style == bundled, "the look-and-feel component and the plasmoid fallback must be the same file")
+check('plasmaPin: "6.8.4"' in style, "the component must pin plasma-workspace 6.8.4")
+popup = ":/qt/qml/plasma/applet/org/kde/plasma/notifications/NotificationPopup.qml"
+delegate = ":/qt/qml/plasma/applet/org/kde/plasma/notifications/delegates/DelegatePopup.qml"
+check(popup in style, "the component must name NotificationPopup.qml")
+check(delegate in style, "the component must name DelegatePopup.qml")
+check("#C98A5E" in style, "copper is only declared on the component that paints the close and the timeout mark")
+
+readme = Path("README.md").read_text()
+check("6.8.4" in readme and "NotificationPopup.qml" in readme, "the README must pin the Plasma version and the popup QML path")
+
+defaults = Path("files/look-and-feel/org.otter.desktop/contents/defaults").read_text()
+check("PopupPosition=3" in defaults, "defaults must set PopupPosition to TopRight (enum index 3)")
+check("PopupTimeout=5000" in defaults, "defaults must set a 5 second popup timeout")
+check("TopRight" in defaults, "defaults must say that index 3 is TopRight")
+
+plugin = Path("/usr/lib/qt6/plugins/plasma/applets/org.kde.plasma.notifications.so")
+if plugin.is_file():
+    blob = plugin.read_bytes()
+    for needle in (b"NotificationPopup.qml", b"DelegatePopup.qml", b"HeadingButtons.qml", b"Icon.qml"):
+        check(needle in blob, f"{plugin} no longer contains {needle.decode()}; the 6.8.4 popup this component restyles is gone")
+    check(b":/qt/qml/plasma/applet/org/kde/plasma/notifications/" in blob,
+          f"{plugin} no longer contains the notification qrc prefix")
+else:
+    print("skip live notification QML path (plasma-workspace plugin not installed)")
+
+if bad:
+    print("\n".join("FAIL " + b for b in bad), file=sys.stderr)
+    sys.exit(1)
+print("ok   notification popup pinned to plasma-workspace 6.8.4")
 PY
 
 echo "== artwork"

@@ -21,6 +21,7 @@ a Plasma upgrade is a non-event.
 | Terminal | Konsole profile and colour scheme **Otter** |
 | Scrolling | natural (two fingers down moves the content down) |
 | Titlebar | minimize, maximize and close, on the right |
+| Notifications | Plasma's own daemon. Popup top-right, 5 seconds. Critical stays until dismissed. |
 
 ## Applying it
 
@@ -35,6 +36,35 @@ otter-branding status     # the stamp, and what this session actually reports
 it is never run on a later login. A package upgrade does not re-apply it either:
 what you changed since is yours. To take a new package's defaults deliberately,
 run `otter-branding apply --force`.
+
+## Notifications
+
+Pinned to **plasma-workspace 6.8.4**. Position and timeout are config
+(`plasmanotifyrc`, group `Notifications`): `PopupPosition=3` (TopRight; the
+settings class stores the enum index, not the name) and `PopupTimeout=5000`.
+Critical notifications stay until dismissed because Plasma's notification
+manager forces their timeout to 0. That is the daemon, not a second one.
+
+The look is not config. On 6.8.4 the popup QML is compiled into
+`org.kde.plasma.notifications.so`, and `Applet::mainScript()` prefers
+
+```
+:/qt/qml/plasma/applet/org/kde/plasma/notifications/NotificationPopup.qml
+```
+
+so a package of replacement QML is never loaded. `NotificationStyle.qml` in
+this theme restyles the live popups that plugin creates: graphite comes from
+the Otter colour scheme, Inter from the UI font, copper `#C98A5E` only on the
+close button and the timeout mark, and the large icon tile is hidden. A
+passive applet, `org.otter.desktop.notifications`, is how the shell loads that
+file. It is not a panel item and it draws nothing. The package test fails if
+that 6.8.4 QML path is gone from an installed plugin, so a Plasma minor does
+not silently ship a popup the component can no longer see.
+
+`otter-branding apply` writes the position and loads the applet even when the
+theme stamp already exists, and only when those keys are unset. A person who
+moved the popup keeps that. A fresh login gets it from the package; this does
+not restyle System Settings, applet popups, or the panel.
 
 ## Changing it, or leaving it
 
