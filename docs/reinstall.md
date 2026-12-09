@@ -9,6 +9,14 @@ erasing this disk and installing onto it again, so the page starts with what
 will be lost, then how to boot, what the installer asks, and what a finished
 machine looks like.
 
+> **Record (2026-12-09, merged as `abda732`):** this page and `otter-verify`
+> landed on green CI and the generated-page check, **not** on a walked
+> reinstall. Nobody has yet installed twice into a guest with this code, so the
+> acceptance item for this page is a real reinstall: an install over an existing
+> Otter, exactly one Otter entry on the ESP, the ISO partition intact, and
+> `otter-verify` green on the result. This paragraph is replaced when that proof
+> exists — it is not a caveat to live with.
+
 <!-- generated:contract:begin -->
 
 ## The artifact
@@ -112,15 +120,15 @@ Measured on this machine when this page was written:
 
 | what | where | size | why it is not on the other side |
 | --- | --- | --- | --- |
-| `Projects/otter` | `/home/otter/Projects/otter` | 55M | the main checkout: unpushed branches and stashes live only here |
-| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 1.8G | one worktree per crew thread: uncommitted work is not in any remote |
-| `.capy/drive` | `/home/otter/.capy/drive` | 32M | the crew drive: every report, plan and handoff the crew has written |
+| `Projects/otter` | `/home/otter/Projects/otter` | 59M | the main checkout: unpushed branches and stashes live only here |
+| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 2.5G | one worktree per crew thread: uncommitted work is not in any remote |
+| `.capy/drive` | `/home/otter/.capy/drive` | 33M | the crew drive: every report, plan and handoff the crew has written |
 | `.ssh` | `/home/otter/.ssh` | 16K | this machine keys; a key that is not backed up is a key to revoke |
 | `.config/gh` | `/home/otter/.config/gh` | 12K | gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token |
-| `.config/Capy` | `/home/otter/.config/Capy` | 44M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
+| `.config/Capy` | `/home/otter/.config/Capy` | 45M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
 | `.config/chromium` | `/home/otter/.config/chromium` | 169M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `.config/mozilla` | `/home/otter/.config/mozilla` | 81M | browser profile: bookmarks, sessions, passwords if you let it save them |
-| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 211M | browser profile: bookmarks, sessions, passwords if you let it save them |
+| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 228M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `lvp.png` | `/home/otter/lvp.png` | 108K | a file in the home directory: nothing regenerates it |
 | `otter-target.png` | `/home/otter/otter-target.png` | 112K | a file in the home directory: nothing regenerates it |
 | `settings.stripped` | `/home/otter/settings.stripped` | 45M | a file in the home directory: nothing regenerates it |
