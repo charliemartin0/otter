@@ -32,6 +32,40 @@ shopt -s nullglob
 pkgbuilds=("$repo_root"/pkg/*/PKGBUILD)
 ((${#pkgbuilds[@]})) || die "no pkg/*/PKGBUILD found under $repo_root/pkg"
 
+# Packages the repo offers and the ISO does not build.
+#
+# otter-panel-gui: the window lives in charliemartin0/otter-desktop. Its
+# PKGBUILD pins a tag of that repo and compiles Rune from the pinned git
+# revision, which is minutes and hundreds of crates. The image does not
+# install the window, so paying that build on every ISO run would make the
+# required check a GUI compile the medium never ships. Build it with makepkg
+# in pkg/otter-panel-gui when you want the package. Do not add it to
+# profiles/otter/packages.x86_64. scripts/tests/build-repo-skip.sh fails if
+# this skip disappears.
+skip_bases=(otter-panel-gui)
+filtered=()
+for pkgbuild in "${pkgbuilds[@]}"; do
+    base=$(basename -- "${pkgbuild%/PKGBUILD}")
+    skip=0
+    for name in "${skip_bases[@]}"; do
+        [[ $base == "$name" ]] && skip=1
+    done
+    if ((skip)); then
+        printf 'build-repo: skipping %s (not in the ISO set; a Rune release build is not paid on every ISO run)\n' "$base"
+        continue
+    fi
+    filtered+=("$pkgbuild")
+done
+pkgbuilds=("${filtered[@]}")
+((${#pkgbuilds[@]})) || die "every package was skipped"
+
+if [[ ${LIST_ONLY:-0} == 1 ]]; then
+    for pkgbuild in "${pkgbuilds[@]}"; do
+        basename -- "${pkgbuild%/PKGBUILD}"
+    done
+    exit 0
+fi
+
 install -d -- "$repo_dir" "$build_root"
 
 # Which packages this repo itself provides. A package that depends on one of

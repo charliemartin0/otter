@@ -19,6 +19,9 @@ die() {
 # mint is a check that stops being run, and every ISO run is already the gate
 # that matters (docs/rune-pin.md).
 "$repo_root/scripts/check-rune-pin.sh"
+# The panel window is pinned from otter-desktop and is not an ISO package.
+# Fail here, before mkarchiso, if the skip in build-repo.sh is gone.
+bash "$repo_root/scripts/tests/build-repo-skip.sh"
 
 command -v mkarchiso >/dev/null || die "mkarchiso not found (install the archiso package)"
 [[ -f $profile_dir/profiledef.sh ]] || die "profile not found: $profile_dir"
