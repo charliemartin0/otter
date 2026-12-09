@@ -41,6 +41,27 @@ It runs `cargo vendor` from a crate that copies the pin, writes
 offline (`cargo build --offline --frozen`). Regenerate it whenever the pin is
 bumped.
 
+### It cannot build the window at this revision, and here is why
+
+`cargo vendor` produces a tree that **does not compile**: `rune-text` embeds its
+bundled fonts out of a sibling crate,
+
+    include_bytes!("../../../rune/assets/Inter-Regular.ttf")
+
+so in a vendored tree - where each crate sits at `<vendor>/rune-text-0.0.1/` -
+that path resolves to `<vendor>/rune/assets/`, which does not exist. The build
+stops with
+
+    error: couldn't read .../rune-vendor/rune/assets/Inter-Regular.ttf: No such file or directory
+
+This is not specific to the panel: any Rune application built from a vendored
+tree hits it. Until the fonts are embedded from inside `rune-text` (an upstream
+change, or a fork of one crate), an offline build is not possible, and
+`pkg/otter-panel-gui` builds from the pinned git revision instead
+(`cargo build --release --locked`). The script stays because it is the right
+tool the moment upstream fixes it, and because a vendor tree is still a cheap way
+to see the graph.
+
 ## Bumping it
 
 1. Read `git show <rev>:Cargo.toml` in Rune and make sure the `[patch.crates-io]`

@@ -14,6 +14,11 @@
 # The tree is not committed: it is ~300 MB of third-party source, it is
 # reproducible from rune-pin.toml, and a stale copy in git is worse than none.
 # Regenerate it whenever the pin is bumped.
+#
+# Known limit at the pinned revision: the vendored tree does not build, because
+# rune-text includes its bundled fonts from a sibling crate
+# (`../../../rune/assets/...`) and vendoring flattens the crates apart. See
+# "It cannot build the window at this revision" in docs/rune-pin.md.
 set -euo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
