@@ -120,11 +120,26 @@ cat "$STATE/journal.txt" 2>/dev/null || true
 STUB
 chmod +x "$stub_bin/journalctl"
 
+# A fake /sys and a fake kernel log, so "this machine has no radio" is a fact
+# of the test and not of the machine running it: OTTER_WIFI_SYSFS and
+# OTTER_WIFI_KERNEL_LOG are the seams the script reads them through.
+sysfs=$tmp/sysfs
 reset_state() {
-    rm -rf -- "$state"
-    mkdir -p -- "$state"
+    rm -rf -- "$state" "$sysfs"
+    mkdir -p -- "$state" "$sysfs/class/net/ens3" "$sysfs/bus/pci/devices" "$sysfs/bus/usb/devices"
+    : >"$state/kernel.txt"
     printf 'home:WPA2:80\nhome:WPA2:70\ncafe\\:wifi:WPA2:55\nopen-net::40\n' >"$state/scan.txt"
 }
+
+# A wireless controller on the PCI bus: class 0x0280, which is what a card has
+# before any firmware loads.
+add_radio() {
+    mkdir -p "$sysfs/bus/pci/devices/0000:00:14.3"
+    printf '0x028000\n' >"$sysfs/bus/pci/devices/0000:00:14.3/class"
+}
+
+# kernel_says <line> -> one more line in this machine's kernel log.
+kernel_says() { printf '%s\n' "$1" >>"$state/kernel.txt"; }
 
 # run [args...] with input on stdin; sets $out and $rc
 out=
@@ -133,7 +148,8 @@ run() {
     local input=${INPUT-}
     out=$(printf '%s\n' "$input" |
         env PATH="$stub_bin:$PATH" STATE="$state" OTTER_WIFI_NM_DIR="$state/nm" \
-            OTTER_WIFI_ATTEMPTS=${ATTEMPTS:-3} bash "$script" "$@" 2>&1)
+            OTTER_WIFI_ATTEMPTS=${ATTEMPTS:-3} OTTER_WIFI_SYSFS="$sysfs" \
+            OTTER_WIFI_KERNEL_LOG="$state/kernel.txt" bash "$script" "$@" 2>&1)
     rc=$?
 }
 
@@ -150,6 +166,83 @@ touch "$state/no_device"
 run status
 expect_eq "status: no device is a failure" 1 $rc
 expect_in "status: no device names the cause" "no Wi-Fi device" "$out"
+# The machine with a card but no driver or firmware is the one a person has to
+# be told about in words they can act on: this IS the message Charlie's
+# wireless-only desktop would print if its card did not bind.
+expect_in "status: no device names the driver-or-firmware cause" "(driver or firmware missing)" "$out"
+
+# --- the message names the blob, not two causes -----------------------------
+# A card whose firmware never loads registers no interface, so this machine looks
+# exactly like one with no card from nmcli's side, and the old message left the
+# person to guess between a driver and a blob. The kernel asked for a named
+# file: the package that ships it is the answer, and the blob's path says which.
+reset_state
+add_radio
+touch "$state/no_device"
+kernel_says 'iwlwifi 0000:00:14.3: Direct firmware load for iwlwifi-so-a0-gf-a0-89.ucode failed with error -2'
+run status
+expect_eq "no radio: a firmware card is still a failure" 1 $rc
+expect_in "no radio: names the firmware cause" "its firmware will not load" "$out"
+expect_in "no radio: names the blob the kernel asked for" "iwlwifi-so-a0-gf-a0-89.ucode" "$out"
+expect_in "no radio: names the package that ships it" "linux-firmware-intel" "$out"
+expect_in "no radio: and the command that fixes it" "pacman -S linux-firmware-intel" "$out"
+
+# Every Wi-Fi family the server list carries maps to the package Arch ships it
+# in, so the sentence is true for a card that is not an Intel one.
+for case in 'ath10k/QCA6174/hw3.0/firmware-6.bin:linux-firmware-atheros' \
+    'rtw89/rtw8852b_fw-1.bin:linux-firmware-realtek' \
+    'brcm/brcmfmac43602-pcie.bin:linux-firmware-broadcom' \
+    'mt76/mt7921/MT7921_ROM_PATCH.bin:linux-firmware-mediatek'; do
+    blob=${case%%:*}
+    pkg=${case##*:}
+    reset_state
+    add_radio
+    touch "$state/no_device"
+    kernel_says "kernel 0000:02:00.0: Direct firmware load for $blob failed with error -2"
+    run status
+    expect_in "no radio: $blob is named" "$blob" "$out"
+    expect_in "no radio: $blob maps to $pkg" "$pkg" "$out"
+done
+
+# A card with no driver at all has no firmware failure in the log, and saying
+# "install firmware" there would send the person to the wrong fix.
+reset_state
+add_radio
+touch "$state/no_device"
+run status
+expect_eq "no radio: a card with no driver is a failure" 1 $rc
+expect_in "no radio: names the unbound card" "no driver is bound to it" "$out"
+expect_not_in "no radio: and does not blame firmware it never asked for" "pacman -S" "$out"
+
+# A machine with no Wi-Fi card still has firmware failures in its log - a GPU,
+# a Bluetooth radio - and blaming one of those for the missing network would be
+# worse than the old wording.
+reset_state
+touch "$state/no_device"
+kernel_says 'i915 0000:00:02.0: Direct firmware load for i915/kbl_dmc_ver1_04.bin failed with error -2'
+run status
+expect_in "no radio: another device's firmware failure is not blamed" "(driver or firmware missing)" "$out"
+expect_not_in "no radio: and no package is offered" "pacman -S" "$out"
+
+# --quiet stays silent on every one of those paths: the installer's gate reads
+# the exit status and nothing else.
+reset_state
+add_radio
+touch "$state/no_device"
+kernel_says 'iwlwifi 0000:00:14.3: Direct firmware load for iwlwifi-so-a0-gf-a0-89.ucode failed with error -2'
+run status --quiet
+expect_eq "no radio --quiet: still a failure" 1 $rc
+expect_eq "no radio --quiet: says nothing" "" "$out"
+
+# A radio that is present but unassociated is a different fault, and must not
+# be mistaken for the missing-driver one: the fix is "join a network", not
+# "install firmware".
+reset_state
+touch "$state/connected"
+run status
+expect_eq "status: a radio with no link is a failure" 1 $rc
+expect_in "status: and calls it a link problem" "no link" "$out"
+expect_not_in "status: and does not blame the driver" "no wireless interface" "$out"
 
 reset_state
 touch "$state/route" "$state/dns" "$state/connected"
@@ -162,6 +255,24 @@ touch "$state/route" "$state/connected"
 run status
 expect_eq "status: a link without DNS is a failure" 1 $rc
 expect_in "status: names DNS" "no name resolves" "$out"
+
+# --- status --quiet ---------------------------------------------------------
+# #135: the installer's live-network check passed `--quiet`, which the option
+# parser rejected as an unknown argument, so the check failed on every machine
+# - Wi-Fi or not. The flag has to be *accepted* (no "unknown argument"), silent,
+# and still carry the answer in the exit status.
+reset_state
+touch "$state/no_device"
+run status --quiet
+expect_eq "status --quiet: no device is still a failure" 1 $rc
+expect_eq "status --quiet: says nothing when it fails" "" "$out"
+expect_not_in "status --quiet: is not an unknown argument" "unknown argument" "$out"
+
+reset_state
+touch "$state/route" "$state/dns" "$state/connected"
+run status --quiet
+expect_eq "status --quiet: a link with DNS is success" 0 $rc
+expect_eq "status --quiet: says nothing when it succeeds" "" "$out"
 
 # --- ensure on a machine that already has a link asks nothing ----------------
 reset_state

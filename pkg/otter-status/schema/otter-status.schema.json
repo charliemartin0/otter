@@ -177,6 +177,65 @@
         }
       }
     },
+    "power": {
+      "description": "This machine's power state, projected from `otter-power status --json` (#124), which owns the profile and the reason. A server has no battery: `ac` and `battery` are null while `profile` still says performance, and a consumer must render that rather than an empty cell. null when the verb is not installed or produced no document, with the reason in `unavailable`.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "driver",
+        "profile",
+        "wanted",
+        "ac",
+        "battery",
+        "reason"
+      ],
+      "properties": {
+        "driver": {
+          "description": "power-profiles-daemon, a foreign daemon that owns the profile, or null.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "description": "The active profile the console reads.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wanted": {
+          "description": "What the role's rule asks for, after the per-boot override and `auto`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ac": {
+          "description": "On AC. null on a machine that does not read a power supply.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "battery": {
+          "description": "Battery percent, null where there is no battery.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "reason": {
+          "description": "otter-power's one sentence saying why the profile is what it is.",
+          "type": "string"
+        }
+      }
+    },
     "sessions": {
       "description": "Capy session counts. null on every Otter machine today: a session runs in Capy's cloud against the kit's device and no machine keeps a local session record, so the count is null with the reason in `unavailable`, never a fabricated zero.",
       "type": [
@@ -249,6 +308,23 @@
             "null"
           ],
           "minimum": 0
+        }
+      }
+    },
+    "network": {
+      "description": "Whether this machine has a wireless device at all, from sysfs: a bound interface with a wireless directory or an 802.11 phy, a PCI device of class 0x0280, or a USB wireless controller. The bus is read rather than the interface list, because a card whose firmware never loaded registers no netdev and would otherwise look like a machine with no radio. Optional in this version: a node built before it existed sends no member. `wireless` false is the honest answer for a server with a cable, and it is what lets a panel tell 'its link is down' from 'it has no way onto the network'.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "wireless"
+      ],
+      "properties": {
+        "wireless": {
+          "description": "True when a radio is present, whether or not it is associated.",
+          "type": "boolean"
         }
       }
     },

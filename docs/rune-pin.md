@@ -12,9 +12,12 @@ one file: [`rune-pin.toml`](../rune-pin.toml) at the repo root.
 
 A crate that builds a window copies that block **verbatim** into its own
 `Cargo.toml`. Nothing else may name a revision:
-`scripts/check-rune-pin.sh` fails the build when a second one appears, and CI
-runs it as a preflight next to the package pins. Two Rune revisions in one
-distro means two window toolkits and two sets of bugs in the same image.
+`scripts/check-rune-pin.sh` fails the build when a second one appears, and
+`scripts/build-iso.sh` runs it as the first thing it does, before the package
+repo is built. It is deliberately **not** a workflow step: a release check that
+depends on a credential someone has to mint is a check that stops being run, and
+every ISO run already exercises it. Two Rune revisions in one distro means two
+window toolkits and two sets of bugs in the same image.
 
 ## Why a patch block at all
 
@@ -37,6 +40,27 @@ It runs `cargo vendor` from a crate that copies the pin, writes
 `.work/rune-vendor/` and prints the `[source]` config a build needs to be
 offline (`cargo build --offline --frozen`). Regenerate it whenever the pin is
 bumped.
+
+### It cannot build the window at this revision, and here is why
+
+`cargo vendor` produces a tree that **does not compile**: `rune-text` embeds its
+bundled fonts out of a sibling crate,
+
+    include_bytes!("../../../rune/assets/Inter-Regular.ttf")
+
+so in a vendored tree - where each crate sits at `<vendor>/rune-text-0.0.1/` -
+that path resolves to `<vendor>/rune/assets/`, which does not exist. The build
+stops with
+
+    error: couldn't read .../rune-vendor/rune/assets/Inter-Regular.ttf: No such file or directory
+
+This is not specific to the panel: any Rune application built from a vendored
+tree hits it. Until the fonts are embedded from inside `rune-text` (an upstream
+change, or a fork of one crate), an offline build is not possible, and
+`pkg/otter-panel-gui` builds from the pinned git revision instead
+(`cargo build --release --locked`). The script stays because it is the right
+tool the moment upstream fixes it, and because a vendor tree is still a cheap way
+to see the graph.
 
 ## Bumping it
 

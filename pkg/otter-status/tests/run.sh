@@ -158,6 +158,21 @@ case ${STUB_TAILNET_STATE:-running} in
 esac
 exit 0
 EOF
+cat >"$stub/otter-power" <<'EOF'
+#!/usr/bin/env bash
+# `status --json`, canned. The real verb prints a document *and* exits 1 when
+# the daemon and the console disagree, and 2 when a foreign daemon owns the
+# profile: a non-zero exit is still an answer.
+[[ ${1:-} == status ]] || exit 0
+[[ ${STUB_POWER_SILENT:-0} == 1 ]] && exit 1
+case ${STUB_POWER_STATE:-client} in
+    client) printf '%s\n' '{"schema":1,"version":"0.1.0","role":"client","driver":"power-profiles-daemon","installed":true,"driver_version":"0.30","profile":"balanced","wanted":"balanced","dbus_profile":"balanced","available":["performance","balanced","power-saver"],"auto":true,"manual":null,"reason":"on AC: the client rule wants balanced","power_supply":{"ac":true,"mains":true,"adapter":"online","battery":"BAT0","percent":82,"status":"Charging"},"governor":"powersave","epp":"balance_power","exit":0,"healthy":true}'; exit 0 ;;
+    server) printf '%s\n' '{"schema":1,"version":"0.1.0","role":"server","driver":"power-profiles-daemon","installed":true,"driver_version":"0.30","profile":"performance","wanted":"performance","dbus_profile":"performance","available":["performance","balanced"],"auto":true,"manual":null,"reason":"server: the rule wants performance on AC or battery","power_supply":null,"governor":"performance","epp":"performance","exit":0,"healthy":true}'; exit 0 ;;
+    disagree) printf '%s\n' '{"schema":1,"version":"0.1.0","role":"client","driver":"power-profiles-daemon","profile":"balanced","wanted":"power-saver","dbus_profile":"power-saver","available":[],"auto":true,"manual":null,"reason":"on battery: the rule wants power-saver but the console reads balanced","power_supply":{"ac":false,"mains":false,"adapter":"offline","battery":"BAT0","percent":40,"status":"Discharging"},"governor":null,"epp":null,"exit":1,"healthy":false}'; exit 1 ;;
+    nonsense) printf '%s\n' '{"schema":2,"role":"client"}'; exit 0 ;;
+esac
+exit 0
+EOF
 cat >"$stub/df" <<'EOF'
 #!/usr/bin/env bash
 # -P -B1 <path>: a fixed 40%-used 20 GiB root, or STUB_DF_PCT.
@@ -171,6 +186,12 @@ EOF
 chmod 0755 "$stub"/*
 
 export PATH=$stub:$PATH
+# The stubs are this machine's Otter commands for the run: the suite must not
+# read /usr/bin, where a device that runs Otter really has otter-client,
+# otter-holt and otter-update. The seam is the product's (resolve.sh), and it is
+# also how a test says "this machine has no otter-update" without racing the
+# host's copy.
+export OTTER_BIN_DIR=$stub
 export OTTER_HOLT_CONF=/nonexistent
 OTTER_AGENT_USER=$(id -un)
 export OTTER_AGENT_USER
@@ -184,6 +205,7 @@ export OTTER_OS_RELEASE=$here/os-release
 export OTTER_VERSION_FILE=$here/otter-version
 export OTTER_UPTIME_FILE=$here/uptime
 export STUB_TAILNET_STATE=running STUB_TAILNET_SILENT=0
+export STUB_POWER_STATE=client STUB_POWER_SILENT=0
 export STUB_DIAL_MARK=''
 
 # A server fixture: everything healthy unless a test says otherwise.
@@ -350,10 +372,9 @@ expect_in "server: says what to do about it" "pacman -Sy" "$out"
 
 # --- a machine without otter-update cannot check, and says so -----------
 server_ok
-mv "$stub/otter-update" "$state/otter-update.hidden"
-out=$("$status" --check update 2>&1)
+mkdir -p "$state/no-bin"
+out=$(OTTER_BIN_DIR=$state/no-bin "$status" --check update 2>&1)
 rc=$?
-mv "$state/otter-update.hidden" "$stub/otter-update"
 expect_eq "server --check update: a missing otter-update is unknown, not healthy" 1 "$rc"
 expect_in "server --check update: names the missing package" "otter-update is not installed" "$out"
 expect_in "server --check update: names the fix" "pacman -S otter-update" "$out"
@@ -538,7 +559,7 @@ server_ok
 expect_eq "contract: a server's contract exits 0" 0 "$(contract_run)"
 expect_eq "contract: a server's object validates against the schema" ok "$(validate "$contract")"
 expect_eq "contract: the members are exactly the documented ones" \
-    "generated_at,hostname,kit,os,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
+    "generated_at,hostname,kit,network,os,power,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
     "$(jqr 'keys | join(",")')"
 expect_eq "contract: role and hostname" "server raft-server" "$(jqr '"\(.role) \(.hostname)"')"
 expect_eq "contract: the os and its build" "Otter 0.1.0 0.1.0-3" "$(jqr '"\(.os.pretty) \(.os.build)"')"
@@ -551,6 +572,34 @@ expect_eq "contract: sessions are null, not zero" "null" "$(jqr '.sessions')"
 expect_eq "contract: and the reason is named" "sessions" "$(jqr '.unavailable | keys | join(",")')"
 expect_eq "contract: storage is counts, not paths" "40 12884901888" \
     "$(jqr '"\(.storage.root_used_pct) \(.storage.home_free_bytes)"')"
+
+# #148: an additive member in schema 1, no version bump. A wired machine has to
+# say so, because a panel cannot otherwise tell a link that is down from a
+# machine with no radio at all. OTTER_STATUS_SYSFS is the seam - the answer
+# comes from a fake /sys, never from the host running the test.
+wired=$state/sysfs-wired
+mkdir -p "$wired/class/net/ens3" "$wired/bus/pci/devices/0000:00:02.0" "$wired/bus/usb/devices"
+printf '0x020000\n' >"$wired/bus/pci/devices/0000:00:02.0/class"
+radio=$state/sysfs-radio
+mkdir -p "$radio/class/net/ens3" "$radio/bus/pci/devices/0000:00:14.3" "$radio/bus/usb/devices"
+printf '0x028000\n' >"$radio/bus/pci/devices/0000:00:14.3/class"
+
+out=$(OTTER_STATUS_SYSFS=$wired "$status" --json --contract 2>/dev/null)
+expect_eq "contract: a wired machine reports wireless false" "false" \
+    "$(printf '%s' "$out" | jq -r '.network.wireless')"
+out=$(OTTER_STATUS_SYSFS=$radio "$status" --json --contract 2>/dev/null)
+expect_eq "contract: a machine with a radio reports wireless true" "true" \
+    "$(printf '%s' "$out" | jq -r '.network.wireless')"
+expect_eq "contract: network carries one boolean" "wireless" \
+    "$(printf '%s' "$out" | jq -r '.network | keys | join(",")')"
+printf '%s' "$out" >"$state/contract-radio.json"
+expect_eq "contract: a document with network still validates" ok "$(validate "$state/contract-radio.json")"
+
+# A node built before the member existed sends none, and a strictly-validating
+# reader has to accept that document: the member is additive, not required.
+jq 'del(.network)' "$state/contract-radio.json" >"$state/contract-old.json"
+expect_eq "contract: a document without network still validates" ok "$(validate "$state/contract-old.json")"
+
 expect_eq "contract: uptime in whole seconds" 123456 "$(jqr .uptime_seconds)"
 expect_eq "contract: generated_at is RFC 3339 UTC" true \
     "$(jqr '.generated_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")')"
@@ -631,6 +680,57 @@ else
 fi
 chmod 0755 "$stub/otter-tailnet"
 
+# --- the power field is otter-power's answer ------------------------------
+# A server reads no battery at all: its `ac` and `battery` are null and its
+# profile is still performance. That is the state the window has to render, so
+# it is asserted here rather than hoped for.
+server_ok
+export STUB_POWER_STATE=server
+contract_run >/dev/null
+expect_eq "contract power: a server has a profile and no battery" "performance null null" \
+    "$(jqr '"\(.power.profile) \(.power.ac) \(.power.battery)"')"
+expect_eq "contract power: the driver and the reason come through" "power-profiles-daemon" \
+    "$(jqr '.power.driver')"
+expect_in "contract power: with otter-power's own reason" "server:" "$(jqr '.power.reason')"
+expect_eq "contract power: and the server object still validates" ok "$(validate "$contract")"
+
+export STUB_POWER_STATE=client
+client_ok
+contract_run >/dev/null
+expect_eq "contract power: a client on AC, with a battery percent" "balanced true 82" \
+    "$(jqr '"\(.power.profile) \(.power.ac) \(.power.battery)"')"
+expect_eq "contract power: wanted is the rule's answer" "balanced" "$(jqr '.power.wanted')"
+
+# The real verb exits 1 when the daemon and the console disagree. Still an answer.
+export STUB_POWER_STATE=disagree
+contract_run >/dev/null
+expect_eq "contract power: a disagreement is carried, not dropped" "balanced power-saver" \
+    "$(jqr '"\(.power.profile) \(.power.wanted)"')"
+expect_in "contract power: the disagreement reason is the verb's" "the console reads balanced" \
+    "$(jqr '.power.reason')"
+
+export STUB_POWER_STATE=nonsense
+contract_run >/dev/null
+expect_eq "contract power: a schema this command does not know is null" "null" "$(jqr '.power')"
+expect_in "contract power: and names it" "schema" "$(jqr '.unavailable.power')"
+
+export STUB_POWER_SILENT=1
+contract_run >/dev/null
+expect_eq "contract power: a silent verb is null, not guessed" "null" "$(jqr '.power')"
+expect_in "contract power: and says why" "produced no document" "$(jqr '.unavailable.power')"
+
+client_ok
+if chmod -x "$stub/otter-power" 2>/dev/null && ! command -v otter-power >/dev/null 2>&1; then
+    contract_run >/dev/null
+    expect_eq "contract power: no otter-power is null" "null" "$(jqr '.power')"
+    expect_in "contract power: and names the package" "otter-power is not installed" "$(jqr '.unavailable.power')"
+else
+    chmod 0755 "$stub/otter-power"
+    ok "contract power: no otter-power (skipped: one is installed on this machine)"
+fi
+chmod 0755 "$stub/otter-power"
+export STUB_POWER_STATE=client STUB_POWER_SILENT=0
+
 # --- the contract runs nothing -------------------------------------------
 # A collector polls this every few seconds; contract mode must not read the
 # journal or dial the server from inside a health poll.
@@ -673,10 +773,15 @@ mutation "an extra top-level member" '.surprise = 1' invalid
 mutation "a timestamp that is not RFC 3339" '.generated_at = "yesterday"' invalid
 mutation "a tailnet address outside 100.64/10" '.tailscale.ip = "10.0.0.1"' invalid
 mutation "a session count without a source" '.sessions = {"threads":1,"working":0,"idle":1,"approvals_waiting":0}' valid
+mutation "a battery percent that is not a number" '.power.battery = "82"' invalid
+mutation "a power block missing its reason" 'del(.power.reason)' invalid
+mutation "an AC reading that is not a boolean" '.power.ac = "yes"' invalid
 mutation "a kit that is absent" '.kit = {"present":false,"image":null,"version":null,"services":{}}' valid
 
 # --- a machine with no role at all ---------------------------------------
 export OTTER_HOST_CONF=$here/.no-such-host-conf
+mkdir -p "$state/no-bin"
+export OTTER_BIN_DIR=$state/no-bin
 export OTTER_CLIENT_STATUS=$here/status-client.json
 out=$("$status" 2>&1)
 expect_eq "unknown role: exit 2" 2 $?

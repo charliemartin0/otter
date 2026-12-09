@@ -14,8 +14,21 @@ die() {
     exit 1
 }
 
+# One Rune revision, checked before anything else. The pin is a preflight of the
+# release, not of a workflow: a check that depends on a credential someone has to
+# mint is a check that stops being run, and every ISO run is already the gate
+# that matters (docs/rune-pin.md).
+"$repo_root/scripts/check-rune-pin.sh"
+
 command -v mkarchiso >/dev/null || die "mkarchiso not found (install the archiso package)"
 [[ -f $profile_dir/profiledef.sh ]] || die "profile not found: $profile_dir"
+
+# The reinstall runbook a milestone ships is generated from this tree; a build
+# that would ship a page describing a different installer is a build to stop.
+# (The ISO workflow cannot carry this step itself yet: the token that pushes to
+# this repository has no `workflow` scope.)
+bash "$repo_root/scripts/reinstall-doc.sh" --check ||
+    die "docs/reinstall.md no longer matches the installer: run scripts/reinstall-doc.sh --write"
 
 # mkarchiso wants an empty work directory, so a rerun always starts clean.
 # Unprivileged builds leave files owned by the subuid-mapped root, which the

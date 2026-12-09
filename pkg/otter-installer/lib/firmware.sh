@@ -12,9 +12,14 @@
 # database, without the GPU and Bluetooth halves), because a server in a
 # cupboard with no ethernet socket could otherwise not join the network at all -
 # and a machine that cannot reach the network cannot pair, cannot be reached and
-# cannot be installed. The two lists stay separate so a server carries Wi-Fi and
-# nothing it has no hardware for; assert_server_firmware is the assertion that
-# the Wi-Fi half arrived and the client's extras did not.
+# cannot be installed.
+#
+# What the installer installs follows the machine in front of it, not the role
+# (has_wireless_hardware). A server with no radio gets none of the Wi-Fi families
+# and no regulatory database - around 250 MiB that would drive nothing - and
+# assert_server_firmware fails the install if they turn up anyway. A server with
+# a radio still gets all of it, which is the #74 case and the reason this is a
+# hardware test and not a role test.
 #
 # The live image carries none of this (profiles/otter/packages.x86_64 is the
 # live environment's own list, and it does carry the Wi-Fi families for the
@@ -77,6 +82,36 @@ pacman -Q ${pkgs[*]}
 EOF
 }
 
+# has_wireless_hardware -> 0 when this machine has a radio to load firmware onto.
+#
+# The bus is the evidence, not the interface name. A wireless interface only
+# appears in /sys/class/net once its driver has loaded the firmware it asks for,
+# so a machine whose card is present and whose blob is missing - the exact
+# machine this list exists for - has no wlan0 to find and would be mistaken for a
+# wired one. /sys/bus/pci carries the device either way: class 0x0280 is a
+# network controller that is wireless, 0x0200 is a cable. The bind check comes
+# first anyway because it is cheapest and it is what a running radio looks like,
+# and the USB branch covers the Realtek and MediaTek dongles (wireless
+# controllers are class e0 subclass 01).
+#
+# OTTER_SYSFS is the test seam: the suite builds fake trees and never reads the
+# machine's own hardware.
+has_wireless_hardware() {
+    local root=${OTTER_SYSFS:-/sys} dev
+    for dev in "$root"/class/net/*; do
+        [[ -d $dev/wireless || -e $dev/phy80211 ]] && return 0
+    done
+    for dev in "$root"/bus/pci/devices/*; do
+        [[ -r $dev/class ]] || continue
+        [[ $(<"$dev/class") == 0x0280* ]] && return 0
+    done
+    for dev in "$root"/bus/usb/devices/*; do
+        [[ -r $dev/bDeviceClass && -r $dev/bDeviceSubClass ]] || continue
+        [[ $(<"$dev/bDeviceClass") == e0 && $(<"$dev/bDeviceSubClass") == 01 ]] && return 0
+    done
+    return 1
+}
+
 install_client_firmware() {
     install_firmware client-firmware.packages client \
         "Wi-Fi, GPU and Bluetooth firmware, not the linux-firmware meta"
@@ -86,7 +121,17 @@ install_client_firmware() {
 # A server's firmware is the Wi-Fi half, and it is installed after the role's
 # packages because otter-wifi and NetworkManager have to be there for the
 # assertion below to mean anything.
+#
+# Skipped whole on a server with no radio: the five families are ~250 MiB that
+# would load onto nothing, and a headless machine with a cable should not carry
+# them because its role is called server. The assertion still runs, and on this
+# path it checks that they stayed out.
 install_server_firmware() {
+    if ! has_wireless_hardware; then
+        info "server firmware: no wireless hardware on this machine (no radio on the bus, no wireless interface), so the Wi-Fi families and the regulatory database are not installed"
+        assert_server_firmware
+        return 0
+    fi
     install_firmware server-firmware.packages server \
         "the Wi-Fi families and the regulatory database, no GPU or Bluetooth firmware"
     assert_server_firmware
@@ -166,11 +211,19 @@ EOF
 # The server's half of the decision, rewritten by #74: a headless machine gets
 # the Wi-Fi firmware it needs and none of the Bluetooth or GPU halves it does
 # not, and the network stack that makes the firmware usable has to be there.
+#
+# Since #74's premise was checked against real hardware, the Wi-Fi half follows
+# the radio: with one, it has to have arrived; without one, it has to be absent,
+# which is the half of "firmware follows hardware" a role test could never state.
 assert_server_firmware() {
-    assert_wifi_firmware
-    in_target <<'EOF'
+    local wifi=no
+    has_wireless_hardware && wifi=yes
+    if [[ $wifi == yes ]]; then
+        assert_wifi_firmware
+    fi
+    in_target <<EOF
 set -euo pipefail
-fail() { printf 'ERROR: %s\n' "$*" >&2; exit 3; }
+fail() { printf 'ERROR: %s\n' "\$*" >&2; exit 3; }
 
 # Firmware with nothing to drive it would be a dead weight, and a wired server
 # never notices: these three are what turn a Wi-Fi blob into a link.
@@ -181,15 +234,32 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 3; }
 [[ -x /usr/bin/otter-wifi ]] ||
     fail "otter-wifi is missing from the server target: a machine with no cable could not join a wireless network"
 
+present=\$(pacman -Qq)
+if [[ $wifi == yes ]]; then
+    for pkg in linux-firmware-atheros linux-firmware-broadcom linux-firmware-intel linux-firmware-mediatek linux-firmware-realtek wireless-regdb; do
+        printf '%s\n' "\$present" | grep -qxF -- "\$pkg" ||
+            fail "this machine has a wireless device and the server target has no \$pkg: that radio would come up with no firmware"
+    done
+else
+    for pkg in linux-firmware-atheros linux-firmware-broadcom linux-firmware-intel linux-firmware-mediatek linux-firmware-realtek wireless-regdb; do
+        if printf '%s\n' "\$present" | grep -qxF -- "\$pkg"; then
+            fail "this machine has no wireless device and the server target has \$pkg installed: firmware that follows the hardware, not the role"
+        fi
+    done
+fi
+
 # The client's extras, by name against what the target actually has installed,
 # so a package pulled in by something else is caught too: a server is headless
 # and has no business carrying a Bluetooth daemon.
-present=$(pacman -Qq)
 for pkg in bluez bluez-utils; do
-    if printf '%s\n' "$present" | grep -qxF -- "$pkg"; then
-        fail "the server target has $pkg installed: Bluetooth is a client's feature"
+    if printf '%s\n' "\$present" | grep -qxF -- "\$pkg"; then
+        fail "the server target has \$pkg installed: Bluetooth is a client's feature"
     fi
 done
 EOF
-    info "server target: Wi-Fi firmware, NetworkManager and otter-wifi (no Bluetooth, no GPU firmware)"
+    if [[ $wifi == yes ]]; then
+        info "server target: Wi-Fi firmware, NetworkManager and otter-wifi (no Bluetooth, no GPU firmware)"
+    else
+        info "server target: no wireless hardware, so no Wi-Fi firmware; NetworkManager and otter-wifi are there for a cable"
+    fi
 }

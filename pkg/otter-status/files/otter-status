@@ -189,7 +189,7 @@ check_role() {
             ;;
         client)
             installed=$(pacman -Q otter-client 2>/dev/null | awk '{print $2}') || installed=''
-            if [[ -e /usr/bin/otter-holt ]]; then
+            if [[ -e $OTTER_BIN_DIR/otter-holt ]]; then
                 ck role warn "client ($hostname), but otter-holt is installed" "this machine is both; the installer writes one role - check $HOST_CONF"
             elif [[ ! -r $HOST_CONF ]]; then
                 ck role warn "client ($hostname), no $HOST_CONF" "the tag falls back to $FALLBACK_SERVERS_TAG and this machine's identity is unrecorded; re-run the installer"
@@ -423,7 +423,7 @@ otter_installed() {
 # read a repo or the image, which is "cannot tell" too. Anything that does not
 # match, or that cannot tell, falls back to the sync databases.
 otter_update_json() {
-    command -v otter-update >/dev/null 2>&1 || return 1
+    [[ -x $OTTER_BIN_DIR/otter-update ]] || return 1
     local out rc=0
     out=$(otter-update check --json 2>/dev/null) || rc=$?
     ((rc == 0 || rc == 10)) || return 1
@@ -461,7 +461,7 @@ check_update() {
     # A machine with no otter-update cannot check at all: the sync-database
     # fallback below only sees Otter packages, so it would report "none" for a
     # machine that has no way to know (otter#69).
-    if ! command -v otter-update >/dev/null 2>&1; then
+    if [[ ! -x $OTTER_BIN_DIR/otter-update ]]; then
         ck update unknown "otter-update is not installed" \
             "the role installer installs it: sudo pacman -S otter-update"
         return
@@ -670,7 +670,7 @@ contract_os() {
 CONTRACT_TAILSCALE=null
 contract_tailscale() {
     local doc
-    if ! command -v otter-tailnet >/dev/null 2>&1; then
+    if [[ ! -x $OTTER_BIN_DIR/otter-tailnet ]]; then
         contract_gap tailscale "otter-tailnet is not installed: this machine cannot report its tailnet state"
         CONTRACT_TAILSCALE=null
         return 0
@@ -697,6 +697,47 @@ contract_tailscale() {
     if [[ -z $CONTRACT_TAILSCALE ]]; then
         contract_gap tailscale "otter-tailnet reported a state outside the five: $(printf '%s' "$doc" | head -c 200)"
         CONTRACT_TAILSCALE=null
+    fi
+}
+
+# This machine's power state, carried from `otter-power status --json` (#124).
+#
+# Same rule as the tailnet: one owner. `otter-power` decides the profile, reads
+# the battery and says *why*; this file projects its answer down to the six
+# facts a panel shows - driver, profile, wanted, ac, battery percent, reason -
+# and never re-derives one. A server has no battery at all: its `ac` and
+# `battery` are null while `profile` still says `performance`, which is the
+# state the window has to render rather than going blank.
+#
+# `status --json` exits 1 when the daemon and the console disagree and 2 when a
+# foreign daemon owns the profile; both still print the document, so a non-zero
+# exit is an answer here too.
+CONTRACT_POWER=null
+contract_power() {
+    local doc
+    if ! command -v otter-power >/dev/null 2>&1; then
+        contract_gap power "otter-power is not installed: this machine cannot report its power state"
+        CONTRACT_POWER=null
+        return 0
+    fi
+    doc=$(otter-power status --json 2>/dev/null) || true
+    if [[ -z $doc ]]; then
+        contract_gap power "otter-power status --json produced no document"
+        CONTRACT_POWER=null
+        return 0
+    fi
+    CONTRACT_POWER=$(printf '%s' "$doc" | jq -c '
+        if (.schema // 0) != 1 then empty
+        else {driver: (.driver // null),
+              profile: (.profile // null),
+              wanted: (.wanted // null),
+              ac: (.power_supply.ac // null),
+              battery: (.power_supply.percent // null),
+              reason: (.reason // "otter-power gave no reason")}
+        end')
+    if [[ -z $CONTRACT_POWER ]]; then
+        contract_gap power "otter-power speaks a schema this command does not know"
+        CONTRACT_POWER=null
     fi
 }
 
@@ -769,6 +810,43 @@ contract_uptime() {
     CONTRACT_UPTIME=${up:-null}
 }
 
+# contract_network: whether this machine has a radio at all. A collector that
+# cannot tell a server whose cable is out from one that never had a way onto the
+# network reads "offline" where the answer is "no radio".
+#
+# The bus is the evidence, not the interface list: a card whose firmware never
+# loaded registers no netdev, so an interface test would report no radio on
+# exactly the machine that has one. Same shape as the installer's firmware
+# decision (#143) and otter-wifi's diagnosis (#147) - copied rather than shared
+# for now, which is worth one shell library when a fourth caller appears.
+has_wireless_hardware() {
+    local root=${OTTER_STATUS_SYSFS:-/sys} dev
+    for dev in "$root"/class/net/*; do
+        [[ -d $dev/wireless || -e $dev/phy80211 ]] && return 0
+    done
+    for dev in "$root"/bus/pci/devices/*; do
+        [[ -r $dev/class ]] || continue
+        [[ $(<"$dev/class") == 0x0280* ]] && return 0
+    done
+    for dev in "$root"/bus/usb/devices/*; do
+        [[ -r $dev/bDeviceClass && -r $dev/bDeviceSubClass ]] || continue
+        [[ $(<"$dev/bDeviceClass") == e0 && $(<"$dev/bDeviceSubClass") == 01 ]] && return 0
+    done
+    return 1
+}
+
+CONTRACT_NETWORK=null
+contract_network() {
+    local root=${OTTER_STATUS_SYSFS:-/sys} wireless=false
+    if [[ ! -d $root/class/net ]]; then
+        contract_gap network "there is no $root/class/net to read: this machine cannot say whether it has a radio"
+        CONTRACT_NETWORK=null
+        return 0
+    fi
+    has_wireless_hardware && wireless=true
+    CONTRACT_NETWORK=$(jq -cn --argjson w "$wireless" '{wireless: $w}')
+}
+
 contract_unavailable() {
     local key
     ((${#CONTRACT_GAPS[@]})) || {
@@ -787,8 +865,10 @@ contract_json() {
     contract_os
     contract_tailscale
     contract_kit
+    contract_power
     contract_sessions
     contract_storage
+    contract_network
     contract_uptime
     CONTRACT_DOC=$(jq -cn \
         --argjson schema "$CONTRACT_SCHEMA" \
@@ -797,14 +877,16 @@ contract_json() {
         --argjson os "$CONTRACT_OS" \
         --argjson tailscale "$CONTRACT_TAILSCALE" \
         --argjson kit "$CONTRACT_KIT" \
+        --argjson power "$CONTRACT_POWER" \
         --argjson sessions "$CONTRACT_SESSIONS" \
         --argjson storage "$CONTRACT_STORAGE" \
+        --argjson network "$CONTRACT_NETWORK" \
         --argjson uptime "$CONTRACT_UPTIME" \
         --arg generated "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
         --argjson unavailable "$(contract_unavailable)" '
         {schema: $schema, role: $role, hostname: $hostname, os: $os,
-         tailscale: $tailscale, kit: $kit, sessions: $sessions,
-         storage: $storage, uptime_seconds: $uptime,
+         tailscale: $tailscale, kit: $kit, power: $power, sessions: $sessions,
+         storage: $storage, network: $network, uptime_seconds: $uptime,
          generated_at: $generated, unavailable: $unavailable}')
 }
 

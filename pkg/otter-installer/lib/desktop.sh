@@ -59,8 +59,14 @@ EOF
 # name what they do: `packages` downloads and installs, `configure` makes the
 # machine boot into it.
 configure_client_desktop() {
-    in_target <<'EOF'
+    in_target "$KEYBOARD_LAYOUT" <<'EOF'
 set -euo pipefail
+KEYBOARD_LAYOUT=$1
+
+# The desktop's keyboard layout, from the same variable the console and the
+# initramfs read: three places, one layout (otter-verify checks they agree).
+install -d -m 0755 /etc/xdg
+printf '[Layout]\nLayoutList=%s\nUse=true\n' "$KEYBOARD_LAYOUT" >/etc/xdg/kxkbrc
 
 # NetworkManager owns the client's network - but it is not the client's alone:
 # configure_network_manager (lib/network.sh) configures it for both roles since
@@ -149,6 +155,8 @@ grep -qs '/usr/share/wallpapers/Otter/' /etc/xdg/kscreenlockerrc ||
     fail "the lock-screen config does not name an Otter painting"
 grep -qs '^NaturalScroll=true$' /etc/xdg/kwinrc ||
     fail "natural scrolling is not the system default"
+grep -qs '^LayoutList=us$' /etc/xdg/kxkbrc ||
+    fail "the desktop keyboard layout is not written in /etc/xdg/kxkbrc: the console and the desktop would type different characters"
 EOF
 }
 
