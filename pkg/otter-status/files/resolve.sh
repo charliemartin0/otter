@@ -18,6 +18,12 @@ HOST_CONF=${OTTER_HOST_CONF:-/etc/otter/host.conf}
 FALLBACK_SERVERS_TAG=tag:raft-server
 # What `otter-raft add-client` tags a client key with, so `join` can assert the
 # node came out as a client whatever a hand-written host.conf says.
+# Where this machine's own Otter commands live. /usr/bin on an installed
+# machine; OTTER_BIN_DIR is the seam the tests use, because a device that runs
+# Otter has /usr/bin/otter-client for real and a probe that read it would answer
+# for the host instead of for the fixture (that is how five checks went red on
+# the device, for reasons that were not the code).
+OTTER_BIN_DIR=${OTTER_BIN_DIR:-/usr/bin}
 FALLBACK_CLIENTS_TAG=tag:raft-client
 DEFAULT_SSH_USER=root
 DEFAULT_CONNECT_TIMEOUT=${OTTER_CONNECT_TIMEOUT:-10}
@@ -93,9 +99,9 @@ otter_role() {
             return 0
             ;;
     esac
-    if [[ -e /usr/bin/otter-holt || -d /var/lib/otter/kits ]]; then
+    if [[ -e $OTTER_BIN_DIR/otter-holt || -d /var/lib/otter/kits ]]; then
         printf 'server'
-    elif [[ -e /usr/bin/otter-client ]]; then
+    elif [[ -e $OTTER_BIN_DIR/otter-client ]]; then
         printf 'client'
     else
         printf 'unknown'
