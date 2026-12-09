@@ -416,10 +416,14 @@ files it names are the claim:
 
 ```
 mount /dev/nvme0n1p1 /boot            # the ESP
-ls /boot/loader/entries/              # otter.conf should be there, once
+ls /boot/loader/entries/              # otter.conf (the root) and otter-iso.conf
 cat /boot/loader/entries/otter.conf   # linux/initrd lines, paths on the ESP
-ls -l /boot/vmlinuz-* /boot/initramfs-*.img
+ls -l /boot/vmlinuz-* /boot/initramfs-*.img /boot/EFI/otter/iso/
 ```
+
+Two entries is correct: `otter.conf` starts the installed root, `otter-iso.conf`
+boots the ISO on p3 and is the reinstall's way in. Exactly one entry may name a
+`root=` device; the ISO entry names `img_loop=` instead.
 
 If the kernel or the initramfs is missing, the install was interrupted between
 building them and writing the entry. Boot the ISO and re-run that one phase:
@@ -449,7 +453,8 @@ initramfs types in its own keyboard layout, not the desktop's. Boot the ISO,
 mount the installed root at `/mnt`, and ask which of the three places disagrees:
 
 ```
-mount /dev/mapper/root /mnt          # the LUKS root, opened with cryptsetup
+cryptsetup open /dev/nvme0n1p2 otter   # the passphrase, then:
+mount /dev/mapper/otter /mnt
 OTTER_VERIFY_ROOT=/mnt otter-verify --check keymap
 ```
 

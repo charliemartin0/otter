@@ -112,8 +112,8 @@ Measured on this machine when this page was written:
 
 | what | where | size | why it is not on the other side |
 | --- | --- | --- | --- |
-| `Projects/otter` | `/home/otter/Projects/otter` | 54M | the main checkout: unpushed branches and stashes live only here |
-| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 1.1G | one worktree per crew thread: uncommitted work is not in any remote |
+| `Projects/otter` | `/home/otter/Projects/otter` | 55M | the main checkout: unpushed branches and stashes live only here |
+| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 1.8G | one worktree per crew thread: uncommitted work is not in any remote |
 | `.capy/drive` | `/home/otter/.capy/drive` | 32M | the crew drive: every report, plan and handoff the crew has written |
 | `.ssh` | `/home/otter/.ssh` | 16K | this machine keys; a key that is not backed up is a key to revoke |
 | `.config/gh` | `/home/otter/.config/gh` | 12K | gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token |
@@ -241,10 +241,14 @@ files it names are the claim:
 
 ```
 mount /dev/nvme0n1p1 /boot            # the ESP
-ls /boot/loader/entries/              # otter.conf should be there, once
+ls /boot/loader/entries/              # otter.conf (the root) and otter-iso.conf
 cat /boot/loader/entries/otter.conf   # linux/initrd lines, paths on the ESP
-ls -l /boot/vmlinuz-* /boot/initramfs-*.img
+ls -l /boot/vmlinuz-* /boot/initramfs-*.img /boot/EFI/otter/iso/
 ```
+
+Two entries is correct: `otter.conf` starts the installed root, `otter-iso.conf`
+boots the ISO on p3 and is the reinstall's way in. Exactly one entry may name a
+`root=` device; the ISO entry names `img_loop=` instead.
 
 If the kernel or the initramfs is missing, the install was interrupted between
 building them and writing the entry. Boot the ISO and re-run that one phase:
@@ -274,7 +278,8 @@ initramfs types in its own keyboard layout, not the desktop's. Boot the ISO,
 mount the installed root at `/mnt`, and ask which of the three places disagrees:
 
 ```
-mount /dev/mapper/root /mnt          # the LUKS root, opened with cryptsetup
+cryptsetup open /dev/nvme0n1p2 otter   # the passphrase, then:
+mount /dev/mapper/otter /mnt
 OTTER_VERIFY_ROOT=/mnt otter-verify --check keymap
 ```
 
