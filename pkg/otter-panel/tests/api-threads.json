@@ -1,0 +1,12 @@
+{
+  "items": [
+    {"id": "t_working", "status": "working", "archived": false, "needsYou": false, "ask": null},
+    {"id": "t_waiting", "status": "waiting", "archived": false, "needsYou": true,
+     "ask": {"key": "ask_01", "kind": "conversation", "text": null, "causeKey": null}},
+    {"id": "t_idle_a", "status": "idle", "archived": false, "needsYou": false, "ask": null},
+    {"id": "t_idle_b", "status": "idle", "archived": false, "needsYou": true, "ask": null},
+    {"id": "t_failed", "status": "failed", "archived": false, "needsYou": false, "ask": null},
+    {"id": "t_archived", "status": "idle", "archived": true, "needsYou": false, "ask": null}
+  ],
+  "cursor": null
+}

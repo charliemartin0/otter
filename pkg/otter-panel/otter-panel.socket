@@ -1,0 +1,19 @@
+[Unit]
+Description=Otter panel: the collector's read-only unix socket
+Documentation=file:/usr/share/doc/otter-panel/README.md
+# The socket is the whole interface: local, read-only, no TCP port and so no
+# auth surface to get wrong. The collector writes the snapshot; this unit only
+# hands it to whoever connects.
+PartOf=otter-panel.service
+
+[Socket]
+ListenStream=/run/otter/panel.sock
+# Read-only data - hostnames, tailnet addresses, counts - on a local socket.
+# A world-readable socket is the point of "no auth surface"; nothing it serves
+# can change a node. See README.md, "Read-only, by decision".
+SocketMode=0666
+Accept=yes
+MaxConnections=32
+
+[Install]
+WantedBy=sockets.target

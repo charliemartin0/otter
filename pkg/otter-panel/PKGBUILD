@@ -1,0 +1,45 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-panel
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter panel: the read-only collector that merges every node contract, on a unix socket'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# bash and jq are the implementation; systemd owns the socket and the loop;
+# coreutils gives `timeout`, which is how a node earns "unreachable"; curl is
+# the one HTTP client (the sessions count, in phase 2), and it is given the API
+# key on stdin so the key is never in its argv.
+depends=('bash' 'jq' 'systemd' 'coreutils' 'curl')
+# tailscale is what the inventory is read from and what carries the transport to
+# each node; otter-status is the contract every node answers; otter-tailnet owns
+# the five tailnet states the header carries. All three are on the image and are
+# optional here so a build host does not have to install a daemon to build this.
+optdepends=('tailscale: the netmap the inventory is read from, and the transport to each node'
+            'otter-status: the contract each node answers'
+            'otter-tailnet: the five tailnet states the header carries')
+backup=('etc/otter/panel.conf')
+
+# No build step: one bash script, three units and a config file. The test run is
+# fixture-driven - a canned netmap, a fake transport, a cache directory - with no
+# tailnet, no network, no root and no systemd, so makepkg's check() runs it on
+# every build including scripts/build-repo.sh in CI.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-panel" "$pkgdir/usr/bin/otter-panel"
+    install -Dm0644 "$startdir/otter-panel.service" \
+        "$pkgdir/usr/lib/systemd/system/otter-panel.service"
+    install -Dm0644 "$startdir/otter-panel.socket" \
+        "$pkgdir/usr/lib/systemd/system/otter-panel.socket"
+    install -Dm0644 "$startdir/otter-panel@.service" \
+        "$pkgdir/usr/lib/systemd/system/otter-panel@.service"
+    install -Dm0644 "$startdir/panel.conf" "$pkgdir/etc/otter/panel.conf"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-panel/README.md"
+
+    bash -n "$pkgdir/usr/bin/otter-panel"
+}

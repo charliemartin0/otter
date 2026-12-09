@@ -1,0 +1,3 @@
+{"schema":2,"role":"server","hostname":"otter-2","os":{"pretty":"Otter 0.2","build":"0.2.0-1"},
+ "tailscale":null,"kit":null,"sessions":{"threads":3},"storage":null,
+ "uptime_seconds":5,"generated_at":"2026-12-09T00:00:00Z","unavailable":{}}

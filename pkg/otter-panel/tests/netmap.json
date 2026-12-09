@@ -1,0 +1,59 @@
+{
+  "Version": "1.80.0-t123",
+  "BackendState": "Running",
+  "Self": {
+    "ID": "nSelf1",
+    "HostName": "otter-1",
+    "DNSName": "otter-1.tailnet-abc.ts.net.",
+    "Online": true,
+    "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+    "Tags": ["tag:raft-server"],
+    "SSH_HostKeys": ["ssh-ed25519 AAAA"]
+  },
+  "Peer": {
+    "nServer2": {
+      "ID": "nServer2",
+      "HostName": "otter-2",
+      "DNSName": "otter-2.tailnet-abc.ts.net.",
+      "Online": true,
+      "TailscaleIPs": ["100.64.0.2"],
+      "Tags": ["tag:raft-server"],
+      "SSH_HostKeys": ["ssh-ed25519 AAAA"],
+      "LastSeen": "2026-12-08T23:20:00Z"
+    },
+    "nClient1": {
+      "ID": "nClient1",
+      "HostName": "raft-client",
+      "DNSName": "raft-client.tailnet-abc.ts.net.",
+      "Online": true,
+      "TailscaleIPs": ["100.64.0.5"],
+      "Tags": ["tag:raft-client"],
+      "SSH_HostKeys": ["ssh-ed25519 AAAA"]
+    },
+    "nClient2": {
+      "ID": "nClient2",
+      "HostName": "otter-client-b",
+      "DNSName": "otter-client-b.tailnet-abc.ts.net.",
+      "Online": false,
+      "TailscaleIPs": ["100.64.0.6"],
+      "Tags": ["tag:raft-client"],
+      "SSH_HostKeys": []
+    },
+    "nNas": {
+      "ID": "nNas",
+      "HostName": "nas",
+      "DNSName": "nas.tailnet-abc.ts.net.",
+      "Online": true,
+      "TailscaleIPs": ["100.64.0.7"],
+      "Tags": []
+    },
+    "nPhone": {
+      "ID": "nPhone",
+      "HostName": "phone",
+      "DNSName": "phone.tailnet-abc.ts.net.",
+      "Online": true,
+      "TailscaleIPs": ["100.64.0.8"],
+      "Tags": []
+    }
+  }
+}

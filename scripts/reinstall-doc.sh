@@ -286,6 +286,14 @@ erasing this disk and installing onto it again, so the page starts with what
 will be lost, then how to boot, what the installer asks, and what a finished
 machine looks like.
 
+> **Record (2026-12-09, merged as `abda732`):** this page and `otter-verify`
+> landed on green CI and the generated-page check, **not** on a walked
+> reinstall. Nobody has yet installed twice into a guest with this code, so the
+> acceptance item for this page is a real reinstall: an install over an existing
+> Otter, exactly one Otter entry on the ESP, the ISO partition intact, and
+> `otter-verify` green on the result. This paragraph is replaced when that proof
+> exists — it is not a caveat to live with.
+
 EOF
     contract
     cat <<'EOF'
