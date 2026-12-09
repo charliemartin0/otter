@@ -26,10 +26,16 @@ says so and exits `1` rather than inventing a policy.
 
 The switch is an event. `/usr/lib/udev/rules.d/60-otter-power.rules` runs
 `otter-power apply` on a `change` to a `Mains` or `USB` power supply, so a cable
-moved takes effect on the event rather than up to a poll later. The daemon
-itself never changes the profile on a battery event — its own introspection says
-`ActiveProfile` moves automatically only for a *hold* — so this rule is the
-whole of the automatic behaviour on an Otter machine.
+moved takes effect on the event rather than up to a poll later.
+
+The daemon never moves the **profile** on a battery event: its introspection says
+`ActiveProfile` changes automatically only for a *hold*. Its CPU driver does
+react to the cable *below* the profile — observed on the laptop this was written
+on, `energy_performance_preference` reads `balance_performance` on AC and
+`balance_power` on battery while `ActiveProfile` stays `balanced` — which is why
+`status` prints the EPP next to the profile instead of hiding it. So the profile
+is ours to move and the driver's own bias stays where it belongs, but "the daemon
+does nothing on battery" would be the wrong lesson to take from it.
 
 ## Overriding it
 
@@ -229,6 +235,21 @@ server never reads a battery, the per-boot override and its re-arming, the
 `auto off` escape hatch, the refusal when a fake `tlp` is present (and the
 package's own conflict list against the same names), the UI/console parity check
 including the disagreement case, and the unit/udev wiring.
+
+**The suite names its own driver, and never the host's.** That is a lesson with a
+date on it: the first machine this ran on for real had
+`power-profiles-daemon` installed, and three "no driver" cases that had hidden the
+stub behind `PATH` started asserting the host's live daemon instead — 126 passed,
+3 failed, on a machine where the package was fine. So `OTTER_POWER_PPDCTL` is
+always set, the absent-driver cases point it at a path that does not exist, the
+stub's version is `0.30-stub` so a host daemon cannot satisfy a test by accident,
+and one case asserts the stub is what answered.
+
+The last case runs the **opposite** way: where the host has a live daemon it reads
+it (read-only — `check()` must never change the profile of the machine that built
+the package) and asserts that `status` sees it and that the console and the D-Bus
+property agree; where there is none, as in CI, it prints a `SKIP` line and is
+counted as skipped rather than as a pass it did not observe.
 
 The real hardware path — a cable moved on a laptop, with the profile actually
 changing — is proven on Charlie's machine, not in this test.

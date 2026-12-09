@@ -47,7 +47,10 @@ rather than inventing one.
 The switch is an **event**: a udev rule on `power_supply` (`Mains` and `USB`
 adapters) runs `otter-power apply`, so pulling the cable changes the profile on
 the event, not up to a poll later. PPD does not move `ActiveProfile` on a battery
-event by itself, so this rule is the whole of the automatic behaviour.
+event by itself — only a *hold* does that — so the profile is this rule's to move.
+Its CPU driver does bias EPP below the profile (on a laptop, `balance_performance`
+on AC and `balance_power` on battery while the profile reads `balanced`), which is
+why `status` shows the EPP next to the profile rather than hiding it.
 
 ## Changing it
 

@@ -23,6 +23,7 @@ pkgdir=$here/..
 tmp=$(mktemp -d)
 pass=0
 fail=0
+skipped=0
 
 cleanup() { rm -rf -- "$tmp"; }
 trap cleanup EXIT
@@ -84,7 +85,7 @@ case ${1:-} in
       [[ -f $st/get_fails ]] && { echo "Failed to communicate with power-profiles-daemon: timeout" >&2; exit 1; }
       cat "$st/profile"
       ;;
-  version) printf 'client: 0.30\ndaemon: 0.30\n' ;;
+  version) printf 'client: 0.30-stub\ndaemon: 0.30-stub\n' ;;
   list)
       active=$(cat "$st/profile" 2>/dev/null)
       profiles=${STUB_PROFILES:-performance balanced power-saver}
@@ -125,10 +126,26 @@ chmod +x "$BIN/powerprofilesctl" "$BIN/busctl" "$BIN/logger"
 
 # --- the fake machine ------------------------------------------------------
 
+# Every path otter-power reads is named here, including the driver's command:
+# the suite decides what answers, never the build host. That is not tidiness -
+# PPD got installed on the first machine this ran on for real, and the three
+# no-driver tests below started asserting the *host's* daemon because they had
+# hidden the stub behind PATH instead of removing it.
 op() {
     PATH=$BIN:/usr/bin:/bin STUB_STATE=$STUB OTTER_POWER_SYSFS=$SYS \
         OTTER_POWER_ETC=$ETC OTTER_POWER_RUN=$RUN OTTER_POWER_CPUFREQ=$CPU \
-        OTTER_POWER_DRIVER_RECORD=$RECORD bash "$prog" "$@"
+        OTTER_POWER_DRIVER_RECORD=$RECORD OTTER_POWER_PPDCTL=$BIN/powerprofilesctl \
+        bash "$prog" "$@"
+}
+
+# A machine with no driver at all: the command is a path that does not exist,
+# so "not installed" is a fact about this test and not about whatever the build
+# host happens to have in /usr/bin.
+op_without_driver() {
+    PATH=$BIN:/usr/bin:/bin STUB_STATE=$STUB OTTER_POWER_SYSFS=$SYS \
+        OTTER_POWER_ETC=$ETC OTTER_POWER_RUN=$RUN OTTER_POWER_CPUFREQ=$CPU \
+        OTTER_POWER_DRIVER_RECORD=$RECORD \
+        OTTER_POWER_PPDCTL=$tmp/no-such-driver/powerprofilesctl bash "$prog" "$@"
 }
 
 write_host_conf() {
@@ -425,15 +442,20 @@ expect_eq 'drift: the exit field matches the code' 1 "$(printf '%s' "$out" | jq 
 
 reset_machine
 add_ac 1
-out=$(PATH=/usr/bin:/bin STUB_STATE=$STUB OTTER_POWER_SYSFS=$SYS OTTER_POWER_ETC=$ETC \
-    OTTER_POWER_RUN=$RUN OTTER_POWER_CPUFREQ=$CPU OTTER_POWER_DRIVER_RECORD=$RECORD \
-    bash "$prog" status 2>&1)
+out=$(op_without_driver status 2>&1)
 expect_eq 'no driver: status is broken' 2 "$?"
 expect_in 'no driver: names the missing package' 'power-profiles-daemon is not installed' "$out"
-out=$(PATH=/usr/bin:/bin STUB_STATE=$STUB OTTER_POWER_SYSFS=$SYS OTTER_POWER_ETC=$ETC \
-    OTTER_POWER_RUN=$RUN OTTER_POWER_CPUFREQ=$CPU OTTER_POWER_DRIVER_RECORD=$RECORD \
-    bash "$prog" set balanced 2>&1)
+out=$(op_without_driver set balanced 2>&1)
 expect_eq 'no driver: set refuses' 2 "$?"
+
+# The other half of the same lesson: with a driver answering, the suite must
+# still be talking to the stub. The stub's version is its own, so a host daemon
+# cannot satisfy this by accident.
+reset_machine
+add_ac 1
+out=$(op status --json 2>&1)
+expect_eq 'the suite talks to its own stub, not a host driver' 0.30-stub \
+    "$(printf '%s' "$out" | jq -r '.driver_version')"
 
 # Installed but not answering is a different sentence, and also broken.
 reset_machine
@@ -471,6 +493,45 @@ done
 # `reason` is the point of the object: a verifier that gets a blank one learns
 # nothing about a machine that is not doing what its role asks.
 expect_eq 'json: the reason is never empty' false "$(printf '%s' "$out" | jq -r '.reason == ""')"
+
+# --- with a live driver, where there is one --------------------------------
+#
+# Everything above stubs the driver, which is what makes it a test at all. This
+# case is the opposite and exists because of a real failure: the first machine
+# this suite ran on had power-profiles-daemon installed, and three tests that
+# had hidden the stub behind PATH were asserting the host's daemon instead of
+# the fake one. So the suite names its own driver everywhere else, and here it
+# deliberately reads the machine's.
+#
+# It is read-only - no `set`, no `apply` - because check() must never change the
+# profile of the host that built the package. Where there is no daemon (CI) it
+# skips and says so rather than counting a pass it did not observe.
+live=
+if command -v powerprofilesctl >/dev/null 2>&1; then
+    live=$(powerprofilesctl get 2>/dev/null || true)
+fi
+if [[ -z $live ]]; then
+    skipped=$((skipped + 1))
+    printf 'SKIP live driver: no power-profiles-daemon answering on this host (CI): the stubs above are the test here\n'
+else
+    reset_machine
+    add_ac 1
+    add_battery 70 Charging
+    out=$(PATH=/usr/bin:/bin STUB_STATE=$STUB OTTER_POWER_SYSFS=$SYS OTTER_POWER_ETC=$ETC \
+        OTTER_POWER_RUN=$RUN OTTER_POWER_CPUFREQ=$CPU OTTER_POWER_DRIVER_RECORD=$RECORD \
+        bash "$prog" status --json 2>/dev/null)
+    expect_eq 'live driver: it is the one in charge' power-profiles-daemon \
+        "$(printf '%s' "$out" | jq -r '.driver')"
+    expect_eq 'live driver: a real version is read' true \
+        "$(printf '%s' "$out" | jq -r '.driver_version != null')"
+    expect_eq 'live driver: a real active profile is read' true \
+        "$(printf '%s' "$out" | jq -r '.profile != null')"
+    expect_eq 'live driver: the console and the applet read the same value' \
+        "$(printf '%s' "$out" | jq -r '.profile')" \
+        "$(printf '%s' "$out" | jq -r '.dbus_profile')"
+    expect_eq 'live driver: it offers balanced' true \
+        "$(printf '%s' "$out" | jq -r '(.available | index("balanced")) != null')"
+fi
 
 # --- the wiring that makes the cable an event ------------------------------
 
@@ -550,4 +611,8 @@ if ((fail)); then
     printf 'failed: %s\n' "$FAILED"
     exit 1
 fi
-printf 'otter-power: %d checks passed\n' "$pass"
+if ((skipped)); then
+    printf 'otter-power: %d checks passed, %d skipped\n' "$pass" "$skipped"
+else
+    printf 'otter-power: %d checks passed\n' "$pass"
+fi
