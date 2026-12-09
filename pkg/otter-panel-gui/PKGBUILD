@@ -1,0 +1,78 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+#
+# The panel's window. The source is a tag of charliemartin0/otter-desktop, not
+# an in-tree crate. The ISO does not install it: scripts/build-repo.sh skips
+# this package by name, so a Rune release build is not paid on every ISO run.
+# Do not add otter-panel-gui to profiles/otter/packages.x86_64.
+#
+# The Rune revision is not written here. otter-desktop copies the distro's
+# rune-pin.toml and builds from that git revision with --locked. cargo vendor
+# cannot build this Rune revision.
+
+pkgname=otter-panel-gui
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter panel: the read-only tailnet and session view'
+arch=('x86_64')
+url='https://github.com/charliemartin0/otter-desktop'
+license=('GPL-3.0-only')
+# The binary links only libc, libm and libgcc_s: the GPU stack reaches it
+# through wgpu's run-time loading (Vulkan or GL), fonts through fontconfig and
+# keyboard state through libxkbcommon. Wayland or X11 comes through winit.
+depends=('gcc-libs' 'fontconfig' 'libxkbcommon' 'vulkan-icd-loader')
+makedepends=('cargo' 'rust' 'git')
+optdepends=('otter-panel: the collector this window reads (/run/otter/panel.sock)')
+
+# panel-0.1.0 is the tag. _commit is the pin: prepare() refuses a tag that
+# has moved. A sha is the source of truth; the tag is the name makepkg fetches.
+_tag=panel-0.1.0
+_commit=98db6641813418925fa4cba0e6cdac2a705e5907
+
+source=("git+https://github.com/charliemartin0/otter-desktop.git#tag=${_tag}")
+sha256sums=('SKIP')
+
+_need_cargo() {
+    command -v cargo >/dev/null || export PATH="${HOME}/.cargo/bin:${PATH}"
+    command -v cargo >/dev/null || {
+        printf 'otter-panel-gui: cargo is not installed (pacman -S rust)\n' >&2
+        exit 1
+    }
+}
+
+prepare() {
+    cd otter-desktop
+    local head
+    head=$(git rev-parse HEAD)
+    if [[ $head != "$_commit" ]]; then
+        printf 'otter-panel-gui: tag %s is %s, this package pins %s\n' \
+            "$_tag" "$head" "$_commit" >&2
+        exit 1
+    fi
+    scripts/check-rune-pin.sh
+}
+
+build() {
+    cd otter-desktop
+    _need_cargo
+    export CARGO_TARGET_DIR="$srcdir/target"
+    export RUSTFLAGS="${RUSTFLAGS:-} -C strip=debuginfo"
+    cargo build --release --locked -p otter-panel-gui
+}
+
+check() {
+    cd otter-desktop
+    _need_cargo
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --release --locked -p otter-panel-gui
+}
+
+package() {
+    cd otter-desktop
+    install -Dm0755 "$srcdir/target/release/otter-panel-gui" \
+        "$pkgdir/usr/bin/otter-panel-gui"
+    install -Dm0644 apps/panel/otter-panel-gui.desktop \
+        "$pkgdir/usr/share/applications/otter-panel-gui.desktop"
+    install -Dm0644 apps/panel/README.md \
+        "$pkgdir/usr/share/doc/otter-panel-gui/README.md"
+    install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/otter-panel-gui/LICENSE"
+}

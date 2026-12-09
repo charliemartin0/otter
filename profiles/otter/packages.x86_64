@@ -78,6 +78,9 @@ podman
 # first-boot wizard and the control panel all read these five states rather
 # than parsing `tailscale status` themselves (otter#120).
 otter-tailnet
+# otter-panel-gui is not in this set. Its source is a pinned tag of
+# charliemartin0/otter-desktop, and scripts/build-repo.sh skips the package
+# so a Rune release build is not paid on every ISO run. Do not add it here.
 
 less
 nano
