@@ -10,6 +10,14 @@
 
 RUN_DIR=/run/otter
 TARGET=/mnt
+
+# The keyboard layout, in the one place the installer reads it. It goes to the
+# console (vconsole.conf), the desktop (/etc/xdg/kxkbrc) and the initramfs (the
+# mkinitcpio keymap hook), because an encrypted root's passphrase is typed in
+# the initramfs layout before any of the others exist. A question that changes
+# it sets this variable; nothing writes a layout of its own (AGEN-48 owns the
+# GUI screen, otter#121 owns the encrypted boot path).
+KEYBOARD_LAYOUT=${OTTER_KEYBOARD_LAYOUT:-us}
 SHARE=/usr/share/otter/installer
 
 REPLY=

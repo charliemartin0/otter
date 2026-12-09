@@ -98,6 +98,39 @@ phase_mark_done() {
     state_save || warn "cannot record phase '$1' on the target disk: a resume would redo it"
 }
 
+# The answers a previous install recorded, in the order the questions ask them.
+# Shown before a reinstall takes them, not after.
+describe_recorded_plan() {
+    printf 'role: %s\n' "${ROLE:-not recorded}"
+    printf 'host name: %s\n' "${HOSTNAME:-not recorded}"
+    printf 'admin: %s\n' "${ADMIN_USER:-not recorded}"
+    if [[ ${TARGET_MODE:-disk} == disk ]]; then
+        printf 'target: %s (the whole disk)\n' "${DISK:-not recorded}"
+    else
+        printf 'target: %s (one partition, beside what is on %s)\n' "${ROOT_PART:-not recorded}" "${DISK:-the disk}"
+    fi
+}
+
+# confirm_recorded_plan -> 0 when the record is taken as this run's answers.
+#
+# A reinstall offers the previous answers and waits; it never takes them on its
+# own. The layout may be the same machine, but the keyboard layout, the host
+# name or the target may not be, and "it did what I told it last time" is not a
+# promise a person can check from the console. --auto has nobody to ask, so it
+# keeps the record; that is the only path that does.
+confirm_recorded_plan() {
+    ((AUTO)) && return 0
+    step "Reinstall"
+    say "  This target already carries an otter install. Its recorded answers are:"
+    describe_recorded_plan | sed 's/^/    /'
+    say ""
+    if ask_yn "Install again with these answers?" y; then
+        return 0
+    fi
+    say "  The questions follow; the record above is discarded."
+    return 1
+}
+
 # Written whole rather than appended: a phase list that is rewritten from the
 # in-memory array cannot accumulate duplicates when a phase runs twice.
 state_save() {

@@ -1,0 +1,34 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-verify
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter verify: the claims an install makes, checked on the machine it made them on'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# bash reads the machine; findmnt and lsblk answer "what holds / and /boot";
+# jq reads `tailscale status --json`; pacman answers "is the role's package
+# installed"; systemd answers the kit's state and the serial getty.
+depends=('bash' 'jq' 'pacman' 'systemd' 'util-linux')
+optdepends=('tailscale: the tailnet check'
+            'cryptsetup: read the LUKS header for the LUKS2 check (as root)'
+            'mkinitcpio: read the initramfs for the keymap check'
+            'podman: the kit image check on a server (as root)'
+            'otter-first-boot: otter-pair, for the pairing check on a server'
+            'otter-power: the power profile check, once #124 lands')
+
+# The tests build fixture machines (a LUKS2 client, a server with a kit, the
+# client as it is today) under a temporary root and answer the commands through
+# stubs: no root, no disk, no tailnet, no network. makepkg runs them through
+# check() on every build, including scripts/build-repo.sh in CI.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-verify" "$pkgdir/usr/bin/otter-verify"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-verify/README.md"
+    bash -n "$pkgdir/usr/bin/otter-verify"
+}
