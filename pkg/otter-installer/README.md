@@ -359,6 +359,105 @@ is a candidate server.
 No host name, address or tailnet name is compiled into the installer beyond the
 host name its role default offers.
 
+## A front end over the same phases
+
+The graphical installer (Rune, `pkg/otter-installer-gui`) is a front end, not a
+second installer: it asks the questions, then runs this program with the answers
+as flags. Two interfaces exist so it never has to decide anything itself.
+
+**`--describe`** prints this machine as one JSON document and exits. It reads
+block devices and writes nothing; it needs no console (a front end asks before a
+person has answered anything), no root beyond what reading the disks takes, and
+none of the live ISO's install tools - `sgdisk`, `pacstrap`, `arch-chroot`,
+`genfstab` - so it answers on an installed machine or a CI runner as well as on
+the ISO. `--json` is accepted beside it for the family's habit
+(`otter-status --json`); the document is JSON either way, and `--json` without
+`--describe` is refused rather than ignored.
+
+```
+{
+  "schema": 1,
+  "firmware": "uefi",                     # the mode the install would use
+  "bootloader": "systemd-boot",            # what that mode installs: "grub" on legacy BIOS
+  "live_medium": "/dev/sdb" | null,        # the medium we booted from, if visible
+  "disks": [                               # exactly list_target_disks
+    {"dev": "/dev/vda", "size": "30G", "model": "QEMU HARDDISK" | null,
+     "free": "20G", "free_bytes": 21474836480,
+     "medium": false,                      # this disk carries the live session
+     "refusal": null,                      # target_problem's sentence, or null
+     "takeover": {                         # the --keep-esp shape on this disk
+       "available": true,                  # takeover_refusal says nothing
+       "keeps": "/dev/vda1",               # partition 1, the ESP
+       "deletes": ["/dev/vda2", "/dev/vda3"],
+       "sentence": "…is kept and never formatted…",   # takeover_sentence
+       "refusal": null},
+     "partitions": [                       # in table order
+       {"dev": "/dev/vda1", "size": "1G", "fstype": "vfat", "label": "OTTER_ESP",
+        "mountpoint": "", "parttype": "c12a7328-…", "is_esp": true,
+        "refusal": null}]}],
+  "esp_candidates": [                      # exactly esp_candidates, with
+    {"dev": "/dev/vda1", "size": "1G", "fstype": "vfat", "label": "",        # esp_problem
+     "mountpoint": "", "refusal": null, "room_refusal": null}],              # and esp_room_problem
+  "otter_roots": ["/dev/vda2"],            # partitions labelled otter-root
+  "encryption": {
+    "supported": true,                     # UEFI, and cryptsetup is in this image
+    "refusal": null,                       # encryption_refusal's sentence, or null
+    "defaults": {"server": false, "client": true}}   # encryption_default_for_role
+}
+```
+
+`bootloader` is the loader that firmware mode installs - `systemd-boot` on UEFI,
+`grub` on a legacy BIOS - so a window names the boot chain instead of asking
+about it, and `--describe` on a machine that booted the ISO through CSM says
+`grub` while the same machine in UEFI mode says `systemd-boot`.
+
+`takeover` is the confirm screen's paragraph before a disk is erased, and it is
+the installer's own: `available` is `takeover_refusal`'s verdict (UEFI, partition
+1 is an ESP, something else to replace), `keeps`/`deletes` name the partitions
+by the evidence in this same document, and `sentence` is `takeover_sentence`'s
+paragraph, which `show_plan` spells out as rows on the console. A window renders
+that sentence — it never assembles its own list of what goes — and does not start
+an install whose takeover this disk cannot take. The checks that need `sgdisk`,
+the live medium and a room measurement stay in `keeping_esp_problem`, which runs
+before the first write.
+
+`encryption` is the question a window may not ask twice: `supported` is whether
+this install can put its root in a LUKS2 container at all, `refusal` is the
+sentence the console dies with when it cannot (a BIOS boot, or a live image
+without cryptsetup), and `defaults` is `encryption_default_for_role`'s answer
+for each role: the default Enter accepts at the console's own encryption
+question. A window greys the question out with the console's words and
+pre-selects the console's answer, which is why both come from `lib/crypt.sh`
+(`encryption_refusal`, `encryption_default_for_role`) rather than from the front
+end.
+
+The guarantee that matters: **every refusal in this document is the sentence
+the installer would print**, not a re-wording. A front end that paraphrases a
+refusal is a front end that lies about somebody's disk, so `tests/run.sh` asserts
+equality against the function itself - `target_problem`, `esp_problem`,
+`esp_room_problem`, `boot_loader`, `takeover_refusal`, `takeover_sentence`,
+`encryption_refusal`, `encryption_default_for_role`. The document is additive: a consumer may
+ignore keys it does not know, and `schema` moves only when an existing key
+changes meaning.
+
+**`--progress-fd N`** writes one JSON line per phase event to file descriptor N
+while the install runs, so a front end can follow what it started:
+
+```
+{"event":"phase","phase":"partition","state":"start","index":1,"count":6,"seconds":0,"exit":0}
+{"event":"phase","phase":"partition","state":"finished","index":1,"count":6,"seconds":12,"exit":0}
+{"event":"failed","phase":"configure","state":"failed","index":5,"count":6,"seconds":0,"exit":19}
+```
+
+A `finished` line's `seconds` is that phase's own duration; a `failed` line
+carries the failing phase and the process's exit status. Without the flag this is
+a no-op and the console output is exactly what it was. A caller that closes the
+descriptor does not disturb the install: a failed write is ignored.
+
+Both are shape-neutral, which is why they landed before the window: a Calamares
+module or a GTK app would consume the same two interfaces, and neither of them
+can drift from the phase machine, because neither of them is one.
+
 ## Tests
 
 `tests/run.sh` covers what can be wrong before a disk is touched: the

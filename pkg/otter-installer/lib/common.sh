@@ -116,3 +116,24 @@ validate_username() {
     [[ $name != root && $name != otter-agent ]]
     ! getent passwd "$name" >/dev/null 2>&1
 }
+
+# ---------------------------------------------------------------------------
+# A front end's progress.
+#
+# The graphical installer (and any harness that wants to watch one) passes
+# --progress-fd N and reads one JSON object per line: which phase started or
+# finished, which of how many it is, and how long the last one took. It is a
+# pipe to the caller, never a file and never a log: nothing secret can reach it
+# and a caller that is not there cannot block the install (a failed write on a
+# closed fd is ignored, and the console output is unaffected).
+#
+# Without --progress-fd this is a no-op, so the console path keeps exactly the
+# output it always had.
+progress_emit() {
+    local event=$1 phase=${2:-} state=${3:-} index=${4:-0} count=${5:-0} seconds=${6:-0} rc=${7:-0}
+    [[ -n ${PROGRESS_FD:-} ]] || return 0
+    printf '{"event":"%s","phase":"%s","state":"%s","index":%s,"count":%s,"seconds":%s,"exit":%s}\n' \
+        "$event" "$phase" "$state" "$index" "$count" "$seconds" "$rc" \
+        >&"$PROGRESS_FD" 2>/dev/null || true
+    return 0
+}

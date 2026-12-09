@@ -48,6 +48,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 . "$libdir/network.sh"
 # shellcheck source=/dev/null
 . "$libdir/power.sh"
+# shellcheck source=/dev/null
+. "$libdir/describe.sh"
 
 LOCK=$RUN_DIR/installer.lock
 PIDFILE=$RUN_DIR/installer.pid
@@ -55,6 +57,9 @@ PHASE_FILE=$RUN_DIR/installer.phase
 
 TAKEOVER=0
 AUTO=0
+DESCRIBE=0
+JSON=0
+PROGRESS_FD=
 RESUME=0
 FORCE=0
 NO_REBOOT=0
@@ -102,6 +107,18 @@ bootloader) and ends on a screen that says what the machine does next.
   --auto              install without a console, taking the same defaults on
                       the same code path (the first disk, role server, host
                       name otter). Combine with --disk/--role/--hostname.
+  --describe [--json] print this machine as one JSON document - disks, their
+                      partitions, the firmware mode and the loader it installs,
+                      every refusal the installer would make, the ESP candidates
+                      and the otter roots on the machine - and exit. It reads,
+                      never writes, and needs no console: a graphical front end
+                      renders this instead of asking. --json is accepted beside
+                      it as part of the family's habit (otter-status --json); the
+                      document is JSON either way.
+  --progress-fd N     write one JSON line per phase start, finish and failure
+                      to file descriptor N, so a front end can follow an
+                      install it started. Without it the console output is
+                      exactly what it was.
   --resume            continue an interrupted install found on a disk instead
                       of wiping it. Re-running the ISO against the same disk
                       does this by itself; a finished install is reported, not
@@ -188,6 +205,18 @@ require_tools() {
         command -v "$tool" >/dev/null 2>&1 ||
             warn "$tool is missing from the live environment: its install step will fail"
     done
+}
+
+# --describe reads block devices and prints JSON: it needs the commands that read
+# devices, not the ones that install a system, so it works on a machine that is
+# not the live ISO - a window on an installed box, a harness, CI.
+require_describe_tools() {
+    local tool missing=()
+    for tool in blkid lsblk findmnt jq; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    ((${#missing[@]} == 0)) ||
+        die "cannot describe this machine: ${missing[*]} is not installed"
 }
 
 acquire_lock() {
@@ -277,6 +306,14 @@ on_exit() {
     if (( rc != 0 )) && [[ -n $CURRENT_PHASE ]] && mountpoint -q "$TARGET"; then
         FAILED_PHASE=$CURRENT_PHASE
         state_save 2>/dev/null || true
+    fi
+
+    # A front end hears a failure the way a person does: the phase named and
+    # the exit status, before the process disappears.
+    if (( rc != 0 )); then
+        progress_emit failed "${CURRENT_PHASE:-}" failed \
+            "$(phase_index "${CURRENT_PHASE:-}" 2>/dev/null || printf 0)" \
+            "${#PHASES[@]}" 0 "$rc"
     fi
 
     # Only the instance that owns the lock clears the lock's bookkeeping: a
@@ -620,11 +657,7 @@ choose_encryption() {
 
     if [[ $FW != uefi ]]; then
         if [[ $ENCRYPT_ARG == yes ]]; then
-            die "an encrypted root needs a UEFI install: this console booted in BIOS/legacy mode,
-    where /boot is inside the root filesystem and the boot loader would have to
-    decrypt the LUKS2 container before it could read its own menu - a path this
-    installer has not proven. Reboot the ISO in UEFI mode, or install without
-    --encrypt. Nothing was changed."
+            die "$(encryption_refusal "$FW")"
         fi
         ENCRYPT=0
         return 0
@@ -939,12 +972,13 @@ phase_bootloader() {
     ((KEEP_ESP)) && clean_esp_for_takeover "$TARGET/boot"
     install_kernel
     assert_initramfs_keymap
-    if [[ $FW == uefi ]]; then
-        install_boot_uefi "$uuid" "$DISK"
-        install_iso_boot_entry
-    else
-        install_boot_bios "$uuid" "$DISK"
-    fi
+    case $(boot_loader_for "$FW") in
+        systemd-boot)
+            install_boot_uefi "$uuid" "$DISK"
+            install_iso_boot_entry
+            ;;
+        grub) install_boot_bios "$uuid" "$DISK" ;;
+    esac
     assert_boot "$FW"
 }
 
@@ -985,12 +1019,14 @@ run_phases() {
         idx=$(phase_index "$phase")
         set_phase "$phase"
         step "[$idx/${#PHASES[@]}] $phase - $(phase_title "$phase")"
+        progress_emit phase "$phase" start "$idx" "${#PHASES[@]}" 0
         start=$(date +%s)
         run_phase "$phase"
         secs=$(($(date +%s) - start))
         PHASE_SECONDS[$phase]=$secs
         phase_mark_done "$phase"
         CURRENT_PHASE=
+        progress_emit phase "$phase" finished "$idx" "${#PHASES[@]}" "$secs"
         info "phase $phase finished in $(human_seconds "$secs")"
     done
 }
@@ -1196,6 +1232,13 @@ parse_args() {
     while (($#)); do
         case $1 in
             --auto) AUTO=1 ;;
+            --describe) DESCRIBE=1 ;;
+            --json) JSON=1 ;;
+            --progress-fd)
+                shift
+                PROGRESS_FD=${1:-}
+                [[ $PROGRESS_FD =~ ^[0-9]+$ ]] || die "--progress-fd needs a file descriptor number (3)"
+                ;;
             --resume) RESUME=1 ;;
             --force) FORCE=1 ;;
             --no-reboot) NO_REBOOT=1 ;;
@@ -1263,8 +1306,27 @@ parse_args() {
     done
 }
 
+# --json is a modifier, not a mode: it means nothing to an install, so saying it
+# without --describe is a caller's mistake worth naming rather than ignoring.
+check_args() {
+    if ((JSON)) && (( ! DESCRIBE )); then
+        die "--json is only meaningful with --describe: the document is the JSON"
+    fi
+}
+
 main() {
     parse_args "$@"
+    check_args
+
+    # --describe is the one mode that needs neither a console nor root: a front
+    # end asks what the machine is before a person has answered anything. It
+    # only reads block devices, so a caller without permission gets the refusal
+    # strings ("cannot be read") rather than a crash.
+    if ((DESCRIBE)); then
+        require_describe_tools
+        describe_json
+        return 0
+    fi
 
     if (( ! AUTO )) && [[ ! -t 0 ]]; then
         die "no console is attached, so there is nobody to answer the questions.

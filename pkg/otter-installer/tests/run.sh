@@ -30,6 +30,8 @@ trap cleanup EXIT
 . "$lib/crypt.sh"
 # shellcheck source=/dev/null
 . "$lib/firmware.sh"
+# shellcheck source=/dev/null
+. "$lib/describe.sh"
 
 # The installer reads its package lists from /usr/share/otter/installer on an
 # ISO; the tests read the same files from the source tree.
@@ -93,6 +95,14 @@ expect_eq "firmware: no EFI evidence is BIOS" bios "$(firmware_mode_for no)"
 
 ( firmware_mode_for maybe ) >/dev/null 2>&1
 expect_rc "firmware: an unknown evidence value is refused" 1 $?
+
+# The loader is a fact a front end renders, so it is derived from the same
+# firmware mode the bootloader phase forks on, never assumed by the screen.
+expect_eq "firmware: a UEFI install writes systemd-boot" systemd-boot "$(boot_loader_for uefi)"
+expect_eq "firmware: a legacy BIOS install writes GRUB" grub "$(boot_loader_for bios)"
+
+( boot_loader_for maybe ) >/dev/null 2>&1
+expect_rc "firmware: an unknown mode has no loader" 1 $?
 
 expect_in "firmware: the UEFI summary names systemd-boot" "systemd-boot" "$(firmware_summary uefi)"
 expect_in "firmware: the BIOS summary names GRUB" "GRUB" "$(firmware_summary bios)"
@@ -1219,6 +1229,15 @@ unset -f umount mount mkfs.ext4 luks_ask_passphrase luks_read_new_passphrase \
     luks_open luks_close luks_forget_passphrase luks_format read_root_partuuid \
     is_otter_luks has_root_filesystem
 
+# `unset -f` on a stub removes crypt.sh's own function with it, and the tests
+# below ask target_problem for a refusal, which reads is_otter_luks. Put the
+# real definitions back, keeping the state the encryption tests left behind.
+crypt_state=$(declare -p CRYPT_NAME CRYPT_LABEL ENCRYPT CRYPT_OPEN ROOT_PARTUUID \
+    LUKS_PASSPHRASE_FILE MIN_PASSPHRASE_LENGTH)
+. "$lib/crypt.sh"
+eval "$crypt_state"
+unset crypt_state
+
 
 # --- taking over a disk, keeping its ESP ------------------------------------
 # The migration shape: p1 survives, everything else becomes one root plus an ISO
@@ -1436,6 +1455,197 @@ else
     fail=$((fail + 1))
     printf 'FAIL takeover: the lock was not released after SIGKILL\n'
 fi
+
+# --- the front end's view: --describe and --progress-fd --------------------
+#
+# A window must show exactly what the console would decide, so these pin the
+# serialiser to the rules rather than to a copy of them: every refusal in the
+# document is target_problem's own sentence, the ESP list is esp_candidates',
+# and the JSON stays parseable. A front end that paraphrases a refusal is a
+# front end that lies about somebody's disk, which is why the assertion is an
+# equality against the function, not a substring against a wording someone
+# "tidied up".
+
+MACHINE[/dev/vda]=$(disk_line vda 1T)
+MACHINE[/dev/vda1]=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)
+MACHINE[/dev/vda2]=$(part_line vda2 900G crypto_LUKS '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 2)
+MACHINE[/dev/vda3]=$(part_line vda3 40G ext4 otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)
+MACHINE[/dev/vda4]=$(part_line vda4 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 4)
+BYTES[/dev/vda2]=$((900 * 1024 * 1024 * 1024))
+BYTES[/dev/vda3]=$((40 * 1024 * 1024 * 1024))
+LSBLK_OUT=$(printf '%s\n' \
+    "$(disk_line vda 1T)" \
+    "$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)" \
+    "$(part_line vda2 900G crypto_LUKS '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 2)" \
+    "$(part_line vda3 40G ext4 otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 3)" \
+    "$(part_line vda4 12G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 4)")
+DISK_FREE=500G
+disk_free_bytes() { printf '%s' $((500 * 1024 * 1024 * 1024)); }
+
+# A command's interface is tested by running the real command (CREW: a stub that
+# accepts anything proves nothing), so build the installed layout the package
+# ships - bin/ plus lib/otter-installer/ - and run the plan's invocation in it.
+# This also pins that --describe needs no console, no root and none of the
+# install tools: it reads devices and prints, so it must work on a machine that
+# is not the live ISO.
+inst=$tmp/inst
+install -d "$inst/bin" "$inst/lib/otter-installer"
+install -m 0755 "$here/../otter-installer" "$inst/bin/otter-installer"
+install -m 0644 "$lib"/*.sh "$inst/lib/otter-installer/"
+
+"$inst/bin/otter-installer" --describe --json >"$tmp/describe.json" 2>"$tmp/describe.err"
+expect_rc "describe: the plan's invocation, --describe --json, exits 0" 0 $?
+expect_eq "describe: the real command prints the document" "1" \
+    "$(jq -r '.schema' "$tmp/describe.json" 2>/dev/null)"
+expect_eq "describe: and it names the loader the install would write" "$(boot_loader)" \
+    "$(jq -r '.bootloader' "$tmp/describe.json" 2>/dev/null)"
+
+"$inst/bin/otter-installer" --json >/dev/null 2>"$tmp/json.err"
+expect_rc "describe: --json on its own is refused, not ignored" 1 $?
+expect_in "describe: and the refusal says why" "--json is only meaningful with --describe" \
+    "$(cat "$tmp/json.err")"
+
+# The disk list is stubbed explicitly here: the document must be a function of
+# list_target_disks, not of the machine this suite happens to run on.
+list_target_disks() { printf '/dev/vda|1T|QEMU HARDDISK|500G|medium=no\n'; }
+json=$(describe_json)
+expect_eq "describe: a known model is carried as itself" "QEMU HARDDISK" \
+    "$(jq -r '.disks[0].model' <<<"$json")"
+expect_eq "describe: a disk that is not the medium says so" "false" \
+    "$(jq -r '.disks[0].medium' <<<"$json")"
+# The console table prints "?" when lsblk knows no model, and a JSON document must
+# not: a window that prints a question mark where a model belongs is a window
+# showing a table's placeholder.
+list_target_disks() { printf '/dev/vda|1T||500G|medium=no\n'; }
+json_nomodel=$(describe_json)
+list_target_disks() { printf '/dev/vda|1T|QEMU HARDDISK|500G|medium=no\n'; }
+expect_eq "describe: an unknown model is null, not the table's placeholder" "null" \
+    "$(jq -r '.disks[0].model' <<<"$json_nomodel")"
+
+expect_eq "describe: the document parses" "ok" "$(jq -e . >/dev/null 2>&1 <<<"$json" && printf ok)"
+expect_eq "describe: it names its schema" "1" "$(jq -r '.schema' <<<"$json")"
+expect_eq "describe: the firmware mode the install would use" "uefi" "$(jq -r '.firmware' <<<"$json")"
+expect_eq "describe: the loader the install would write is boot_loader" \
+    "$(boot_loader)" "$(jq -r '.bootloader' <<<"$json")"
+expect_eq "describe: one whole disk" "1" "$(jq -r '.disks | length' <<<"$json")"
+expect_eq "describe: an untouched disk carries no refusal" "null" "$(jq -r '.disks[0].refusal' <<<"$json")"
+expect_eq "describe: the disk's free space in bytes" "536870912000" "$(jq -r '.disks[0].free_bytes' <<<"$json")"
+expect_eq "describe: four partitions" "4" "$(jq -r '.disks[0].partitions | length' <<<"$json")"
+expect_eq "describe: a partition's refusal is target_problem's sentence" \
+    "$(target_problem /dev/vda2 2>&1)" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda2") | .refusal' <<<"$json")"
+expect_in "describe: and it is the LUKS refusal" "LUKS" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda2") | .refusal' <<<"$json")"
+expect_eq "describe: the ESP is marked as one" "true" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda1") | .is_esp' <<<"$json")"
+expect_eq "describe: an installable partition carries no refusal" "null" \
+    "$(jq -r '.disks[0].partitions[] | select(.dev == "/dev/vda3") | .refusal' <<<"$json")"
+expect_eq "describe: the machine's otter roots are named" "/dev/vda3" \
+    "$(jq -r '.otter_roots | join(",")' <<<"$json")"
+expect_eq "describe: the ESP candidates are esp_candidates'" "/dev/vda1" \
+    "$(jq -r '.esp_candidates[0].dev' <<<"$json")"
+expect_eq "describe: and carry no refusal of their own" "null" \
+    "$(jq -r '.esp_candidates[0].refusal' <<<"$json")"
+# A --keep-esp install is a takeover, and the confirm screen a person reads
+# before a disk is erased may only quote it: the sentence and the kept/deleted
+# partitions come from lib/target.sh, which is also what the console refuses on.
+expect_eq "describe: a takeover is available on this disk" "true" \
+    "$(jq -r '.disks[0].takeover.available' <<<"$json")"
+expect_eq "describe: and it keeps partition 1, the ESP" "/dev/vda1" \
+    "$(jq -r '.disks[0].takeover.keeps' <<<"$json")"
+expect_eq "describe: and names every partition it deletes" "/dev/vda2 /dev/vda3 /dev/vda4" \
+    "$(jq -r '.disks[0].takeover.deletes | join(" ")' <<<"$json")"
+expect_eq "describe: the confirm sentence is takeover_sentence's own" \
+    "$(takeover_sentence /dev/vda)" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json")"
+expect_eq "describe: the sentence opens with the partition it keeps" "true" \
+    "$(jq -r '.disks[0].takeover.sentence | startswith("/dev/vda1 (")' <<<"$json")"
+expect_in "describe: and says it is never formatted" "is kept and never formatted" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json")"
+expect_in "describe: and what replaces the disk" "systemd-boot with exactly one Otter entry" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json")"
+expect_eq "describe: an available takeover carries no refusal" "null" \
+    "$(jq -r '.disks[0].takeover.refusal' <<<"$json")"
+
+# The same disk with partition 1 not an ESP: the console would refuse
+# --keep-esp there, so the document has to as well, and with the same sentence.
+MACHINE[/dev/vda1]=$(part_line vda1 512M ext4 junk 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 1)
+json_noesp=$(describe_json)
+refusal_noesp=$(takeover_refusal /dev/vda)
+MACHINE[/dev/vda1]=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)
+expect_eq "describe: a disk whose partition 1 is not an ESP has no takeover" "false" \
+    "$(jq -r '.disks[0].takeover.available' <<<"$json_noesp")"
+expect_eq "describe: and carries the installer's refusal instead of a sentence" \
+    "$refusal_noesp" \
+    "$(jq -r '.disks[0].takeover.refusal' <<<"$json_noesp")"
+expect_eq "describe: with no sentence to quote" "null" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json_noesp")"
+
+# The encryption question is a capability plus the two role defaults, and neither
+# is a second copy of a rule: the refusal is encryption_refusal's sentence (the
+# one choose_encryption and prepare_encrypted_root die with) and the defaults
+# are encryption_default_for_role's. A stub cryptsetup on PATH keeps the answer
+# off this machine's package list.
+encbin=$tmp/encbin
+install -d "$encbin"
+printf '#!/bin/sh\nexit 0\n' >"$encbin/cryptsetup"
+chmod 0755 "$encbin/cryptsetup"
+json_uefi=$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'uefi'; }; describe_json ) )
+expect_eq "describe: a UEFI install can put its root in a LUKS2 container" "true" \
+    "$(jq -r '.encryption.supported' <<<"$json_uefi")"
+expect_eq "describe: so there is nothing to refuse" "null" \
+    "$(jq -r '.encryption.refusal' <<<"$json_uefi")"
+expect_eq "describe: a client encrypts by default, a server does not" "true false" \
+    "$(jq -r '[.encryption.defaults.client, .encryption.defaults.server] | join(" ")' <<<"$json_uefi")"
+
+# Flip the role default and the document has to follow it, or the defaults are a
+# copy rather than the rule.
+json_roleflip=$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'uefi'; }
+    encryption_default_for_role() { case $1 in server) printf y ;; *) printf n ;; esac; }
+    describe_json ) )
+expect_eq "describe: the defaults are encryption_default_for_role's" "false true" \
+    "$(jq -r '[.encryption.defaults.client, .encryption.defaults.server] | join(" ")' <<<"$json_roleflip")"
+
+json_bios=$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'bios'; }; describe_json ) )
+expect_eq "describe: a legacy BIOS install cannot encrypt its root" "false" \
+    "$(jq -r '.encryption.supported' <<<"$json_bios")"
+expect_eq "describe: and the document carries the console's own refusal" \
+    "$(encryption_refusal bios)" \
+    "$(jq -r '.encryption.refusal' <<<"$json_bios")"
+expect_in "describe: which is the UEFI sentence, not a placeholder" "needs a UEFI install" \
+    "$(jq -r '.encryption.refusal' <<<"$json_bios")"
+expect_eq "describe: a live image without cryptsetup refuses it too, in require_cryptsetup's words" \
+    "$( ( command() { [[ $1 == -v && $2 == cryptsetup ]] && return 1; builtin command "$@"; }
+        encryption_refusal uefi ) )" \
+    "$(jq -r '.encryption.refusal' \
+        <<<"$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'uefi'; }
+                command() { [[ $1 == -v && $2 == cryptsetup ]] && return 1; builtin command "$@"; }
+                describe_json ) )")"
+
+expect_eq "describe: disk_partitions follows the table's order" "/dev/vda1 /dev/vda2 /dev/vda3 /dev/vda4" \
+    "$(disk_partitions /dev/vda | tr '\n' ' ' | sed 's/ $//')"
+
+# --progress-fd: one JSON line per event, in order, and nothing at all when no
+# front end asked for it.
+pfile=$tmp/progress.jsonl
+exec 3>"$pfile"
+PROGRESS_FD=3
+progress_emit phase partition start 1 6 0
+progress_emit phase partition finished 1 6 12
+progress_emit failed bootloader failed 6 6 0 3
+exec 3>&-
+PROGRESS_FD=
+
+expect_eq "progress: one line per event" "3" "$(wc -l <"$pfile")"
+expect_eq "progress: the document parses" "ok" "$(jq -e -c . "$pfile" >/dev/null 2>&1 && printf ok)"
+expect_eq "progress: the first line names the phase and its place" "partition|start|1|6" \
+    "$(sed -n 1p "$pfile" | jq -r '[.phase, .state, .index, .count] | join("|")')"
+expect_eq "progress: a finished phase carries its seconds" "12" \
+    "$(sed -n 2p "$pfile" | jq -r '.seconds')"
+expect_eq "progress: a failure carries the exit status" "3" \
+    "$(sed -n 3p "$pfile" | jq -r '.exit')"
+expect_eq "progress: without --progress-fd it writes nothing" "" \
+    "$(progress_emit phase base start 2 6 0 2>&1)"
 
 printf '\n%s: %d passed, %d failed\n' "$(basename "$0")" "$pass" "$fail"
 (( fail == 0 ))

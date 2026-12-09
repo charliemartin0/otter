@@ -57,9 +57,30 @@ is_otter_luks() {
 
 luks_mapping_open() { [[ -e /dev/mapper/$CRYPT_NAME ]]; }
 
+cryptsetup_refusal() {
+    printf '%s' "the live environment is missing cryptsetup, which an encrypted root needs (this is not a complete otter ISO)"
+}
+
 require_cryptsetup() {
-    command -v cryptsetup >/dev/null 2>&1 ||
-        die "the live environment is missing cryptsetup, which an encrypted root needs (this is not a complete otter ISO)"
+    command -v cryptsetup >/dev/null 2>&1 || die "$(cryptsetup_refusal)"
+}
+
+# encryption_refusal [firmware] -> why this install cannot put its root inside a
+# LUKS2 container, in the installer's own words; nothing when it can. One rule
+# with three readers - choose_encryption's die message, prepare_encrypted_root's
+# guard, and --describe's document - so a window cannot offer what the console
+# refuses, and the two can never drift apart on the wording either.
+encryption_refusal() {
+    local fw=${1:-${FW:-}}
+    if [[ $fw != uefi ]]; then
+        printf '%s\n' "an encrypted root needs a UEFI install: this console booted in BIOS/legacy mode,
+    where /boot is inside the root filesystem and the boot loader would have to
+    decrypt the LUKS2 container before it could read its own menu - a path this
+    installer has not proven. Reboot the ISO in UEFI mode, or install without
+    --encrypt. Nothing was changed."
+        return 0
+    fi
+    command -v cryptsetup >/dev/null 2>&1 || cryptsetup_refusal
 }
 
 luks_passphrase_file() {
@@ -200,8 +221,7 @@ has_root_filesystem() {
 prepare_encrypted_root() {
     local part=$1 dev
     require_cryptsetup
-    [[ ${FW:-} == uefi ]] ||
-        die "an encrypted root needs a UEFI install: this console booted in ${FW:-BIOS} mode, where the kernel lives inside the root filesystem and the boot loader would have to decrypt it first. Reboot the ISO in UEFI mode, or install without encryption."
+    [[ ${FW:-} == uefi ]] || die "$(encryption_refusal "${FW:-}")"
     dev=/dev/mapper/$CRYPT_NAME
 
     umount -R -- "$TARGET" 2>/dev/null || true
