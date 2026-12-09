@@ -978,6 +978,25 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_member_is_ignored_not_a_reason_to_drop_a_node() {
+        // otter#148: inside a known schema the contract is additive. A collector
+        // that grows a member, or a node whose report carries one this window has
+        // never seen, must not make it refuse the view or lose a node.
+        let raw = include_str!("../tests/fixtures/pool.json")
+            .replacen("\"schema\": 1", "\"schema\": 1, \"network\": {\"wireless\": true}", 1)
+            .replacen(
+                "\"role\": \"server\"",
+                "\"role\": \"server\", \"future\": \"a member from a newer otter\"",
+                1,
+            );
+        let v = view_of(&raw);
+        assert_eq!(v.nodes.len(), 4, "no node is dropped for an unknown member");
+        let server = v.nodes.iter().find(|n| n.name == "otter-1").unwrap();
+        let report = server.report.as_ref().expect("the report still parses");
+        assert_eq!(report.power.as_ref().and_then(|p| p.profile.as_deref()), Some("performance"));
+    }
+
+    #[test]
     fn an_unreachable_node_keeps_its_report_its_error_and_its_age() {
         let v = view_of(include_str!("../tests/fixtures/stale.json"));
         let stale = v
