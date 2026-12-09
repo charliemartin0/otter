@@ -1,0 +1,29 @@
+[Unit]
+Description=Otter live installer window
+Documentation=https://github.com/charliemartin0/otter
+# The window and the console installer are the same program reached two ways, so
+# they must never both hold tty1: cage takes the console as a KMS device, and a
+# getty autologin would start the console installer underneath the window.
+After=systemd-user-sessions.service pacman-init.service
+Conflicts=getty@tty1.service
+Before=getty.target
+# Boot with `otter.gui=0` (a kernel argument on the live medium's boot entry) to
+# get the console installer on tty1 instead; the profile's own console choice for
+# a headless machine is unaffected, because this unit only ever holds tty1.
+ConditionKernelCommandLine=!otter.gui=0
+ConditionPathExists=/usr/bin/otter-installer-gui
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/otter-live-gui
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+# No restart: the launcher falls back to the console installer itself when cage
+# cannot start, and restarting a window that a person closed is a loop.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

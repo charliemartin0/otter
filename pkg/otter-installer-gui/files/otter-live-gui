@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# otter-live-gui - start the installer window on the console it was started from.
+#
+# The live medium is a console: no display server, no seat manager, no session
+# for root. cage is the kiosk compositor - one window, no decorations, nothing to
+# Alt-Tab to - and the window is otter-installer-gui, a front end over the same
+# `otter-installer` the console runs. cage takes the KMS console it is started
+# on, so this must run on the tty that should show the installer (tty1 on the
+# live medium; the systemd unit binds it there).
+#
+# If the window cannot start at all - no KMS device, no Vulkan ICD, no fonts -
+# the console installer takes over on the same tty. A live medium with a window
+# it cannot draw must still be able to install a machine.
+set -euo pipefail
+
+window=(/usr/bin/otter-installer-gui "$@")
+
+# cage wants a runtime directory it owns. systemd gives the unit root's, but a
+# person running this by hand from a serial console has none.
+if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then
+    export XDG_RUNTIME_DIR=/run/otter-gui
+    install -d -m 0700 "$XDG_RUNTIME_DIR"
+fi
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Otter
+# A machine with no GPU gets lavapipe (vulkan-swrast) and wlroots' software
+# renderer; both are dependencies of this package, and both are slow, not broken.
+export WLR_RENDERER_ALLOW_SOFTWARE=1
+unset WAYLAND_DISPLAY DISPLAY
+
+printf 'otter-live-gui: starting the installer window on %s\n' "$(tty 2>/dev/null || echo 'this console')"
+if cage -- "${window[@]}"; then
+    status=0
+else
+    status=$?
+fi
+
+if ((status != 0)); then
+    printf '\notter-live-gui: the window could not run (cage exit %d).\n' "$status"
+    printf 'Falling back to the console installer on this console.\n\n'
+    exec otter-installer
+fi
+
+printf '\notter-live-gui: the window closed. You are in a root shell on the live ISO.\n'
+printf 'Run `otter-live-gui` for the window again, `otter-installer` for the console installer,\n'
+printf 'or poweroff/reboot when the install is finished.\n'
+exec /bin/bash --noprofile --norc -i

@@ -1,0 +1,26 @@
+[package]
+name = "otter-installer-gui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The Otter graphical installer: a window over the same program the console runs"
+
+[[bin]]
+name = "otter-installer-gui"
+path = "app/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }

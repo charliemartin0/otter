@@ -1,0 +1,57 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-installer-gui
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter graphical installer: a window over the same installer program the console runs'
+arch=('x86_64')
+url='https://github.com/charliemartin0/otter'
+license=('MIT')
+# The window is a Rune application on wgpu, inside cage as a kiosk compositor.
+# cage takes the one console there is (no seat manager on the live medium), wgpu
+# wants an ICD - vulkan-swrast is lavapipe, which is the whole reason the window
+# works on a machine with no GPU - and the fonts are not optional: without them
+# every screen is tofu.
+depends=('otter-installer' 'cage' 'mesa' 'vulkan-icd-loader' 'vulkan-swrast'
+         'fontconfig' 'freetype2' 'harfbuzz' 'ttf-dejavu')
+makedepends=('cargo' 'rust')
+# Built from the pinned git revision with `--locked`, never from a vendored tree:
+# `cargo vendor` cannot build this Rune revision (rune-text embeds fonts with
+# `include_bytes!` into a sibling crate, which vendoring breaks). The pin and that
+# limit are documented in rune-pin.toml at the repo root.
+options=('!lto')
+
+# The crate is built in $srcdir/crate and the binary kept at $srcdir/otter-installer-gui;
+# the two names must not collide, or package() installs the crate directory over
+# itself ("omitting directory"). `$srcdir` is only bound inside the build
+# environment, so the path is built in each function, never at the top level - a
+# top-level `$srcdir/crate` expands to "/crate" and CI fails with
+# "cannot create directory '/crate'".
+build() {
+    local crate="$srcdir/crate"
+    install -d "$crate"
+    cp -r "$startdir/Cargo.toml" "$startdir/Cargo.lock" "$startdir/app" "$startdir/tests" "$crate/"
+    cd "$crate"
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+    cargo build --release --locked
+    install -Dm0755 target/release/otter-installer-gui "$srcdir/otter-installer-gui"
+}
+
+check() {
+    cd "$srcdir/crate"
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+    cargo test --release --locked
+}
+
+package() {
+    install -Dm0755 "$srcdir/otter-installer-gui" "$pkgdir/usr/bin/otter-installer-gui"
+    install -Dm0755 "$startdir/files/otter-live-gui" "$pkgdir/usr/bin/otter-live-gui"
+    install -Dm0644 "$startdir/files/otter-gui.service" \
+        "$pkgdir/usr/lib/systemd/system/otter-gui.service"
+    install -Dm0644 "$startdir/README.md" \
+        "$pkgdir/usr/share/doc/otter-installer-gui/README.md"
+
+    # A syntax error in the launcher is a live medium with no installer at all,
+    # and this is the one class of bug a shell `-n` catches for free.
+    bash -n "$pkgdir/usr/bin/otter-live-gui"
+}

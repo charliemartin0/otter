@@ -34,6 +34,13 @@ if [[ -t 0 ]] && command -v otter-installer >/dev/null 2>&1; then
         otter-installer
         printf '\notter-installer exited. You are in a root shell on the live ISO.\n'
         printf 'Run otter-installer to try again, or poweroff/reboot.\n'
+    elif systemctl is-active --quiet otter-gui.service 2>/dev/null; then
+        # The window holds tty1 - cage takes the console, so the display is not a
+        # console anybody can type into. This one still installs: the window and
+        # this shell run the same program over the same disk.
+        printf '\nThe installer window is on the display, on %s (this console is %s).\n' "$want" "${this:-unknown}"
+        printf 'Run `otter-installer` here to install from this console instead.\n'
+        printf 'The window keeps its log on tty2: Ctrl+Alt+F2.\n'
     else
         printf '\nThe installer runs on %s (this console is %s).\n' "$want" "${this:-unknown}"
         printf 'Run `otter-installer` here to install from this console instead,\n'

@@ -21,6 +21,10 @@ cachyos-keyring
 # image. Built by scripts/build-repo.sh before every ISO build.
 otter-release
 otter-installer
+# The window over that same installer (otter#117's --describe/--progress-fd
+# contract). It owns tty1 through otter-gui.service; `otter.gui=0` on the boot
+# entry gives the console installer instead, and tty2 is the shell escape hatch.
+otter-installer-gui
 
 # The live environment's network, since #83. NetworkManager (with its
 # wpa_supplicant backend) replaces systemd-networkd here, because a machine with
