@@ -824,6 +824,15 @@ PATH=$km:$PATH
 export KEYMAP_LISTING='usr/share/kbd/keymaps/i386/qwerty/us.map.gz'
 initramfs_has_keymap "$img"
 expect_rc "keymap: a listing with the keymaps passes" 0 $?
+# mkinitcpio 42 compiles the map instead of copying it, so the same initramfs
+# lists /keymap.bin. Both shapes are a keymap, and an ISO whose target installs
+# 42 fails the install at the bootloader phase if only the first is known.
+export KEYMAP_LISTING='/keymap.bin'
+initramfs_has_keymap "$img"
+expect_rc "keymap: mkinitcpio 42's compiled /keymap.bin passes" 0 $?
+export KEYMAP_LISTING='/keymap.utf8'
+initramfs_has_keymap "$img"
+expect_rc "keymap: mkinitcpio 42's UTF-8 /keymap.utf8 passes" 0 $?
 export KEYMAP_LISTING='usr/lib/modules/7.3.7-2-cachyos/vmlinuz'
 ( initramfs_has_keymap "$img" ) >/dev/null 2>&1
 expect_rc "keymap: a listing without them fails" 1 $?
