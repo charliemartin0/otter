@@ -113,6 +113,10 @@ struct Disk {
     /// placeholder, not a fact, and a window must not print it.
     #[serde(default)]
     model: Option<String>,
+    /// Whether this disk carries the live session, decided by the installer: a
+    /// stick is the medium and so can be a partition of a disk.
+    #[serde(default)]
+    medium: bool,
     #[serde(default)]
     free: String,
     #[serde(default)]
@@ -628,7 +632,7 @@ fn disk_card(s: &State, i: usize) -> El {
     let d = &s.facts.disks[i];
     let selected = s.selected == i;
     let refused = d.refusal.is_some();
-    let live = s.facts.live_medium.as_deref() == Some(d.dev.as_str());
+    let live = d.medium;
 
     let mut head = row()
         .w_full()
