@@ -109,8 +109,10 @@ struct Disk {
     dev: String,
     #[serde(default)]
     size: String,
+    /// `null` when lsblk knows no model. The console table's "?" is a column
+    /// placeholder, not a fact, and a window must not print it.
     #[serde(default)]
-    model: String,
+    model: Option<String>,
     #[serde(default)]
     free: String,
     #[serde(default)]
@@ -637,8 +639,10 @@ fn disk_card(s: &State, i: usize) -> El {
                 .font(type_::TITLE)
                 .color(rgb(if refused { MUTED } else { INK })),
         )
-        .child(text(d.size.clone()).font(type_::BODY).color(rgb(MUTED)))
-        .child(text(d.model.clone()).font(type_::BODY).color(rgb(MUTED)));
+        .child(text(d.size.clone()).font(type_::BODY).color(rgb(MUTED)));
+    if let Some(model) = &d.model {
+        head = head.child(text(model.clone()).font(type_::BODY).color(rgb(MUTED)));
+    }
     if live {
         head = head.child(text("live medium").font(type_::LABEL).color(rgb(COPPER)));
     }
@@ -664,8 +668,8 @@ fn disk_card(s: &State, i: usize) -> El {
     let mut kids = col().w_full().gap(10.0).child(head).child(part_bar(d));
     if let Some(reason) = &d.refusal {
         kids = kids.child(
-            text(format!("{} {reason}", d.dev))
-                .font(type_::LABEL)
+            text(reason.clone())
+                .font(type_::BODY)
                 .color(rgb(DANGER_INK)),
         );
     }
@@ -673,7 +677,12 @@ fn disk_card(s: &State, i: usize) -> El {
     let card = el()
         .key(format!("disk-{i}"))
         .role("button")
-        .label(format!("{} {} {}", d.dev, d.size, d.model))
+        .label(format!(
+            "{} {}{}",
+            d.dev,
+            d.size,
+            d.model.as_ref().map(|m| format!(" {m}")).unwrap_or_default()
+        ))
         .focusable(!refused)
         .w_full()
         .padding(14.0)
@@ -698,7 +707,7 @@ fn plan(s: &State, body: El) -> El {
     let mut body = body
         .child(text("Where should Otter go?").font(H2).color(rgb(INK)))
         .child(
-            text("The installer refuses a disk it cannot use; the reason is its own sentence.")
+            text("Pick the disk Otter will erase.")
                 .font(type_::BODY)
                 .color(rgb(MUTED)),
         );
@@ -1061,6 +1070,21 @@ mod tests {
         s.select(1);
         assert_eq!(s.selected, 1);
         assert_eq!(s.disk().map(|d| d.dev.as_str()), Some("/dev/vda"));
+    }
+
+    #[test]
+    fn an_unknown_model_is_absent_and_never_a_question_mark() {
+        let raw = DOCUMENT.replacen(
+            "\"model\": \"3500 Micron 1024GB\"",
+            "\"model\": null",
+            1,
+        );
+        let facts: Facts = serde_json::from_str(&raw).expect("a null model parses");
+        assert!(
+            facts.disks[0].model.is_none(),
+            "the document's null is absent here, so the card shows nothing"
+        );
+        assert!(!format!("{:?}", facts.disks[0].model).contains('?'));
     }
 
     #[test]
