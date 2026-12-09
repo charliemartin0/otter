@@ -472,13 +472,24 @@ Arch's per-vendor splits rather than the `linux-firmware` meta package:
 | `linux-firmware-mediatek` | MediaTek and Ralink Wi-Fi (`mt76`, `rt2x00`) | 37 MiB |
 | `linux-firmware-realtek` | Realtek Wi-Fi (`rtw88`, `rtw89`), `rtlwifi`, `rtl_nic` | 9 MiB |
 | `linux-firmware-other` | unsorted leftovers: DVB tuners, ISH, assorted devices | 21 MiB |
+| `sof-firmware` | the Intel SOF DSP's blobs and topologies: the sound card a Meteor Lake laptop's speakers sit behind (otter#169) | 55 MiB |
 | `wireless-regdb` | the per-country channel and power limits `cfg80211` reads before it transmits (brings `iw`) | 0.3 MiB |
 | `bluez`, `bluez-utils` | the Bluetooth daemon, enabled at boot, and `bluetoothctl`/`btmgmt`/`btmon` | 6 MiB |
 
-That is **about 414 MiB installed and 396 MiB downloaded** per client, on top of
+That is **about 469 MiB installed and 398 MiB downloaded** per client, on top of
 the desktop. The meta package it replaces is 419 MiB, so the split is not about
 the size: the list says what a client is for, and one family can be dropped without
 arguing with a meta package.
+
+`sof-firmware` is the one entry that is not a `linux-firmware` split. An Intel
+laptop from Broadwell onward drives its speakers through the Sound Open Firmware
+DSP, not plain HDA: the kernel asks for `intel/sof-ipc4/<platform>/sof-*.ri` and
+a topology file, and registers no sound card until it has both.
+`linux-firmware-intel` does not carry them, and nothing makes the package
+mandatory, so a client installed without it boots with a `Dummy Output` sink and
+no audio at all (otter#169). The UCM configuration that describes the codecs
+arrives anyway: `alsa-ucm-conf` is a hard dependency of `alsa-lib`, which
+`pipewire-alsa` installs.
 
 A **server installs the Wi-Fi half of it and nothing else** (otter#74,
 [`files/server-firmware.packages`](../pkg/otter-installer/files/server-firmware.packages)):

@@ -36,6 +36,23 @@ linux-firmware-nvidia
 linux-firmware-other
 linux-firmware-realtek
 
+# Audio: the Sound Open Firmware an Intel audio DSP loads (#169).
+#
+# On Meteor Lake (and the generations either side) the speakers do not hang off
+# plain HDA: the codec is behind the Intel SOF DSP, which asks the kernel for a
+# firmware blob and a topology file, names them in dmesg, and registers no card
+# until it has them. linux-firmware-intel does not ship them - they are their own
+# package, nothing depends on it - so a client installed without it boots to a
+# "Dummy Output" sink with no sound card at all, which is how #169 was found on
+# real hardware (8086:7e28, RT712/RT1316/RT1713).
+#
+# The UCM configuration that describes those codecs (sof-hda-dsp,
+# sof-soundwire) is not named here on purpose: alsa-ucm-conf is a hard
+# dependency of alsa-lib, which pipewire-alsa already installs. Arch ships the
+# blobs for every SOF generation in one package, so this line is the whole fix
+# and not a per-machine one.
+sof-firmware
+
 # The channel and power limits per country, which cfg80211 reads before it will
 # let a Wi-Fi device transmit. An optional dependency of the kernel for the same
 # reason linux-firmware is, so it has to be named. Pulls in `iw`.
