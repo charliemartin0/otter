@@ -40,6 +40,8 @@ mkdir -p "$TARGET"
 RUN_DIR=$tmp
 # shellcheck source=/dev/null
 . "$lib/role.sh"
+# shellcheck source=/dev/null
+. "$lib/network.sh"
 
 expect_eq() {
     local what=$1 want=$2 got=$3
@@ -178,6 +180,64 @@ expect_eq "server firmware: a client-only GPU family stays off the server" "" \
     "$(server_firmware_packages | grep -x linux-firmware-amdgpu || true)"
 expect_eq "server firmware: the server's base list carries no firmware either" "" \
     "$(for fw in uefi bios; do base_packages "$fw"; done | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
+
+# --- the live network gate --------------------------------------------------
+# #135: the gate asked `otter-wifi status --quiet`, which needs a radio and
+# rejected the flag, so every install took the "no link" path and a wired-only
+# machine was asked for Wi-Fi it could not have. The gate is the condition the
+# install needs: a default route and a resolver. This environment has no
+# wireless interface at all (no otter-wifi, no nmcli), which is the point.
+(
+    ip() { printf 'default via 10.0.2.2 dev ens2 proto dhcp metric 100\n'; }
+    getent() { return 0; }
+    network_in_live_env
+)
+expect_rc "network gate: a wired link with DNS is enough, with no radio" 0 $?
+(
+    ip() { return 0; }
+    getent() { return 0; }
+    network_in_live_env
+)
+expect_rc "network gate: no default route refuses" 1 $?
+(
+    ip() { printf 'default via 10.0.2.2 dev ens2\n'; }
+    getent() { return 1; }
+    network_in_live_env
+)
+expect_rc "network gate: a link with no resolver refuses" 1 $?
+
+# The same two answers with a radio present. A machine with a wireless card and
+# no cable is the *normal* case for a desktop, so the gate must not depend on
+# the interface type either way: with a route it is satisfied (the Wi-Fi
+# association path is otter-wifi's own suite), and with no route it refuses so
+# the installer offers the console flow.
+radio_bin=$tmp/radio-bin
+mkdir -p "$radio_bin"
+cat >"$radio_bin/nmcli" <<'STUB'
+#!/usr/bin/env bash
+[[ $* == *DEVICE,TYPE* ]] && echo "wlan0:wifi"
+exit 0
+STUB
+cat >"$radio_bin/otter-wifi" <<'STUB'
+#!/usr/bin/env bash
+[[ ${1:-} == status ]] && exit 1
+exit 0
+STUB
+chmod +x "$radio_bin/nmcli" "$radio_bin/otter-wifi"
+(
+    PATH=$radio_bin:$PATH
+    ip() { printf 'default via 10.0.2.2 dev wlan0 proto dhcp\n'; }
+    getent() { return 0; }
+    network_in_live_env
+)
+expect_rc "network gate: a radio with a link is also enough" 0 $?
+(
+    PATH=$radio_bin:$PATH
+    ip() { return 0; }
+    getent() { return 0; }
+    network_in_live_env
+)
+expect_rc "network gate: a radio with no route still asks for Wi-Fi" 1 $?
 
 # --- the two loader entries ------------------------------------------------
 # The console line is role-aware (CHA-163): a laptop with a display must not be
@@ -602,6 +662,20 @@ esac
 exit 0
 STUB
 chmod +x "$net_bin/otter-wifi"
+# #135: the live-network gate is a route plus a resolver, so it is these two
+# commands that decide it now - not `otter-wifi`, whose status needs a radio.
+cat >"$net_bin/ip" <<'STUB'
+#!/usr/bin/env bash
+[[ -e $NET/link ]] && echo "default via 10.0.2.2 dev ens2 proto dhcp metric 100"
+exit 0
+STUB
+chmod +x "$net_bin/ip"
+cat >"$net_bin/getent" <<'STUB'
+#!/usr/bin/env bash
+[[ -e $NET/link ]] || exit 1
+echo "1.2.3.4  STREAM archlinux.org"
+STUB
+chmod +x "$net_bin/getent"
 PATH=$net_bin:$PATH
 NET=$net
 export PATH NET

@@ -372,6 +372,7 @@ usage() {
 Usage: $prog [COMMAND] [OPTIONS]
 
   status      print the link state; exit 0 only when a name resolves
+              (--quiet: no output, the exit status is the answer)
   connect     scan, pick a network, enter the passphrase, verify the link
   ensure      connect only if there is no link yet (what the installer and the
               first boot call: on a wired machine this asks nothing)
@@ -389,6 +390,7 @@ logged, and is written only into NetworkManager's own 0600 keyfile.
 EOF
 }
 
+OPT_QUIET=
 OPT_SSID=
 OPT_HIDDEN=
 OPT_PASSPHRASE_FILE=
@@ -415,6 +417,12 @@ main() {
                 OPT_PASSPHRASE_FILE=${1:-}
                 [[ -n $OPT_PASSPHRASE_FILE ]] || die "--passphrase-file needs a path"
                 ;;
+            --quiet)
+                # `status --quiet` is the form the installer's live-network
+                # check used. It used to be rejected here as an unknown
+                # argument, so that check failed on every machine (#135).
+                OPT_QUIET=1
+                ;;
             -h | --help | help)
                 usage
                 exit 0
@@ -428,7 +436,9 @@ main() {
         die "nmcli is not installed: NetworkManager is the network stack of an otter machine"
 
     case $cmd in
-        status) status ;;
+        status)
+            if [[ -n $OPT_QUIET ]]; then status --quiet; else status; fi
+            ;;
         connect) connect_interactive ;;
         ensure)
             status --quiet && exit 0
