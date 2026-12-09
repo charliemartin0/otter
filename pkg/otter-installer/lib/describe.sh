@@ -52,12 +52,14 @@ _describe_disks() {
         jq -nc \
             --arg dev "$dev" \
             --arg size "${size:-?}" \
-            --arg model "${model:-?}" \
+            --arg model "${model}" \
             --arg free "${free:-none}" \
             --argjson free_bytes "${have:-0}" \
             --arg problem "$problem" \
             --argjson partitions "$parts" \
-            '{dev: $dev, size: $size, model: $model, free: $free,
+            '{dev: $dev, size: $size,
+              model: (if $model == "" or $model == "?" then null else $model end),
+              free: $free,
               free_bytes: $free_bytes,
               refusal: (if $problem == "" then null else $problem end),
               partitions: $partitions}'

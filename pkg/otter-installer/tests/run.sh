@@ -1497,6 +1497,17 @@ expect_in "describe: and the refusal says why" "--json is only meaningful with -
     "$(cat "$tmp/json.err")"
 
 json=$(describe_json)
+expect_eq "describe: a known model is carried as itself" "QEMU HARDDISK" \
+    "$(jq -r '.disks[0].model' <<<"$json")"
+# The console table prints "?" when lsblk knows no model, and a JSON document must
+# not: a window that prints a question mark where a model belongs is a window
+# showing a table's placeholder.
+_saved_disks=$(declare -f list_target_disks)
+list_target_disks() { printf '/dev/vda|30G||%s\n' "${DISK_FREE:-none}"; }
+json_nomodel=$(describe_json)
+eval "$_saved_disks"
+expect_eq "describe: an unknown model is null, not the table's placeholder" "null" \
+    "$(jq -r '.disks[0].model' <<<"$json_nomodel")"
 
 expect_eq "describe: the document parses" "ok" "$(jq -e . >/dev/null 2>&1 <<<"$json" && printf ok)"
 expect_eq "describe: it names its schema" "1" "$(jq -r '.schema' <<<"$json")"

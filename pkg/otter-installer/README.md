@@ -381,7 +381,7 @@ the ISO. `--json` is accepted beside it for the family's habit
   "bootloader": "systemd-boot",            # what that mode installs: "grub" on legacy BIOS
   "live_medium": "/dev/sdb" | null,        # the medium we booted from, if visible
   "disks": [                               # exactly list_target_disks
-    {"dev": "/dev/vda", "size": "30G", "model": "QEMU HARDDISK",
+    {"dev": "/dev/vda", "size": "30G", "model": "QEMU HARDDISK" | null,
      "free": "20G", "free_bytes": 21474836480,
      "refusal": null,                      # target_problem's sentence, or null
      "partitions": [                       # in table order
