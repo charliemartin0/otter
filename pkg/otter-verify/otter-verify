@@ -323,14 +323,22 @@ check_bootchain() {
     fi
     ESP_DIR=${ESP_DIR:-$ROOT/boot}
 
-    # Our entries: an otter*.conf, or any entry that names a root= device and
-    # does not loop-mount an ISO (that one is the disk's own installer).
+    # Our entries: named otter*.conf, or pointing their kernel into EFI/otter -
+    # the directory each Otter root owns on a shared ESP. Two shapes, one rule:
+    # a second Otter entry is caught by where its kernel lives as well as by its
+    # name, and another OS beside us (whose entry is in the same menu and names
+    # its own root=) is not an Otter entry at all. Counting every entry with a
+    # root= reported "2 Otter entries" on a healthy dual-boot machine: the
+    # reinstall walk's client, with an other-os.conf next to otter.conf.
     shopt -s nullglob
     for entry in "$ESP_DIR"/loader/entries/*.conf; do
         [[ -r $entry ]] || continue
         grep -qE '^[[:space:]]*options[[:space:]].*root=' "$entry" || continue
         grep -qE '^[[:space:]]*options[[:space:]].*(img_loop=|archisobasedir=)' "$entry" && continue
-        entries+=("$entry")
+        if [[ ${entry##*/} == otter*.conf ]] ||
+            grep -qE '^[[:space:]]*linux[[:space:]]+/EFI/otter/' "$entry"; then
+            entries+=("$entry")
+        fi
     done
     shopt -u nullglob
 
