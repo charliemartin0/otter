@@ -64,6 +64,13 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 export LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock
 
+# One disk in the guest is somebody else's: mounted here, so the installer must
+# refuse it in its own words and the picture has a refusal to show.
+mkdir -p /mnt/hold
+if "$MB" mount -t ext4 /dev/vdb /mnt/hold 2>/dev/null; then
+    printf 'guest: /dev/vdb mounted at /mnt/hold; the installer must refuse it\n' >/dev/console
+fi
+
 # The window needs a console to own: tty1 is the one the kernel gave us.
 exec </dev/tty1 >/dev/tty1 2>&1
 echo "otter-gui-guest: starting cage on /dev/tty1"

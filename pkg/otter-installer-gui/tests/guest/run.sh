@@ -78,6 +78,12 @@ for spec in "target 32G" "small 1G"; do
         truncate -s "$2" "$work/$1.img"
     fi
 done
+# The small disk carries a filesystem, so the plan screen has one disk it may
+# install on and one the installer refuses in its own words - which is the part
+# of the contract the picture exists to show.
+if ! blkid -p -o value -s TYPE "$work/small.img" 2>/dev/null | grep -q .; then
+    mkfs.ext4 -q -F "$work/small.img"
+fi
 
 # 5. Boot it. The display is VNC so the screendump is of the guest's own scanout;
 #    the serial log is where a failure explains itself.

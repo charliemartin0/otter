@@ -94,8 +94,6 @@ struct Facts {
     #[serde(default)]
     bootloader: String,
     #[serde(default)]
-    live_medium: Option<String>,
-    #[serde(default)]
     disks: Vec<Disk>,
     #[serde(default)]
     esp_candidates: Vec<Esp>,
