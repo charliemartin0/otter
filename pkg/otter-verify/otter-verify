@@ -402,7 +402,11 @@ check_keymap() {
 
     if [[ -n $INITRAMFS && -r $INITRAMFS ]]; then
         if have lsinitcpio; then
-            if vrun lsinitcpio -l "$INITRAMFS" 2>/dev/null | grep -qE 'kbd/keymaps|/vconsole\.conf'; then
+            # mkinitcpio 41 and earlier copy the maps in; 42 compiles the
+            # map to /keymap.bin (with /keymap.utf8 for a UTF-8 locale). Both
+            # shapes are a keymap in the initramfs.
+            if vrun lsinitcpio -l "$INITRAMFS" 2>/dev/null |
+                grep -qE 'kbd/keymaps|/vconsole\.conf|(^|/)keymap\.(bin|utf8)$'; then
                 initramfs_keymap=present
             else
                 initramfs_keymap=absent

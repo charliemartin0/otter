@@ -252,6 +252,21 @@ expect_in "client: the summary counts all of them" "10 passed, 0 failed, 2 skipp
 # whose cmdline still starts a serial getty, and which is logged out of its
 # tailnet. Every one of those is a FAIL with the sentence that says why, and the
 # exit code is 1 - a report that passed here would be worthless.
+# The client's initramfs after mkinitcpio 42: the keymap is compiled to
+# /keymap.bin instead of the maps being copied in. The same fixture machine has
+# to stay a PASS, or every ISO whose target installs mkinitcpio 42 reports a
+# keymap FAIL on a machine that is correct.
+root=$tmp/client42
+stubs=$tmp/client42-stubs
+mk_client "$root" "$stubs"
+stub "$stubs" lsinitcpio <<'STUB'
+printf '/keymap.bin\nkeymap.utf8\nearly_cpio\nkernel/x86/boot/vmlinuz\n'
+STUB
+out=$(verify "$root" "$stubs")
+rc=$?
+expect_rc "client on mkinitcpio 42: the same machine still exits 0" 0 "$rc"
+expect_in "client on mkinitcpio 42: the compiled keymap is a keymap" "PASS keymap" "$out"
+
 root=$tmp/today
 stubs=$tmp/today-stubs
 mk_client "$root" "$stubs"

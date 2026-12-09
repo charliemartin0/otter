@@ -1166,14 +1166,20 @@ EOF
 # Does that initramfs carry the keyboard map? An encrypted root's passphrase is
 # typed before the root exists, so the keymap has to be inside the initramfs;
 # without it a passphrase is typed on whatever layout the boot loader defaulted
-# to and the disk cannot be opened. mkinitcpio's keymap hook copies the maps and
-# /etc/vconsole.conf in, and the configure phase wrote vconsole.conf before the
-# initramfs was built.
+# to and the disk cannot be opened. The configure phase wrote vconsole.conf
+# before the initramfs was built, so the keymap hook had something to carry.
+#
+# What the hook leaves behind depends on mkinitcpio: up to 41 it copied the maps
+# and /etc/vconsole.conf in, and from 42 it compiles the map to /keymap.bin
+# (or /keymap.utf8 for a UTF-8 locale, where it also keeps /keymap.utf8). A
+# check that knows only the first shape fails every install from an ISO whose
+# target installs mkinitcpio 42, which is why both are here (otter#128's walk).
 initramfs_has_keymap() {
     local file=$1
     [[ -r $file ]] || return 1
     command -v lsinitcpio >/dev/null 2>&1 || return 1
-    lsinitcpio -l "$file" 2>/dev/null | grep -qE 'kbd/keymaps|vconsole\.conf'
+    lsinitcpio -l "$file" 2>/dev/null |
+        grep -qE 'kbd/keymaps|vconsole\.conf|(^|/)keymap\.(bin|utf8)$'
 }
 
 assert_initramfs_keymap() {
