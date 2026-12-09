@@ -13,10 +13,13 @@
 # disk, and a resume must not depend on that disk still being the installer's.
 #
 # The file holds no secret. The admin password is in
-# /root/otter-initial-password on the target (0600), outside the state file.
+# /root/otter-initial-password on the target (0600), outside the state file, and
+# an encrypted root's passphrase is never written anywhere at all: `encrypted=yes`
+# records the shape of the plan, `root_partuuid=` the partition the boot entry
+# names, and nothing else.
 
 STATE_FILE_NAME=.otter-install-state
-STATE_VERSION=3
+STATE_VERSION=4
 
 # Ordered, and the order is the install: partition has to exist before base can
 # be pacstrapped into it, packages before their configuration, and the
@@ -150,6 +153,9 @@ state_save() {
         printf 'role=%s\n' "${ROLE:-}"
         printf 'hostname=%s\n' "${HOSTNAME:-}"
         printf 'admin_user=%s\n' "${ADMIN_USER:-}"
+        printf 'encrypted=%s\n' "$( (( ${ENCRYPT:-0} )) && printf yes || printf no )"
+        printf 'keep_esp=%s\n' "$( (( ${KEEP_ESP:-0} )) && printf yes || printf no )"
+        printf 'root_partuuid=%s\n' "${ROOT_PARTUUID:-}"
         printf 'completed=%s\n' "${COMPLETED[*]:-}"
         printf 'failed=%s\n' "${FAILED_PHASE:-}"
         printf 'started=%s\n' "${INSTALL_STARTED:-}"
@@ -175,6 +181,9 @@ state_load() {
     ROLE=
     HOSTNAME=
     ADMIN_USER=
+    ENCRYPT=0
+    KEEP_ESP=0
+    ROOT_PARTUUID=
     FAILED_PHASE=
     INSTALL_STARTED=
     COMPLETED=()
@@ -191,6 +200,9 @@ state_load() {
             role) ROLE=$value ;;
             hostname) HOSTNAME=$value ;;
             admin_user) ADMIN_USER=$value ;;
+            encrypted) [[ $value == yes ]] && ENCRYPT=1 || ENCRYPT=0 ;;
+            keep_esp) [[ $value == yes ]] && KEEP_ESP=1 || KEEP_ESP=0 ;;
+            root_partuuid) ROOT_PARTUUID=$value ;;
             completed) read -r -a COMPLETED <<<"$value" ;;
             failed) FAILED_PHASE=$value ;;
             started) INSTALL_STARTED=$value ;;

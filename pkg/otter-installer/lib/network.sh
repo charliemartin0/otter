@@ -53,6 +53,9 @@ EOF
 # Both are now tested where they broke: this function against no wireless
 # interface at all, and `otter-wifi` with the arguments this function passes.
 network_in_live_env() {
+    # A route and a resolver are the evidence that this machine can fetch
+    # packages; the interface type is not. See the comment above: the probe
+    # asked `otter-wifi status --quiet` before, which required a radio.
     ip -4 route show default 2>/dev/null | grep -q . || return 1
     getent ahostsv4 archlinux.org >/dev/null 2>&1 || return 1
     return 0
@@ -85,10 +88,25 @@ wifi_from_environment() {
     return 1
 }
 
+# network_settle -> 0 when a link comes up within the wait. The live console
+# starts the installer seconds after boot, before NetworkManager's DHCP lease
+# lands on a slow link (qemu's slirp device takes about ten seconds), and the
+# old code then told a wired machine it had no network. The wait is what makes
+# "a wired machine is asked nothing" true; OTTER_NETWORK_WAIT is the test seam.
+network_settle() {
+    local wait=${OTTER_NETWORK_WAIT:-20} i
+    for ((i = 0; ; i++)); do
+        network_in_live_env && return 0
+        ((i >= wait)) && return 1
+        sleep 1
+    done
+}
+
 # ensure_network -> 0 when the install can fetch packages. Asks for Wi-Fi only
-# when there is no link, and never asks anything on a wired machine.
+# when there is no link after the settle wait, and never asks anything on a wired
+# machine.
 ensure_network() {
-    network_in_live_env && return 0
+    network_settle && return 0
 
     if ((AUTO)); then
         if [[ -n ${WIFI_SSID:-} ]]; then

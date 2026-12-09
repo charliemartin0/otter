@@ -2,7 +2,7 @@
 
 pkgname=otter-installer
 pkgver=0.1.0
-pkgrel=27
+pkgrel=37
 pkgdesc='Otter installer: role, Tailscale and per-host config, run from the live ISO'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -30,6 +30,7 @@ optdepends=('otter-wifi: the console Wi-Fi flow when there is no link'
             'gptfdisk: sgdisk partitions the target disk'
             'dosfstools: mkfs.fat for the EFI system partition'
             'e2fsprogs: mkfs.ext4 for the root filesystem'
+            'cryptsetup: LUKS2 for an encrypted root (--encrypt)'
             'tailscale: joins the tailnet during the install'
             'podman: builds the server role kit image during the install'
             'jq: reads tailscale status JSON')
@@ -44,6 +45,7 @@ package() {
     install -Dm0644 "$startdir/lib/common.sh" "$pkgdir/usr/lib/otter-installer/common.sh"
     install -Dm0644 "$startdir/lib/state.sh" "$pkgdir/usr/lib/otter-installer/state.sh"
     install -Dm0644 "$startdir/lib/target.sh" "$pkgdir/usr/lib/otter-installer/target.sh"
+    install -Dm0644 "$startdir/lib/crypt.sh" "$pkgdir/usr/lib/otter-installer/crypt.sh"
     install -Dm0644 "$startdir/lib/role.sh" "$pkgdir/usr/lib/otter-installer/role.sh"
     install -Dm0644 "$startdir/lib/desktop.sh" "$pkgdir/usr/lib/otter-installer/desktop.sh"
     install -Dm0644 "$startdir/lib/firmware.sh" "$pkgdir/usr/lib/otter-installer/firmware.sh"
@@ -65,7 +67,7 @@ package() {
     # The installer is a program, and `sh -n` catches the one class of bug a
     # serial-console install cannot: a syntax error after the disk is wiped.
     bash -n "$pkgdir/usr/bin/otter-installer"
-    for helper in common state target role desktop firmware network; do
+    for helper in common state target crypt role desktop firmware network; do
         bash -n "$pkgdir/usr/lib/otter-installer/$helper.sh"
     done
 }

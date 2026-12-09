@@ -57,7 +57,7 @@ class Session:
         except Exception:
             pass
 
-    def reboot(self, timeout=900):
+    def reboot(self, timeout=900, luks_passphrase=None):
         self.serial.note(f"driver asks {self.vm.ident} to reboot")
         self.serial.send("sudo reboot")
         try:
@@ -86,13 +86,18 @@ WIZARD_ASKED = ("Pair this machine with Capy now?", "Install the essentials now?
                 "GitHub token (input is not echoed")
 
 
-def login(vm, serial, run, password, user="otter", timeout=900):
+def login(vm, serial, run, password, user="otter", timeout=900, luks_passphrase=None):
     """Reach a logged-in shell, declining whatever first boot asks on the way.
 
     A fresh install runs the first-boot wizard on the serial console before the
     login prompt, so a test that only looked for `login:` would sit through it.
-    Declining both questions leaves pairing and the apps for the scenario.
+    Declining both questions leaves pairing and the apps for the scenario. An
+    encrypted root asks for its passphrase in the initramfs first.
     """
+    if luks_passphrase:
+        serial.expect(r"(?:A password is required to access|Enter passphrase for)", timeout)
+        serial.note("the initramfs asked for the root passphrase")
+        serial.send(luks_passphrase, secret=True)
     for _ in range(4):
         m = serial.expect(rf"(?:{re.escape(vm.hostname)} login: |{console.SH}|{WIZARD})", timeout)
         if m.group(0).endswith(b"? "):
@@ -125,11 +130,11 @@ def _shell(vm, serial, run, password, user="otter"):
     return session
 
 
-def attach(vm, run, password, user="otter"):
+def attach(vm, run, password, user="otter", luks_passphrase=None):
     serial = console.Serial(vm.sock, run.path(f"{vm.ident}.console.log"))
     try:
         serial.send("")
-        return login(vm, serial, run, password, user=user)
+        return login(vm, serial, run, password, user=user, luks_passphrase=luks_passphrase)
     except Exception:
         serial.close()
         raise

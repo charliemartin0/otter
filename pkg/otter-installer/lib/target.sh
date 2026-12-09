@@ -17,8 +17,11 @@
 # from: /loader/entries/otter-<PARTUUID>.conf, and /loader/loader.conf on an
 # ESP where it found no menu to join.
 #
-# Both are GPT, both have the ext4 root labelled otter-root: a resume finds the
-# root by that label rather than by remembering a device name.
+# Both are GPT, both have the root labelled otter-root: a resume finds the root
+# by that label rather than by remembering a device name. A UEFI install can put
+# the root inside a LUKS2 container instead (lib/crypt.sh): the container carries
+# the label, the ext4 filesystem inside it carries it too, and the partition
+# phase makes the filesystem on the mapper rather than on the partition.
 
 # The device the live session booted from, and the disk that carries it.
 #
@@ -26,11 +29,16 @@
 # written to it, or a CD-ROM with no parent disk at all), and a partition on a
 # disk that also holds the machine's own systems - which is how Otter has been
 # reinstalled: the ISO on its own FAT partition, next to the root it installs.
+# An ISO booted from a *file* on a disk is loop-mounted, so findmnt names
+# /dev/loopN and the parent disk has to come from img_dev instead (otter#90);
+# a copytoram boot has the whole image in RAM and occupies no disk at all.
 # Both functions always succeed: a caller under 'set -e' must not die because
 # the medium cannot be described (the normal case in a VM).
 live_medium_part() {
-    local src
-    src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+    local run=${OTTER_ARCHISO_RUN:-/run/archiso} src
+    [[ -e $run/copytoram ]] && return 0
+    src=$(cat "$run/img_dev" 2>/dev/null || true)
+    [[ -n $src ]] || src=$(findmnt -no SOURCE "$run/bootmnt" 2>/dev/null || true)
     [[ -n $src ]] && printf '%s' "$src"
     return 0
 }
@@ -101,7 +109,15 @@ TARGET_MODE=disk
 ROOT_PART=
 ROOT_PARTUUID=
 ESP_PART=
+ISO_PART=
 FREE_SIZE=
+# --keep-esp: the disk's own ESP (partition 1) survives, every other partition
+# is deleted, and the space becomes one root plus a small FAT32 ISO partition at
+# the end. This is the migration shape: one Otter root on the whole disk, no
+# other system left, and the ESP - the one part of the machine that can brick it
+# - reused rather than recreated.
+KEEP_ESP=0
+ISO_PART_SIZE=${OTTER_ISO_PART_SIZE:-2G}
 
 # The directory this install owns on a shared ESP. A whole-disk install puts
 # its kernel at the ESP's root (/boot); an alongside one keeps its loader copy,
@@ -385,13 +401,27 @@ esp_room_problem() {
     return 1
 }
 
+# gpt_partition_summary <disk> -> one line per partition, named by its number and
+# what it is, for the plan screen that lists what a takeover deletes.
+gpt_partition_summary() {
+    local disk=$1 slot size
+    while read -r slot; do
+        [[ -n $slot ]] || continue
+        printf '%s: %s\n' "$(part_path "$disk" "$slot")" "$(describe_partition "$(part_path "$disk" "$slot")")"
+    done < <(partition_table_rows "$(gpt_table "$disk")" | awk '$1 > 1 { print $1 }')
+}
+
 # describe_partition <dev> -> "12G, no filesystem" / "12G, ext4, label 'data'"
 describe_partition() {
     local bytes size what
     device_attrs "$1" || return 1
     bytes=$(device_bytes "$1")
     if [[ -n $bytes ]]; then size=$(human_size "$bytes"); else size=${DEV_SIZE:-?}; fi
-    what=${DEV_FSTYPE:-no filesystem}
+    if [[ $DEV_FSTYPE == crypto_LUKS ]]; then
+        what="LUKS2 container"
+    else
+        what=${DEV_FSTYPE:-no filesystem}
+    fi
     [[ -n $DEV_LABEL ]] && what="$what, label '$DEV_LABEL'"
     printf '%s, %s' "$size" "$what"
 }
@@ -538,8 +568,14 @@ target_problem() {
             fi
             case $DEV_FSTYPE in
                 crypto_LUKS)
-                    printf '%s is a LUKS container: encrypted data of some other system, and this installer never destroys one\n' "$dev"
-                    return 1
+                    # Our own container is a legitimate Otter root - a finished
+                    # encrypted install, or one that stopped after luksFormat
+                    # and before mkfs. Anything else is somebody else's data and
+                    # is refused whatever the flags say.
+                    if ! is_otter_luks "$dev"; then
+                        printf '%s is a LUKS container: encrypted data of some other system, and this installer never destroys one\n' "$dev"
+                        return 1
+                    fi
                     ;;
                 LVM2_member | linux_raid_member | zfs_member | swap)
                     printf "%s is %s, part of another system's storage; refusing to format it\n" "$dev" "$DEV_FSTYPE"
@@ -661,6 +697,14 @@ firmware_mode() {
 
 # One line a person at the console can read back.
 firmware_summary() {
+    if (( ${ENCRYPT:-0} )); then
+        case $1 in
+            uefi) printf 'UEFI: a 1 GiB EFI system partition with systemd-boot, one ext4 root inside a LUKS2 container' ;;
+            bios) printf 'BIOS/legacy: GRUB on a 1 MiB BIOS boot partition, one ext4 root' ;;
+            *) die "internal: unknown firmware '$1'" ;;
+        esac
+        return
+    fi
     case $1 in
         uefi) printf 'UEFI: a 1 GiB EFI system partition with systemd-boot, one ext4 root' ;;
         bios) printf 'BIOS/legacy: GRUB on a 1 MiB BIOS boot partition, one ext4 root' ;;
@@ -671,16 +715,17 @@ firmware_summary() {
 # The same line for the screen, which for an alongside install cannot promise
 # an ESP of its own: it uses the one the machine already has.
 plan_firmware_summary() {
-    local fw=${1:-$FW}
+    local fw=${1:-$FW} enc=''
+    (( ${ENCRYPT:-0} )) && enc=' inside a LUKS2 container'
     if alongside; then
         case $fw in
             uefi)
                 if [[ -n ${ROOT_PART:-} ]]; then
-                    printf 'UEFI: systemd-boot and the kernel in /%s on %s, one ext4 root in %s' \
-                        "$ESP_OWN_DIR" "${ESP_PART:-the ESP}" "$ROOT_PART"
+                    printf 'UEFI: systemd-boot and the kernel in /%s on %s, one ext4 root in %s%s' \
+                        "$ESP_OWN_DIR" "${ESP_PART:-the ESP}" "$ROOT_PART" "$enc"
                 else
-                    printf 'UEFI: systemd-boot and the kernel in /%s on %s, one ext4 root in the new partition' \
-                        "$ESP_OWN_DIR" "${ESP_PART:-the ESP}"
+                    printf 'UEFI: systemd-boot and the kernel in /%s on %s, one ext4 root in the new partition%s' \
+                        "$ESP_OWN_DIR" "${ESP_PART:-the ESP}" "$enc"
                 fi
                 ;;
             *) firmware_summary "$fw" ;;
@@ -707,6 +752,145 @@ partition_spec() {
             ;;
         *) return 1 ;;
     esac
+}
+
+# gpt_first_usable / gpt_last_usable <disk> -> the usable sector range the
+# table declares. The layout below is computed from these rather than from
+# sgdisk's relative sizing, so the rehearsal, the real run and the test can all
+# name the same sectors.
+gpt_first_usable() {
+    gpt_table "$1" | sed -n 's/^First usable sector is \([0-9][0-9]*\),.*$/\1/p' | head -n1
+}
+
+gpt_last_usable() {
+    gpt_table "$1" | sed -n 's/^.*last usable sector is \([0-9][0-9]*\)$/\1/p' | head -n1
+}
+
+# gpt_row <disk> <slot> -> that partition's row from sgdisk --print
+gpt_row() {
+    partition_table_rows "$(gpt_table "$1")" | awk -v s="$2" '$1 == s'
+}
+
+# keep_esp_layout <disk> -> "root_start root_end iso_start iso_end", or a
+# sentence on stderr and a failure. Read-only: this is what the checks, the
+# plan screen and the rehearsal all read, so the partition phase cannot invent a
+# different answer.
+keep_esp_layout() {
+    local disk=$1 sector first last p1_start p1_end align iso_bytes iso_sectors
+    local root_start root_end iso_start iso_end
+    sector=$(gpt_sector_bytes "$disk")
+    [[ -n $sector ]] || sector=512
+    first=$(gpt_first_usable "$disk")
+    last=$(gpt_last_usable "$disk")
+    [[ -n $first && -n $last ]] || { printf 'cannot read the usable sector range of %s\n' "$disk"; return 1; }
+    read -r _ p1_start p1_end _ < <(gpt_row "$disk" 1)
+    [[ -n ${p1_end:-} ]] || { printf '%s has no partition 1 to keep\n' "$disk"; return 1; }
+
+    if ! iso_bytes=$(size_to_bytes "$ISO_PART_SIZE"); then
+        printf "'%s' is not an ISO partition size (try 2G)\n" "$ISO_PART_SIZE"; return 1
+    fi
+    align=$((1024 * 1024 / sector))
+    ((align > 0)) || align=1
+    iso_sectors=$(((iso_bytes + sector - 1) / sector))
+    iso_sectors=$(((iso_sectors + align - 1) / align * align))
+    root_start=$((((p1_end + 1 + align - 1) / align) * align))
+    iso_start=$(((last - iso_sectors + 1) / align * align))
+    root_end=$((iso_start - 1))
+    if ((root_start <= p1_end || root_end <= root_start)); then
+        printf 'partition 1 ends at sector %s and the disk ends at %s: there is no room for a root and a %s ISO partition after it\n' \
+            "$p1_end" "$last" "$ISO_PART_SIZE"
+        return 1
+    fi
+    if (((root_end - root_start + 1) * sector < MIN_ROOT_BYTES)); then
+        printf 'deleting everything after partition 1 leaves %s for the root, below the %s an install needs\n' \
+            "$(human_size "$(((root_end - root_start + 1) * sector))")" "$(human_size "$MIN_ROOT_BYTES")"
+        return 1
+    fi
+    printf '%s %s %s %s\n' "$root_start" "$root_end" "$iso_start" "$((last))"
+    return 0
+}
+
+# keeping_esp_problem <disk> -> why this disk cannot take a --keep-esp install.
+keeping_esp_problem() {
+    local disk=$1 rows p1 fstype
+    [[ ${FW:-} == uefi ]] ||
+        { printf 'a --keep-esp install needs UEFI: the ESP it keeps is an EFI system partition\n'; return 1; }
+    device_attrs "$disk" || { printf '%s cannot be read\n' "$disk"; return 1; }
+    [[ $DEV_TYPE == disk ]] || { printf '%s is not a whole disk\n' "$disk"; return 1; }
+    # By GUID, not by sgdisk's column: the tool prints the size in two fields
+    # ("512.0 MiB"), so a column number is a guess that a 1 GiB row breaks.
+    sgdisk -i 1 "$disk" 2>/dev/null | grep -qi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ||
+        { printf 'partition 1 of %s is not an EFI system partition\n' "$disk"; return 1; }
+    rows=$(partition_table_rows "$(gpt_table "$disk")" | wc -l)
+    ((rows > 1)) || { printf '%s has no other partition to replace: install onto a blank disk instead\n' "$disk"; return 1; }
+    live_iso_kernel >/dev/null ||
+        { printf 'the live medium carries no kernel to put on the ISO partition: boot an image that has one\n'; return 1; }
+    esp_room_problem "$(part_path "$disk" 1)" >/dev/null ||
+        { printf 'the ESP on %s cannot hold this install: %s\n' "$disk" "$(esp_room_problem "$(part_path "$disk" 1)")"; return 1; }
+    keep_esp_layout "$disk" >/dev/null || return 1
+    return 0
+}
+
+# partition_table_keeping_esp <before> <after> -> 0 when partition 1 is
+# untouched and the only rows left are the new 2 and 3. The counterpart of
+# partition_table_is_additive for the destructive mode: the rehearsal has to
+# prove the ESP survives byte for byte, not just that nothing new appeared.
+partition_table_keeping_esp() {
+    local before=$1 after=$2 line p1
+    p1=$(partition_table_rows "$before" | awk '$1 == 1')
+    [[ -n $p1 ]] || return 1
+    grep -qxF -- "$p1" <<<"$after" || return 1
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        [[ $(awk '{print $1}' <<<"$line") == 1 ]] && continue
+        grep -qxF -- "$line" <<<"$after" && return 1
+    done < <(partition_table_rows "$before")
+    [[ $(partition_table_rows "$after" | wc -l) -eq 3 ]] || return 1
+    [[ -n $(partition_table_rows "$after" | awk '$1 == 2') ]] || return 1
+    [[ -n $(partition_table_rows "$after" | awk '$1 == 3') ]] || return 1
+    return 0
+}
+
+# partition_disk_keeping_esp <disk> -> keep p1, replace everything after it with
+# a root (p2) and the ISO partition (p3). Same rehearsal discipline as the
+# free-space install: sgdisk --pretend first, compare, then write, compare again.
+partition_disk_keeping_esp() {
+    local disk=$1 before pretend after root_start root_end iso_start iso_end
+    local -a slots=() args=()
+    before=$(gpt_table "$disk")
+    [[ -n $before ]] || die "cannot read a GPT partition table on $disk: nothing was written"
+    read -r root_start root_end iso_start iso_end < <(keep_esp_layout "$disk") ||
+        die "$(keep_esp_layout "$disk" 2>&1): nothing was written"
+
+    mapfile -t slots < <(partition_table_rows "$before" | awk '$1 > 1 { print $1 }')
+    for slot in "${slots[@]}"; do
+        args+=(-d "$slot")
+    done
+    args+=(-n "2:${root_start}:${root_end}" -t 2:8300 -c 2:"OTTER root")
+    args+=(-n "3:${iso_start}:${iso_end}" -t 3:8300 -c 3:OTTERISO)
+
+    if ! pretend=$(sgdisk --pretend "${args[@]}" "$disk" -p 2>&1); then
+        printf '%s\n' "$pretend" >&2
+        die "sgdisk refuses to lay out $disk: nothing was written"
+    fi
+    partition_table_keeping_esp "$before" "$pretend" || {
+        diff <(partition_table_rows "$before") <(partition_table_rows "$pretend") | sed 's/^/    /' >&2
+        die "refusing to repartition $disk: the rehearsal would not keep partition 1 and only add the root and ISO partitions (nothing was written)"
+    }
+
+    sgdisk "${args[@]}" -- "$disk" >/dev/null
+    partprobe -- "$disk" 2>/dev/null || blockdev --rereadpt "$disk" 2>/dev/null || true
+    udevadm settle
+
+    after=$(gpt_table "$disk")
+    partition_table_keeping_esp "$before" "$after" ||
+        die "the partition table of $disk is not what was rehearsed: stopping before anything is formatted"
+    [[ $(partition_table_rows "$after") == "$(partition_table_rows "$pretend")" ]] ||
+        die "the partition table of $disk does not match the rehearsal: stopping before anything is formatted"
+
+    ROOT_PART=$(part_path "$disk" 2)
+    ISO_PART=$(part_path "$disk" 3)
+    info "kept $ESP_PART; $ROOT_PART is the new root and $ISO_PART the ISO partition"
 }
 
 partition_disk() {
@@ -784,14 +968,18 @@ format_and_mount() {
     ROOT_PART=$(part_path "$disk" 2)
     [[ -b $ROOT_PART ]] || die "partitioning $disk produced $ROOT_PART: not a block device"
 
-    umount -R -- "$TARGET" 2>/dev/null || true
-    mkfs.ext4 -q -F -L otter-root "$ROOT_PART"
-    # The type is named rather than detected. udev probes a partition the
-    # moment it appears, which is before mkfs has run, and mount's libblkid
-    # cache then still says "no filesystem": the mount falls back to trying
-    # every type in /proc/filesystems and fails with a squashfs error on a
-    # partition that is perfectly good vfat (measured in a VM, 2026-12-07).
-    mount -t ext4 -- "$ROOT_PART" "$TARGET"
+    if ((ENCRYPT)); then
+        prepare_encrypted_root "$ROOT_PART"
+    else
+        umount -R -- "$TARGET" 2>/dev/null || true
+        mkfs.ext4 -q -F -L otter-root "$ROOT_PART"
+        # The type is named rather than detected. udev probes a partition the
+        # moment it appears, which is before mkfs has run, and mount's libblkid
+        # cache then still says "no filesystem": the mount falls back to trying
+        # every type in /proc/filesystems and fails with a squashfs error on a
+        # partition that is perfectly good vfat (measured in a VM, 2026-12-07).
+        mount -t ext4 -- "$ROOT_PART" "$TARGET"
+    fi
     install -d -m 0755 "$TARGET/boot"
 
     if [[ $fw == uefi ]]; then
@@ -819,9 +1007,17 @@ format_alongside() {
     [[ -n $ESP_PART && -b $ESP_PART ]] || die "an alongside install needs an existing EFI system partition"
     assert_partition_ready
 
-    umount -R -- "$TARGET" 2>/dev/null || true
-    mkfs.ext4 -q -F -L otter-root "$ROOT_PART"
-    mount -t ext4 -- "$ROOT_PART" "$TARGET"
+    if ((ENCRYPT)); then
+        prepare_encrypted_root "$ROOT_PART"
+    else
+        if is_otter_luks "$ROOT_PART" && (( ! ${WIPE_PARTITION:-0} )); then
+            die "$ROOT_PART holds an Otter encrypted root. Pass --encrypt to install into it,
+    or --wipe-partition to replace it with an unencrypted root. Nothing was changed."
+        fi
+        umount -R -- "$TARGET" 2>/dev/null || true
+        mkfs.ext4 -q -F -L otter-root "$ROOT_PART"
+        mount -t ext4 -- "$ROOT_PART" "$TARGET"
+    fi
     install -d -m 0755 "$TARGET/boot"
     mount -t vfat -- "$ESP_PART" "$TARGET/boot" ||
         die "cannot mount the EFI system partition $ESP_PART: it is not readable as FAT"
@@ -829,12 +1025,42 @@ format_alongside() {
     install -d -m 0755 "$TARGET/$(kern_subdir)"
 }
 
+# format_and_mount_keeping_esp <disk> -> filesystems for the takeover layout:
+# the root on p2 (inside LUKS2 when encrypting), the ESP (p1) mounted as it is,
+# and a fresh FAT32 ISO partition on p3.
+format_and_mount_keeping_esp() {
+    local disk=$1
+    ESP_PART=$(part_path "$disk" 1)
+    [[ -b $ROOT_PART ]] || die "partitioning $disk produced $ROOT_PART: not a block device"
+    [[ -b $ESP_PART ]] || die "the ESP $ESP_PART to keep is not a block device"
+    [[ -b $ISO_PART ]] || die "partitioning $disk produced $ISO_PART: not a block device"
+
+    if ((ENCRYPT)); then
+        prepare_encrypted_root "$ROOT_PART"
+    else
+        umount -R -- "$TARGET" 2>/dev/null || true
+        mkfs.ext4 -q -F -L otter-root "$ROOT_PART"
+        mount -t ext4 -- "$ROOT_PART" "$TARGET"
+    fi
+    install -d -m 0755 "$TARGET/boot"
+    mount -t vfat -- "$ESP_PART" "$TARGET/boot" ||
+        die "cannot mount the EFI system partition $ESP_PART: it is the partition this install keeps, and it is not readable as FAT"
+    mkfs.fat -F32 -n OTTERISO "$ISO_PART" >/dev/null ||
+        die "cannot format the ISO partition $ISO_PART"
+    info "iso partition: $ISO_PART is $ISO_PART_SIZE of FAT32 labelled OTTERISO"
+}
+
 # prepare_target <firmware> -> the partition phase's whole body, per mode.
 prepare_target() {
     case $TARGET_MODE in
         disk)
-            partition_disk "$DISK" "$1"
-            format_and_mount "$DISK" "$1"
+            if ((KEEP_ESP)); then
+                partition_disk_keeping_esp "$DISK"
+                format_and_mount_keeping_esp "$DISK"
+            else
+                partition_disk "$DISK" "$1"
+                format_and_mount "$DISK" "$1"
+            fi
             ;;
         partition)
             format_alongside "$1"
@@ -845,6 +1071,10 @@ prepare_target() {
             ;;
         *) die "internal: unknown target mode '$TARGET_MODE'" ;;
     esac
+    # The root partition's PARTUUID is what an encrypted root is named by on the
+    # kernel command line and what an alongside install names its ESP files
+    # after, so every install reads it once its partition exists.
+    read_root_partuuid
 }
 
 
@@ -908,23 +1138,69 @@ resolve_recorded_esp() {
 # The ESP is mounted too for a UEFI install, because the bootloader phase reads
 # it; an install whose ESP is missing is one this installer cannot finish, and
 # saying so here is better than failing inside the bootloader phase.
+PROBE_PROBLEM=
+
 mount_existing_install() {
-    local part=$1 disk
+    local part=$1 disk dev found_encrypted=0 state_encrypted=0
     [[ -b $part ]] || return 1
     disk=$(lsblk -no PKNAME -- "$part" 2>/dev/null | head -n1)
+    PROBE_PROBLEM=
 
     umount -R -- "$TARGET" 2>/dev/null || true
-    mount -t ext4 -- "$part" "$TARGET" || return 1
+    luks_close
+
+    if is_otter_luks "$part"; then
+        found_encrypted=1
+        require_cryptsetup
+        if ! luks_ask_passphrase "$part"; then
+            PROBE_PROBLEM="$part is an Otter encrypted root, and this run has no passphrase for it"
+            return 1
+        fi
+        if ! luks_open "$part"; then
+            luks_forget_passphrase
+            PROBE_PROBLEM="$part is an Otter encrypted root, and that passphrase did not open it"
+            return 1
+        fi
+        dev=/dev/mapper/$CRYPT_NAME
+        if ! has_root_filesystem "$dev"; then
+            luks_close
+            luks_forget_passphrase
+            PROBE_PROBLEM="$part is an Otter encrypted root with no root filesystem inside it: an install that stopped after the container was created and before mkfs"
+            return 1
+        fi
+        ENCRYPT=1
+    else
+        dev=$part
+        ENCRYPT=0
+    fi
+
+    if ! mount -t ext4 -- "$dev" "$TARGET"; then
+        luks_close
+        PROBE_PROBLEM="$part does not carry an ext4 Otter root"
+        return 1
+    fi
     if ! state_load; then
         umount -- "$TARGET" 2>/dev/null || true
+        luks_close
+        PROBE_PROBLEM="$part carries no readable Otter install state"
+        return 1
+    fi
+    ((ENCRYPT)) && state_encrypted=1
+
+    # The state file and the device have to agree about encryption. A container
+    # whose state says it is not encrypted (or the reverse) is not a plan this
+    # run can continue, and guessing which one is right is how a half-finished
+    # install becomes a booted machine with the wrong root.
+    if ((found_encrypted != state_encrypted)); then
+        umount -- "$TARGET" 2>/dev/null || true
+        luks_close
+        PROBE_PROBLEM="$part and its install state disagree about whether the root is encrypted"
         return 1
     fi
 
     ROOT_PART=$part
     [[ -n $disk ]] && DISK=/dev/$disk
-    if alongside; then
-        read_root_partuuid
-    fi
+    read_root_partuuid
 
     if [[ $FW == uefi ]]; then
         if ! resolve_recorded_esp; then
@@ -978,6 +1254,11 @@ base_packages() {
         archlinux-keyring cachyos-keyring \
         systemd-sysvcompat sudo nano less openssh tailscale jq \
         otter-release otter-tailnet otter-verify
+    # The encrypt hook and the binary it runs at boot come from cryptsetup;
+    # without it the installed machine could not open its own root.
+    if (( ${ENCRYPT:-0} )); then
+        printf 'cryptsetup\n'
+    fi
     case $fw in
         uefi) printf 'efibootmgr\n' ;;
         bios) printf 'grub\n' ;;
@@ -1098,8 +1379,21 @@ BOOT_ENTRY_WAY= # alongside only: "shared" (the machine's own menu lists Otter) 
 # restart-loops the journal every boot (CHA-163). The live ISO keeps both
 # consoles - that is what makes a VM test reachable - and this is only what the
 # installed machine boots with.
+# boot_console -> the console= parameters of the installed kernel.
+#
+# The role is a proxy, not evidence: a server is not necessarily headless and a
+# laptop is not necessarily on a screen. So the installer also keeps the serial
+# console when it is *running* on one - the machine that has no display at all
+# boots the ISO over serial, and after the install it has to be readable there
+# too, or the passphrase prompt of an encrypted root is invisible.
+console_is_serial() {
+    local tty
+    tty=$(readlink -f /proc/self/fd/0 2>/dev/null || true)
+    [[ $tty == /dev/ttyS* || $tty == /dev/hvc* || $tty == /dev/ttyAMA* ]]
+}
+
 boot_console() {
-    if [[ ${ROLE:-} == server ]]; then
+    if [[ ${ROLE:-} == server ]] || console_is_serial; then
         printf 'console=tty0 console=ttyS0,115200n8'
     else
         printf 'console=tty0'
@@ -1140,11 +1434,33 @@ entry_name() {
 read_root_partuuid() {
     ROOT_PARTUUID=$(blkid -s PARTUUID -o value -- "$ROOT_PART" 2>/dev/null || true)
     [[ -n $ROOT_PARTUUID ]] ||
-        die "cannot read the partition UUID of $ROOT_PART: an alongside install needs it to name its files on the ESP"
+        die "cannot read the partition UUID of $ROOT_PART: the boot entry is named by it"
+}
+
+# A kernel package's own mkinitcpio preset can be set up to build unified kernel
+# images straight onto the ESP (CachyOS and Arch both ship that as an option, and
+# a machine that had a UKI boot chain has it enabled). A UKI is a second boot
+# entry with its own command line, which for an encrypted root is a command line
+# that does not carry cryptdevice= and so cannot boot. This install boots
+# vmlinuz + initramfs from the ESP, so the presets are told not to make UKIs and
+# anything the packages already wrote is removed.
+disable_uki_presets() {
+    local preset
+    for preset in "$TARGET"/etc/mkinitcpio.d/*.preset; do
+        [[ -e $preset ]] || continue
+        sed -i -e 's|^\(default_uki=\)|#\1|' -e 's|^\(fallback_uki=\)|#\1|' -- "$preset"
+        printf '\ndefault_uki=""\nfallback_uki=""\n' >>"$preset"
+    done
+    if compgen -G "$TARGET/boot/EFI/Linux/*.efi" >/dev/null; then
+        info "esp: removing the unified kernel images the installed packages wrote: this install boots vmlinuz + initramfs"
+        rm -f -- "$TARGET"/boot/EFI/Linux/*.efi
+    fi
+    return 0
 }
 
 install_kernel() {
-    install -m 0644 "$SHARE/mkinitcpio.conf" "$TARGET/etc/mkinitcpio.conf"
+    install_mkinitcpio_conf
+    disable_uki_presets
     KERNEL_DIR=$(kern_subdir)
     KERNEL=$(in_target "$KERNEL_DIR" <<'EOF'
 set -euo pipefail
@@ -1175,7 +1491,7 @@ EOF
 # check that knows only the first shape fails every install from an ISO whose
 # target installs mkinitcpio 42, which is why both are here (otter#128's walk).
 initramfs_has_keymap() {
-    local file=$1
+    local file=$1 listing
     [[ -r $file ]] || return 1
     command -v lsinitcpio >/dev/null 2>&1 || return 1
     lsinitcpio -l "$file" 2>/dev/null |
@@ -1197,7 +1513,7 @@ boot_entry() {
     printf 'title   Otter\n'
     printf 'linux   %svmlinuz-%s\n' "$prefix" "$kernel"
     printf 'initrd  %sinitramfs-%s.img\n' "$prefix" "$kernel"
-    printf 'options root=UUID=%s rw %s\n' "$uuid" "$(boot_console)"
+    printf 'options %s\n' "$(boot_options "$uuid")"
 }
 
 # The GRUB entry. Here /boot is a directory on the root filesystem, so GRUB's
@@ -1206,7 +1522,7 @@ boot_entry() {
 grub_entry() {
     local kernel=$1 uuid=$2
     printf 'menuentry "Otter" {\n'
-    printf '    linux /boot/vmlinuz-%s root=UUID=%s rw %s\n' "$kernel" "$uuid" "$(boot_console)"
+    printf '    linux /boot/vmlinuz-%s %s\n' "$kernel" "$(boot_options "$uuid")"
     printf '    initrd /boot/initramfs-%s.img\n' "$kernel"
     printf '}\n'
 }
@@ -1242,6 +1558,7 @@ if [[ -f /boot/EFI/systemd/systemd-bootx64.efi && ! -f /boot/EFI/BOOT/BOOTX64.EF
 fi
 EOF
 
+    prune_otter_entries "$TARGET/boot" otter.conf
     boot_entry "$KERNEL" "$uuid" >"$TARGET/boot/loader/entries/otter.conf"
 
     # bootctl inside a chroot deliberately skips EFI variable changes ("Not
@@ -1250,7 +1567,17 @@ EOF
     # The removable-media copy above is the fallback when this cannot work
     # (firmware without NVRAM write support, or a console that is not EFI).
     if command -v efibootmgr >/dev/null 2>&1 && [[ -d /sys/firmware/efi/efivars ]]; then
-        if efibootmgr 2>/dev/null | grep -qE '^Boot[0-9A-Fa-f]+\*? Otter([[:space:]]|$)'; then
+        if ((KEEP_ESP)); then
+            remove_dead_efi_entries "$disk"
+            remove_otter_efi_entries
+            if efibootmgr -c -d "$disk" -p 1 -L Otter -l '\EFI\systemd\systemd-bootx64.efi' >/dev/null 2>&1; then
+                info "bootloader: one firmware boot entry 'Otter' written to NVRAM"
+            else
+                warn "this firmware refused a boot entry for Otter; the disk still boots through EFI/BOOT/BOOTX64.EFI"
+            fi
+            [[ $(otter_efi_entry_count) == 1 ]] ||
+                warn "the firmware lists $(otter_efi_entry_count) Otter boot entries, not one: check with efibootmgr -v"
+        elif efibootmgr 2>/dev/null | grep -qE '^Boot[0-9A-Fa-f]+\*? Otter([[:space:]]|$)'; then
             info "bootloader: the firmware's own boot entry for Otter is already there"
         elif efibootmgr -c -d "$disk" -p 1 -L Otter -l '\EFI\systemd\systemd-bootx64.efi' >/dev/null 2>&1; then
             info "bootloader: firmware boot entry 'Otter' written to NVRAM"
@@ -1277,6 +1604,228 @@ esp_has_own_loader() {
         return 0
     done
     return 1
+}
+
+# A takeover keeps the machine's ESP and makes it Otter's. The promise that
+# there is no other OS left on the disk is only true if its loaders, its UKIs and
+# its menus go with the partitions, so this removes the paths this installer
+# knows: Limine, rEFInd, GRUB, systemd-boot, the removable-media fallback, the
+# UKIs under EFI/Linux, the previous Otter's own directory, and every loader
+# entry (our own is written after this). Anything else on the ESP - a Windows
+# loader, a vendor tool - is not this installer's to delete and stays.
+clean_esp_for_takeover() {
+    local mnt=$1 path
+    for path in EFI/otter EFI/limine EFI/refind EFI/GRUB EFI/systemd EFI/BOOT EFI/Linux loader; do
+        [[ -e $mnt/$path ]] || continue
+        info "esp: removing /$path from $ESP_PART (the system it belonged to is being replaced)"
+        rm -rf -- "$mnt/$path"
+    done
+    # Every vendor directory, not only the loaders this installer knows by name.
+    # A takeover deletes every partition on this disk except the ESP, so a loader
+    # left in /EFI/<vendor> names an operating system that no longer exists - and
+    # the firmware or systemd-boot will offer it, which is the "second option that
+    # points at nothing" this shape exists to remove. systemd-boot writes
+    # EFI/systemd and EFI/BOOT back itself, right after this.
+    for path in "$mnt"/EFI/*; do
+        [[ -e $path ]] || continue
+        info "esp: removing /${path#"$mnt"/} from $ESP_PART (its operating system is being deleted)"
+        rm -rf -- "$path"
+    done
+    # Loose files at the root of the ESP: the previous loader's config, the
+    # copies a rescue run leaves beside it, its own kernel pair, and the
+    # directory a pre-install rescue writes. systemd-boot lists the kernel at the
+    # ESP root, so a stray pair would sit next to ours in the menu.
+    for path in "$mnt"/limine.conf "$mnt"/limine.conf.* "$mnt"/vmlinuz-*                 "$mnt"/initramfs-*.img "$mnt"/EFI/otter-prep; do
+        [[ -e $path ]] || continue
+        info "esp: removing /${path#"$mnt"/} from $ESP_PART (a leftover, not a loader this install keeps)"
+        rm -rf -- "$path"
+    done
+    return 0
+}
+
+# An entry this installer wrote on an ESP it shares with an earlier Otter
+# install points at a root partition that no longer exists: an alongside
+# reinstall into a reformatted partition gets a new PARTUUID, and the takeover
+# deletes its own partitions outright. The entry that replaced it goes in the
+# same directory, so anything else named otter-*.conf is last time's and goes.
+prune_otter_entries() {
+    local mnt=$1 keep=$2 entry
+    for entry in "$mnt"/loader/entries/otter-*.conf; do
+        [[ -e $entry ]] || continue
+        [[ ${entry##*/} == "$keep" ]] && continue
+        info "bootloader: dropping the previous Otter entry /loader/entries/${entry##*/}"
+        rm -f -- "$entry"
+    done
+    return 0
+}
+
+# The disk carries its own installer: partition 3 is a FAT32 volume labelled
+# OTTERISO and the ISO file lives on it as /otter.iso. systemd-boot cannot read
+# inside an ISO, so the menu entry starts a kernel and an initramfs from the ESP
+# and hands the kernel the ISO's partition: archiso's hook loop-mounts the file
+# and the installer runs from the disk. The pair is copied from the live medium
+# this install is running from, which is the same image.
+#
+# The ISO file itself is not on a USB medium - the stick is the image, not a
+# file inside it - so it is copied when one is named in OTTER_ISO_SOURCE (a file
+# or a block device holding the image) or found on the live medium's mount, and
+# the entry is written either way: a later copy to /otter.iso is all it needs.
+# live_iso_kernel -> "vmlinuz-... initramfs-...", the kernel pair on the live
+# medium. Not a fixed name: the profile names them after the kernel package
+# (vmlinuz-linux-cachyos here), and an image built with another kernel would
+# otherwise get a menu entry pointing at nothing.
+live_iso_kernel() {
+    local src=${OTTER_LIVE_MEDIA:-/run/archiso/bootmnt} k i
+    # The image keeps them under its install directory (boot/x86_64/ here, but
+    # otter/boot/x86_64/ on the ISO this profile builds), so search from the
+    # medium's root rather than from one fixed path.
+    k=$(find "$src" -maxdepth 4 -type f -name 'vmlinuz-*' -print -quit 2>/dev/null || true)
+    i=$(find "$src" -maxdepth 4 -type f -name 'initramfs-*.img' -print -quit 2>/dev/null || true)
+    [[ -n $k && -n $i ]] || return 1
+    printf '%s %s\n' "$k" "$i"
+}
+
+# The image's own directory under the medium, which is what archisobasedir has
+# to name: an initramfs told the wrong one mounts the ISO and then finds no root
+# filesystem in it ("no root file system image found", dropped to a rescue
+# shell). This profile's ISO keeps everything under otter/, upstream archiso
+# under arch/, so it is read from where the kernel pair was found.
+iso_basedir() {
+    local source=$1 k=$2 rel
+    rel=${k#"$source"/}
+    if [[ $rel == "$k" || $rel != */* ]]; then
+        printf 'arch\n'
+        return 0
+    fi
+    printf '%s\n' "${rel%%/*}"
+}
+
+install_iso_boot_entry() {
+    local mnt=$TARGET/boot source=${OTTER_LIVE_MEDIA:-/run/archiso/bootmnt} iso_uuid entry isofile mount size have
+    local pair k i basedir
+    [[ -n ${ISO_PART:-} ]] || return 0
+    [[ -b $ISO_PART ]] || return 0
+
+    if ! pair=$(live_iso_kernel); then
+        die "the live medium has no kernel pair under $source/boot: the ISO partition $ISO_PART would get a menu entry that starts nothing"
+    fi
+    k=${pair% *}
+    i=${pair#* }
+    basedir=$(iso_basedir "$source" "$k")
+    [[ -d $source/$basedir ]] ||
+        die "the live medium has no /$basedir: the installer entry would point the initramfs at a directory that is not in the image"
+    iso_uuid=$(blkid -s PARTUUID -o value "$ISO_PART" 2>/dev/null || true)
+    if [[ -z $iso_uuid ]]; then
+        warn "cannot read $ISO_PART's PARTUUID: the ISO partition gets no boot entry"
+        return 0
+    fi
+
+    install -d -m 0755 "$mnt/$ESP_OWN_DIR/iso"
+    install -m 0644 "$k" "$mnt/$ESP_OWN_DIR/iso/${k##*/}"
+    install -m 0644 "$i" "$mnt/$ESP_OWN_DIR/iso/${i##*/}"
+    entry=$mnt/loader/entries/otter-iso.conf
+    install -d -m 0755 "$mnt/loader/entries"
+    {
+        printf 'title   Otter installer (this disk)\n'
+        printf 'linux   /%s/iso/%s\n' "$ESP_OWN_DIR" "${k##*/}"
+        printf 'initrd  /%s/iso/%s\n' "$ESP_OWN_DIR" "${i##*/}"
+        printf 'options archisobasedir=%s img_dev=/dev/disk/by-partuuid/%s img_loop=/otter.iso cow_spacesize=1G console=tty0 console=ttyS0,115200n8\n' "$basedir" "$iso_uuid"
+    } >"$entry"
+    info "bootloader: entry /loader/entries/otter-iso.conf boots the ISO on $ISO_PART"
+
+    isofile=${OTTER_ISO_SOURCE:-}
+    if [[ -z $isofile ]]; then
+        isofile=$(find "$source" -maxdepth 1 -type f -name '*.iso' -print -quit 2>/dev/null || true)
+    fi
+    if [[ -z $isofile ]]; then
+        warn "no ISO file to put on $ISO_PART: copy one there as /otter.iso and the entry above boots it"
+        return 0
+    fi
+    [[ -e $isofile ]] || { warn "$isofile does not exist: $ISO_PART holds no ISO yet"; return 0; }
+    mount=$(mktemp -d)
+    if ! mount "$ISO_PART" "$mount" 2>/dev/null; then
+        rmdir "$mount"
+        warn "cannot mount $ISO_PART: no ISO copied, the entry is still there"
+        return 0
+    fi
+    # Numbers only: esp_free_bytes prints nothing when it cannot mount, and an
+    # empty or non-numeric operand aborts the arithmetic, which reads as a
+    # product crash in the middle of the last phase.
+    have=$(esp_free_bytes "$ISO_PART" 2>/dev/null || true)
+    [[ $have =~ ^[0-9]+$ ]] || have=0
+    size=$(stat -c %s -- "$isofile" 2>/dev/null || true)
+    [[ $size =~ ^[0-9]+$ ]] || size=0
+    if (( size > have )); then
+        warn "$isofile ($(human_size "$size")) does not fit on $ISO_PART ($(human_size "$have") free)"
+    elif dd if="$isofile" of="$mount/otter.iso" bs=4M status=none; then
+        sync
+        size=$(stat -c %s "$mount/otter.iso" 2>/dev/null || echo 0)
+        info "iso partition: $isofile copied to $ISO_PART as /otter.iso ($(human_size "$size"))"
+    else
+        warn "copying $isofile to $ISO_PART failed: the entry is there, the file is not"
+    fi
+    umount "$mount" 2>/dev/null || true
+    rmdir "$mount" 2>/dev/null || true
+    return 0
+}
+
+# dead_efi_entry_ids <disk> -> "ID:label" for every firmware entry that names
+# this disk's GPT GUID, minus Otter's own.
+#
+# A takeover rewrites the partition table, so an entry whose device path carries
+# this disk's GPT GUID now points at a partition that is gone: the previous boot
+# loader's, another operating system's, a rescue run's. Deleting them is what
+# makes "one boot path" true rather than a menu with options that lead nowhere.
+# An entry for another *disk* is not this install's business and stays.
+dead_efi_entry_ids() {
+    local disk=$1 guid
+    command -v efibootmgr >/dev/null 2>&1 || return 0
+    [[ -d /sys/firmware/efi/efivars ]] || return 0
+    guid=$(sgdisk -p "$disk" 2>/dev/null | sed -n 's/^Disk identifier (GUID): //p' | head -n1 | tr 'A-F' 'a-f')
+    [[ -n $guid ]] || return 0
+    efibootmgr -v 2>/dev/null |
+        awk -v guid="$guid" 'BEGIN { IGNORECASE = 1 }
+            /^Boot[0-9A-Fa-f]{4}/ && index(tolower($0), "hd(") && index(tolower($0), guid) {
+                id = substr($1, 5, 4)
+                $1 = ""
+                sub(/^[*[:space:]]+/, "")
+                sub(/[[:space:]]+HD\(.*$/, "")
+                printf "%s:%s\n", id, $0
+            }' |
+        grep -v '^[0-9A-Fa-f]*:Otter$' || true
+}
+
+remove_dead_efi_entries() {
+    local disk=$1 entry id label
+    while IFS= read -r entry; do
+        [[ -n $entry ]] || continue
+        id=${entry%%:*}
+        label=${entry#*:}
+        info "firmware: removing boot entry '$label' ($id): its partition is being deleted"
+        efibootmgr -b "$id" -B >/dev/null 2>&1 || true
+    done < <(dead_efi_entry_ids "$disk")
+    return 0
+}
+
+otter_efi_entry_count() {
+    command -v efibootmgr >/dev/null 2>&1 || return 0
+    [[ -d /sys/firmware/efi/efivars ]] || return 0
+    efibootmgr 2>/dev/null | grep -cE '^Boot[0-9A-Fa-f]+\*? Otter([[:space:]]|$)' || true
+}
+
+# A takeover ends with exactly one Otter entry. The old ones point at a loader
+# that has just been deleted, so removing them loses nothing; another OS's entry
+# is left alone (it points at a partition this install deleted, but deleting
+# firmware entries is not this installer's business).
+remove_otter_efi_entries() {
+    local ids id
+    command -v efibootmgr >/dev/null 2>&1 || return 0
+    [[ -d /sys/firmware/efi/efivars ]] || return 0
+    ids=$(efibootmgr 2>/dev/null | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*\{0,1\} Otter\([[:space:]].*\)\{0,1\}$/\1/p')
+    for id in $ids; do
+        efibootmgr -b "$id" -B >/dev/null 2>&1 || true
+    done
+    return 0
 }
 
 # UEFI on an ESP that belongs to the machine's existing system.
@@ -1312,6 +1861,7 @@ install_boot_uefi_alongside() {
     # entry that lands in a menu whose default is the other system would be a
     # lie.
     install -d -m 0755 "$TARGET/boot/loader/entries" "$TARGET/$(kern_subdir)"
+    prune_otter_entries "$TARGET/boot" "$name"
     boot_entry "$KERNEL" "$uuid" "$(kernel_entry_prefix)" >"$entry"
     if ((shared)); then
         BOOT_ENTRY_WAY=shared
@@ -1409,6 +1959,48 @@ assert_boot() {
                     die "partition 1 of $DISK is not an EFI system partition"
                 [[ -d /sys/firmware/efi ]] ||
                     die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a disk with no loader the firmware can start"
+                if ((KEEP_ESP)); then
+                    [[ -f $TARGET/boot/loader/entries/otter-iso.conf ]] ||
+                        die "/loader/entries/otter-iso.conf is missing: the disk would not boot the installer on $ISO_PART"
+                    grep -qF "img_dev=/dev/disk/by-partuuid/" -- "$TARGET/boot/loader/entries/otter-iso.conf" ||
+                        die "the ISO entry does not name the partition it boots: it would look for the ISO on the wrong disk"
+                    local iso_kernel iso_initrd
+                    iso_kernel=$(sed -n 's/^linux *//p' "$TARGET/boot/loader/entries/otter-iso.conf" | head -n1)
+                    iso_initrd=$(sed -n 's/^initrd *//p' "$TARGET/boot/loader/entries/otter-iso.conf" | head -n1)
+                    [[ -f $TARGET/boot/$iso_kernel && -f $TARGET/boot/$iso_initrd ]] ||
+                        die "the ISO entry names $iso_kernel and $iso_initrd, which are not on the ESP: the menu entry would start nothing"
+                    # One Otter entry that starts this install, one that starts
+                    # the installer on the disk: nothing else named otter-*.
+                    local entries
+                    entries=$(find "$TARGET/boot/loader/entries" -maxdepth 1 -name 'otter*.conf' -printf '%f\n' | sort | tr '\n' ' ')
+                    [[ $entries == "otter-iso.conf otter.conf " || $entries == "otter.conf otter-iso.conf " ]] ||
+                        die "the ESP lists unexpected Otter entries ($entries): a reinstall must replace the one it wrote, not add to it"
+                    [[ ! -e $TARGET/boot/EFI/limine && ! -e $TARGET/boot/limine.conf ]] ||
+                        die "the previous system's Limine is still on the ESP: a takeover must leave no other loader behind"
+                    # /EFI/otter is this install's own directory now (it holds the
+                    # ISO entry's kernel), so the check is that nothing from the
+                    # previous install survived inside it.
+                    [[ -z $(find "$TARGET/boot/EFI/otter" -mindepth 1 -maxdepth 1 ! -name iso -print -quit 2>/dev/null) ]] ||
+                        die "files from the previous Otter install are still in /EFI/otter: the takeover must replace them"
+                    # bootctl creates an empty /EFI/Linux for its UKI tooling, so
+                    # the question is whether anything is inside it, not whether
+                    # the directory exists.
+                    [[ -z $(find "$TARGET/boot/EFI/Linux" -name '*.efi' -print -quit 2>/dev/null) ]] ||
+                        die "UKIs are still on the ESP: the previous system's kernels must be removed"
+                    [[ $(otter_efi_entry_count) -le 1 ]] ||
+                        die "the firmware lists more than one Otter boot entry after a takeover"
+                    local dead
+                    dead=$(dead_efi_entry_ids "$DISK")
+                    [[ -z $dead ]] ||
+                        die "the firmware still lists boot entries for partitions this install deleted ($(tr '\n' ' ' <<<"$dead")): the menu would offer systems that are gone"
+                    local stray
+                    # EFI/Linux is bootctl's own empty directory (checked above
+                    # for UKIs), so it is not a leftover loader.
+                    stray=$(find "$TARGET/boot/EFI" -mindepth 1 -maxdepth 1 \
+                        ! -name systemd ! -name BOOT ! -name otter ! -name Linux -printf '%f ' 2>/dev/null)
+                    [[ -z $stray ]] ||
+                        die "the ESP still holds /EFI/$stray, a loader whose operating system this disk no longer has"
+                fi
             fi
             ;;
         bios)
@@ -1425,6 +2017,42 @@ assert_boot() {
             ;;
         *) die "internal: unknown firmware '$fw'" ;;
     esac
+
+    if ((ENCRYPT)); then
+        local entry
+        case $fw in
+            uefi)
+                if alongside; then
+                    entry=$TARGET/boot/loader/entries/$(entry_name)
+                else
+                    entry=$TARGET/boot/loader/entries/otter.conf
+                fi
+                ;;
+            bios) entry=$TARGET/boot/grub/grub.cfg ;;
+        esac
+        grep -qF "cryptdevice=PARTUUID=$ROOT_PARTUUID:$CRYPT_NAME" -- "$entry" ||
+            die "the loader entry does not name the encrypted root's container: the machine would not ask for a passphrase and would fail to mount /"
+        grep -qF "root=/dev/mapper/$CRYPT_NAME" -- "$entry" ||
+            die "the loader entry does not mount the opened container as /: the machine would not reach its root"
+        luks_mapping_open ||
+            die "the root container is not open: the bootloader phase was written against a root that is not there"
+        if command -v lsinitcpio >/dev/null 2>&1; then
+            local listing keymap
+            listing=$(lsinitcpio "$TARGET/$KERNEL_DIR/initramfs-$KERNEL.img" 2>/dev/null || true)
+            grep -q 'cryptsetup' <<<"$listing" ||
+                die "the initramfs has no cryptsetup: the machine could not open its root at boot"
+            keymap=$(sed -n 's/^KEYMAP=//p' "$TARGET/etc/vconsole.conf" 2>/dev/null | head -n1)
+            [[ -n $keymap ]] ||
+                die "the installed system has no KEYMAP: the passphrase prompt would use whatever layout the initramfs defaults to"
+            # Two shapes: mkinitcpio's keymap hook compiles the map with
+            # loadkeys and ships /keymap.bin, older hooks copy
+            # /usr/share/kbd/keymaps/.../<KEYMAP>.map(.gz). Either is a keymap a
+            # passphrase can be typed through; neither means the prompt uses
+            # whatever layout the console defaults to.
+            initramfs_has_keymap "$TARGET/$KERNEL_DIR/initramfs-$KERNEL.img" ||
+                die "the initramfs carries no keymap (/keymap.bin or /${keymap}.map): a passphrase typed in another layout would not open the root"
+        fi
+    fi
 }
 
 # Room check for a shared ESP, re-measured at the moment it matters: the plan

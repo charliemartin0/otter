@@ -36,6 +36,9 @@ installer prints on the console, in order:
 - `EFI system partition (number, or /dev/...; Enter for 1)`
 - `Role (server or client)`
 - `Host name`
+- `Encrypt the root filesystem (LUKS2)?`
+- `Root encryption passphrase: `
+- `Passphrase for the encrypted root: `
 
 ## The flags, as `otter-installer --help` prints them
 
@@ -44,11 +47,11 @@ usage: otter-installer [--auto] [--resume] [--phase NAME] [--target DEV] [--role
          [--hostname NAME] [options]
 
 Installs otter from the live ISO onto one disk, or into a partition or free
-space alongside what the machine already has. On the default path it asks three
-things - the disk, the role (server or client) and the host name - and every
-answer has a default Enter accepts. It installs in five recorded phases
-(partition, base, packages, configure, bootloader) and ends on a screen that
-says what the machine does next.
+space alongside what the machine already has. On the default path it asks the
+disk, the role (server or client) and the host name, and - on a UEFI console -
+whether to encrypt the root, and every answer has a default Enter accepts. It
+installs in five recorded phases (partition, base, packages, configure,
+bootloader) and ends on a screen that says what the machine does next.
 
   --auto              install without a console, taking the same defaults on
                       the same code path (the first disk, role server, host
@@ -68,6 +71,14 @@ says what the machine does next.
   --free SIZE         with a whole disk as the target, create one partition of
                       SIZE (40G) in the disk's free space instead of taking the
                       disk: no existing partition is moved or resized.
+  --keep-esp          replace everything on the whole disk EXCEPT partition 1,
+                      the existing EFI system partition. Every other partition
+                      is deleted and the space becomes one root plus a 2 GiB
+                      FAT32 ISO partition (OTTERISO) at the end of the disk; the
+                      ESP's previous loaders, UKIs and menus are removed and
+                      systemd-boot with exactly one Otter entry is written.
+                      UEFI only, and destructive in a way the plan screen spells
+                      out. This is the one-disk migration shape.
   --esp DEV           the EFI system partition an alongside install adds its
                       loader to. Default: the only ESP the machine has, or the
                       one on the target's disk.
@@ -88,6 +99,19 @@ says what the machine does next.
                       pass it (argv is visible to ps).
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
+  --encrypt           put the root filesystem inside a LUKS2 container instead
+                      of directly on the partition. The passphrase is asked at
+                      the console (echo off) and again at every boot; --auto
+                      takes it from OTTER_LUKS_PASSPHRASE, and is the only way
+                      an unattended install turns encryption on. Needs UEFI.
+  --no-encrypt        install an unencrypted root even where the role's default
+                      is to encrypt (a client). Needs no prompt.
+  --keep-esp          take over a disk that already boots something: keep its
+                      EFI system partition (partition 1), delete every other
+                      partition, and make one root plus a 2 GiB OTTERISO
+                      partition at the end. Removes the previous system's
+                      loaders and UKIs from the ESP. Nothing on it is converted
+                      in place: the existing files are deleted, not encrypted.
   --force             install again from scratch, even when the disk already
                       carries a finished otter install. It prints the answers
                       that install recorded and asks before using them: Enter
@@ -120,15 +144,15 @@ Measured on this machine when this page was written:
 
 | what | where | size | why it is not on the other side |
 | --- | --- | --- | --- |
-| `Projects/otter` | `/home/otter/Projects/otter` | 59M | the main checkout: unpushed branches and stashes live only here |
-| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 2.5G | one worktree per crew thread: uncommitted work is not in any remote |
-| `.capy/drive` | `/home/otter/.capy/drive` | 33M | the crew drive: every report, plan and handoff the crew has written |
-| `.ssh` | `/home/otter/.ssh` | 16K | this machine keys; a key that is not backed up is a key to revoke |
+| `Projects/otter` | `/home/otter/Projects/otter` | 47M | the main checkout: unpushed branches and stashes live only here |
+| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 2.1G | one worktree per crew thread: uncommitted work is not in any remote |
+| `.capy/drive` | `/home/otter/.capy/drive` | 104M | the crew drive: every report, plan and handoff the crew has written |
+| `.ssh` | `/home/otter/.ssh` | 24K | this machine keys; a key that is not backed up is a key to revoke |
 | `.config/gh` | `/home/otter/.config/gh` | 12K | gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token |
-| `.config/Capy` | `/home/otter/.config/Capy` | 45M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
+| `.config/Capy` | `/home/otter/.config/Capy` | 68M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
 | `.config/chromium` | `/home/otter/.config/chromium` | 169M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `.config/mozilla` | `/home/otter/.config/mozilla` | 81M | browser profile: bookmarks, sessions, passwords if you let it save them |
-| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 228M | browser profile: bookmarks, sessions, passwords if you let it save them |
+| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 380M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `lvp.png` | `/home/otter/lvp.png` | 108K | a file in the home directory: nothing regenerates it |
 | `otter-target.png` | `/home/otter/otter-target.png` | 112K | a file in the home directory: nothing regenerates it |
 | `settings.stripped` | `/home/otter/settings.stripped` | 45M | a file in the home directory: nothing regenerates it |

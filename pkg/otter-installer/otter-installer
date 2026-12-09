@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # otter-installer - install otter from the live ISO.
 #
-# Three questions - the disk, the role, the host name - and everything else is
-# derived: the admin account is `otter`, its password is generated, the tailnet
+# Three questions - the disk, the role, the host name - plus, on a UEFI console,
+# whether to encrypt the root, and everything else is derived: the admin account is `otter`, its password is generated, the tailnet
 # is not joined here (pairing and `otter-client join` own that), and no package
 # is ever chosen at a prompt.
 #
@@ -16,7 +16,9 @@
 # (lib/target.sh). A whole disk is the default; a partition, or free space on a
 # disk, installs alongside the machine's existing system instead of over it
 # (--target /dev/nvme0n1p5, --free 40G), and that path writes nothing outside
-# the partition it was given. No LVM, no encryption, no btrfs subvolumes.
+# the partition it was given. A UEFI install can put that root inside a LUKS2
+# container (--encrypt, or the fourth question), and the passphrase is asked at
+# every boot; the ESP stays unencrypted. No LVM, no btrfs subvolumes.
 #
 # Reached from the live console: /root/.bash_profile runs it on tty1 and on the
 # serial console, so a headless machine reaches it too. Exiting it leaves a
@@ -34,6 +36,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 . "$libdir/state.sh"
 # shellcheck source=/dev/null
 . "$libdir/target.sh"
+# shellcheck source=/dev/null
+. "$libdir/crypt.sh"
 # shellcheck source=/dev/null
 . "$libdir/role.sh"
 # shellcheck source=/dev/null
@@ -55,6 +59,8 @@ RESUME=0
 FORCE=0
 NO_REBOOT=0
 ONLY_PHASE=
+ENCRYPT_ARG=
+KEEP_ESP_ARG=0
 
 DISK=
 ROLE=
@@ -87,11 +93,11 @@ usage: $prog [--auto] [--resume] [--phase NAME] [--target DEV] [--role ROLE]
          [--hostname NAME] [options]
 
 Installs otter from the live ISO onto one disk, or into a partition or free
-space alongside what the machine already has. On the default path it asks three
-things - the disk, the role (server or client) and the host name - and every
-answer has a default Enter accepts. It installs in five recorded phases
-(partition, base, packages, configure, bootloader) and ends on a screen that
-says what the machine does next.
+space alongside what the machine already has. On the default path it asks the
+disk, the role (server or client) and the host name, and - on a UEFI console -
+whether to encrypt the root, and every answer has a default Enter accepts. It
+installs in five recorded phases (partition, base, packages, configure,
+bootloader) and ends on a screen that says what the machine does next.
 
   --auto              install without a console, taking the same defaults on
                       the same code path (the first disk, role server, host
@@ -111,6 +117,14 @@ says what the machine does next.
   --free SIZE         with a whole disk as the target, create one partition of
                       SIZE (40G) in the disk's free space instead of taking the
                       disk: no existing partition is moved or resized.
+  --keep-esp          replace everything on the whole disk EXCEPT partition 1,
+                      the existing EFI system partition. Every other partition
+                      is deleted and the space becomes one root plus a 2 GiB
+                      FAT32 ISO partition (OTTERISO) at the end of the disk; the
+                      ESP's previous loaders, UKIs and menus are removed and
+                      systemd-boot with exactly one Otter entry is written.
+                      UEFI only, and destructive in a way the plan screen spells
+                      out. This is the one-disk migration shape.
   --esp DEV           the EFI system partition an alongside install adds its
                       loader to. Default: the only ESP the machine has, or the
                       one on the target's disk.
@@ -131,6 +145,19 @@ says what the machine does next.
                       pass it (argv is visible to ps).
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
+  --encrypt           put the root filesystem inside a LUKS2 container instead
+                      of directly on the partition. The passphrase is asked at
+                      the console (echo off) and again at every boot; --auto
+                      takes it from OTTER_LUKS_PASSPHRASE, and is the only way
+                      an unattended install turns encryption on. Needs UEFI.
+  --no-encrypt        install an unencrypted root even where the role's default
+                      is to encrypt (a client). Needs no prompt.
+  --keep-esp          take over a disk that already boots something: keep its
+                      EFI system partition (partition 1), delete every other
+                      partition, and make one root plus a 2 GiB OTTERISO
+                      partition at the end. Removes the previous system's
+                      loaders and UKIs from the ESP. Nothing on it is converted
+                      in place: the existing files are deleted, not encrypted.
   --force             install again from scratch, even when the disk already
                       carries a finished otter install. It prints the answers
                       that install recorded and asks before using them: Enter
@@ -245,6 +272,7 @@ on_exit() {
     local rc=$?
     ts_stop
     cleanup_live_mounts
+    luks_forget_passphrase
 
     if (( rc != 0 )) && [[ -n $CURRENT_PHASE ]] && mountpoint -q "$TARGET"; then
         FAILED_PHASE=$CURRENT_PHASE
@@ -276,7 +304,7 @@ on_exit() {
 }
 
 # ---------------------------------------------------------------------------
-# The three questions. Every one has a default Enter accepts, and each is
+# The questions. Every one has a default Enter accepts, and each is
 # skipped when the matching flag answered it already, which is what --auto and
 # a script use: the answers come from somewhere else, the code below does not.
 
@@ -290,6 +318,10 @@ resolve_target() {
         return 1
     fi
     if device_attrs "$dev" && [[ $DEV_TYPE == part ]]; then
+        if ((KEEP_ESP)); then
+            warn "--keep-esp needs a whole disk: it keeps partition 1 and replaces the rest of that disk"
+            return 1
+        fi
         if [[ -n $FREE_ARG ]]; then
             warn "--free needs a whole disk; '$dev' is a partition"
             return 1
@@ -307,6 +339,16 @@ resolve_target() {
         return 0
     fi
     DISK=$dev
+    if ((KEEP_ESP)); then
+        if [[ -n $FREE_ARG ]]; then
+            warn "--keep-esp and --free cannot be combined: --keep-esp already decides the whole layout"
+            return 1
+        fi
+        if ! problem=$(keeping_esp_problem "$DISK"); then
+            warn "--keep-esp cannot use $DISK: $problem"
+            return 1
+        fi
+    fi
     if [[ -n $FREE_ARG ]]; then
         if ! problem=$(free_space_problem "$DISK" "$FREE_ARG"); then
             warn "'$DISK' cannot take a $FREE_ARG partition: $problem"
@@ -462,6 +504,10 @@ $(lsblk -o NAME,SIZE,TYPE,MODEL 2>&1 | sed 's/^/      /')"
             TARGET_MODE=disk
             TARGET_DESCRIPTION=
             problem=$(target_problem "$DISK") || die "the first disk is not installable: $problem"
+            if ((KEEP_ESP)); then
+                problem=$(keeping_esp_problem "$DISK") ||
+                    die "--keep-esp cannot use $DISK: $problem"
+            fi
             DISK_DESCRIPTION="${sizes[0]}, ${models[0]}"
             info "auto: disk $DISK (the first of ${#paths[@]})"
         fi
@@ -560,6 +606,79 @@ choose_hostname() {
     HOSTNAME=$answer
 }
 
+
+# The fourth question: whether the root filesystem lives inside a LUKS2
+# container. Its default follows the role (lib/crypt.sh): a client - a laptop
+# somebody carries - offers yes, a server - a headless box in a cupboard, where
+# a passphrase at every boot is hostile - offers no. --encrypt and --no-encrypt
+# answer it without a console; an unattended install never asks, and only
+# --encrypt turns encryption on there. A BIOS console is not offered it: its
+# /boot is inside the root filesystem, so the loader would have to decrypt the
+# root before it could read its own menu, and that path is not proven.
+choose_encryption() {
+    local default=n psk='' how=''
+
+    if [[ $FW != uefi ]]; then
+        if [[ $ENCRYPT_ARG == yes ]]; then
+            die "an encrypted root needs a UEFI install: this console booted in BIOS/legacy mode,
+    where /boot is inside the root filesystem and the boot loader would have to
+    decrypt the LUKS2 container before it could read its own menu - a path this
+    installer has not proven. Reboot the ISO in UEFI mode, or install without
+    --encrypt. Nothing was changed."
+        fi
+        ENCRYPT=0
+        return 0
+    fi
+
+    step "Encryption"
+    say "  The root filesystem can live inside a LUKS2 container: the kernel asks"
+    say "  for a passphrase at this console before the root is mounted, and nothing"
+    say "  on the disk is readable without it."
+    say "  The default for a $ROLE here is $(case $(encryption_default_for_role "$ROLE") in y) printf 'yes' ;; *) printf 'no' ;; esac)."
+    local root_part=${ROOT_PART:-$(part_path "${DISK:-/dev/vda}" 2)}
+    if alongside; then
+        say "  Only $root_part - the new Otter root - is encrypted. The EFI system"
+        say "  partition and the system already on this machine are untouched."
+    else
+        say "  $root_part becomes the encrypted root. The ESP is not encrypted: the"
+        say "  kernel has to be readable before anybody can type a passphrase."
+    fi
+    say ""
+
+    if [[ $ENCRYPT_ARG == yes ]]; then
+        ENCRYPT=1
+    elif [[ $ENCRYPT_ARG == no ]]; then
+        ENCRYPT=0
+    elif ((AUTO)); then
+        ENCRYPT=0
+        info "encryption: off (--auto never asks; --encrypt is the only way on)"
+        return 0
+    else
+        default=$(encryption_default_for_role "$ROLE")
+        if ask_yn "Encrypt the root filesystem (LUKS2)?" "$default"; then
+            ENCRYPT=1
+        else
+            ENCRYPT=0
+        fi
+    fi
+
+    if ((ENCRYPT)); then
+        require_cryptsetup
+        how='asked at the console, echo off'
+        if ((AUTO)); then
+            psk=${OTTER_LUKS_PASSPHRASE:-}
+            ((${#psk} >= MIN_PASSPHRASE_LENGTH)) ||
+                die "--auto with --encrypt needs OTTER_LUKS_PASSPHRASE in the environment
+    (at least $MIN_PASSPHRASE_LENGTH characters; never argv, and never a file in the
+    installed system). Nothing was changed."
+            how='from OTTER_LUKS_PASSPHRASE'
+        fi
+        info "encryption: LUKS2 on $root_part, passphrase $how"
+    else
+        info "encryption: none"
+    fi
+}
+
 # What a whole-disk install is about to destroy, partition by partition. The
 # screen above says "erased completely"; this says what that means on this disk,
 # because a reinstall's disk holds the machine's other system, the Otter root
@@ -578,6 +697,7 @@ show_erase_inventory() {
     fi
     printf '  %-12s %s\n' "" "every one of them, and every file on them: this installer"
     printf '  %-12s %s\n' "" "cannot undo it, and it does not back anything up first"
+
 }
 
 # Exactly what will and will not be written, before anything is. For a whole
@@ -586,20 +706,32 @@ show_erase_inventory() {
 # left alone - because "alongside" is a promise the person cannot check until
 # afterwards.
 show_plan() {
-    local wait=5 esp_size='' have=''
+    local wait=5 esp_size='' have='' plan_root
+    plan_root=$ROOT_PART
+    [[ -z $plan_root && -n $DISK ]] && plan_root=$(part_path "$DISK" 2)
     step "Plan"
     if alongside; then
         wait=10
         case $TARGET_MODE in
             partition)
-                printf '  %-12s %s\n' "installs into" "$ROOT_PART ($TARGET_DESCRIPTION), formatted ext4"
-                printf '  %-12s %s\n' "" "and labelled otter-root: it becomes this machine's Otter root"
+                if ((ENCRYPT)); then
+                    printf '  %-12s %s\n' "installs into" "$ROOT_PART ($TARGET_DESCRIPTION), LUKS2-encrypted"
+                    printf '  %-12s %s\n' "" "ext4 labelled otter-root inside the container: it becomes this"
+                    printf '  %-12s %s\n' "" "machine's Otter root"
+                else
+                    printf '  %-12s %s\n' "installs into" "$ROOT_PART ($TARGET_DESCRIPTION), formatted ext4"
+                    printf '  %-12s %s\n' "" "and labelled otter-root: it becomes this machine's Otter root"
+                fi
                 printf '  %-12s %s\n' "partition" "the table on $DISK is not changed: no partition is created,"
                 printf '  %-12s %s\n' "" "resized, moved or renumbered"
                 ;;
             space)
                 printf '  %-12s %s\n' "installs into" "one new $FREE_SIZE partition in the free space on $DISK,"
-                printf '  %-12s %s\n' "" "formatted ext4 and labelled otter-root"
+                if ((ENCRYPT)); then
+                    printf '  %-12s %s\n' "" "LUKS2-encrypted, with ext4 labelled otter-root inside it"
+                else
+                    printf '  %-12s %s\n' "" "formatted ext4 and labelled otter-root"
+                fi
                 printf '  %-12s %s\n' "partition" "the table on $DISK gains that one partition; every existing"
                 printf '  %-12s %s\n' "" "partition keeps its number, its start and its size"
                 ;;
@@ -612,11 +744,39 @@ show_plan() {
         printf '  %-12s %s\n' "" "has no loader of its own to list the entry in"
         printf '  %-12s %s\n' "not touched" "any other partition, on this disk or any other; your existing"
         printf '  %-12s %s\n' "" "boot loader, its menu entries and its default entry; the live medium"
+    elif ((KEEP_ESP)); then
+        wait=10
+        printf '  %-12s %s\n' "disk" "$DISK${DISK_DESCRIPTION:+ ($DISK_DESCRIPTION)}"
+        printf '  %-12s %s\n' "keeps" "$(part_path "$DISK" 1), the existing EFI system partition:"
+        printf '  %-12s %s\n' "" "never formatted; its contents are rewritten as described below"
+        printf '  %-12s %s\n' "deletes" "every other partition on this disk, and everything on them:"
+        gpt_partition_summary "$DISK" | sed 's/^/                     /'
+        printf '  %-12s %s\n' "creates" "$(part_path "$DISK" 2): everything else as one root, labelled"
+        printf '  %-12s %s\n' "" "otter-root$( ((ENCRYPT)) && printf ' inside a LUKS2 container' || true)"
+        printf '  %-12s %s\n' "" "$(part_path "$DISK" 3): $ISO_PART_SIZE of FAT32 labelled OTTERISO, at the"
+        printf '  %-12s %s\n' "" "end of the disk, for the installer that travels with it"
+        printf '  %-12s %s\n' "esp" "removes the previous system's loaders, UKIs and menus"
+        printf '  %-12s %s\n' "" "(Limine, rEFInd, GRUB, systemd-boot, EFI/Linux, the previous"
+        printf '  %-12s %s\n' "" "Otter directory and other loader entries), then writes"
+        printf '  %-12s %s\n' "" "systemd-boot and exactly one firmware entry 'Otter'."
+        printf '  %-12s %s\n' "" "Anything not named here is left alone."
     else
         printf '  %-12s %s\n' "disk" "$DISK${DISK_DESCRIPTION:+ ($DISK_DESCRIPTION)}, erased completely"
         show_erase_inventory "$DISK"
     fi
     printf '  %-12s %s\n' "firmware" "$(plan_firmware_summary "$FW")"
+    if ((ENCRYPT)); then
+        printf '  %-12s %s\n' "encrypted" "$plan_root: LUKS2, the passphrase is typed at every boot"
+        if alongside; then
+            printf '  %-12s %s\n' "" "only that partition is encrypted: the ESP, the existing"
+            printf '  %-12s %s\n' "" "system and its boot loader are not touched"
+        else
+            printf '  %-12s %s\n' "" "the ESP stays unencrypted, because the kernel has to be"
+            printf '  %-12s %s\n' "" "readable before a passphrase can be typed"
+        fi
+    else
+        printf '  %-12s %s\n' "encrypted" "no (--encrypt installs a LUKS2 root)"
+    fi
     printf '  %-12s %s\n' "role" "$ROLE, tag $(role_tag "$ROLE")"
     printf '  %-12s %s\n' "host name" "$HOSTNAME"
     printf '  %-12s %s\n' "admin" "$ADMIN_USER (password generated; --admin-password overrides)"
@@ -625,7 +785,7 @@ show_plan() {
     say ""
     if [[ $ROLE == client ]]; then
         local bytes
-        bytes=$(device_bytes "$ROOT_PART" 2>/dev/null || true)
+        bytes=$(device_bytes "$plan_root" 2>/dev/null || true)
         if [[ -n $bytes ]] && ((bytes < COMFORT_ROOT_BYTES)); then
             say "  note: $(human_size "$bytes") is tight for a desktop client; 20G or more"
             say "  is comfortable."
@@ -679,6 +839,9 @@ phase_partition() {
     INSTALL_STARTED=${INSTALL_STARTED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
     state_save || die "cannot record the install plan on $DISK: a resume would have nothing to read"
     lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "$DISK" | sed 's/^/  /'
+    if ((ENCRYPT)); then
+        lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "/dev/mapper/$CRYPT_NAME" | sed 's/^/  /'
+    fi
 }
 
 phase_base() {
@@ -759,14 +922,26 @@ phase_configure() {
 
 phase_bootloader() {
     local uuid
-    uuid=$(blkid -s UUID -o value "$ROOT_PART")
-    [[ -n $uuid ]] || die "cannot read the root filesystem's UUID on $ROOT_PART"
+    if ((ENCRYPT)); then
+        [[ -n $ROOT_PARTUUID ]] || read_root_partuuid
+        uuid=$(blkid -s UUID -o value "/dev/mapper/$CRYPT_NAME" 2>/dev/null || true)
+        [[ -n $uuid ]] ||
+            die "cannot read the encrypted root filesystem's UUID inside /dev/mapper/$CRYPT_NAME"
+    else
+        uuid=$(blkid -s UUID -o value "$ROOT_PART")
+        [[ -n $uuid ]] || die "cannot read the root filesystem's UUID on $ROOT_PART"
+    fi
 
     assert_esp_room
+    # A takeover empties the ESP before anything of this install is written to
+    # it: the kernel and initramfs go to the same place the previous system's
+    # pair sits, so cleaning after install_kernel would delete our own.
+    ((KEEP_ESP)) && clean_esp_for_takeover "$TARGET/boot"
     install_kernel
     assert_initramfs_keymap
     if [[ $FW == uefi ]]; then
         install_boot_uefi "$uuid" "$DISK"
+        install_iso_boot_entry
     else
         install_boot_bios "$uuid" "$DISK"
     fi
@@ -931,12 +1106,15 @@ maybe_reboot() {
 do_reboot() {
     sync
     umount -R -- "$TARGET" 2>/dev/null || true
+    luks_close
     rm -f -- "$PIDFILE" "$PHASE_FILE"
     reboot
     sleep 60
 }
 
 already_installed_screen() {
+    local enc=no
+    ((ENCRYPT)) && enc="$ROOT_PART (LUKS2)"
     step "Already installed"
     if alongside; then
         say "  This target already carries a finished otter install:"
@@ -948,6 +1126,7 @@ already_installed_screen() {
     printf '  %-12s %s\n' "firmware" "$(plan_firmware_summary "$FW")"
     printf '  %-12s %s\n' "role" "$ROLE"
     printf '  %-12s %s\n' "host name" "$HOSTNAME"
+    printf '  %-12s %s\n' "encrypted" "$enc"
     printf '  %-12s %s\n' "finished" "$(sed -n 's/^updated=//p' "$(state_path)")"
     say ""
     if alongside; then
@@ -963,8 +1142,9 @@ already_installed_screen() {
 }
 
 resume_screen() {
-    local next
+    local next enc=no
     next=$(phase_next)
+    ((ENCRYPT)) && enc="$ROOT_PART (LUKS2)"
     step "Resuming"
     if alongside; then
         say "  An install is already started in $ROOT_PART, so nothing is wiped."
@@ -975,6 +1155,7 @@ resume_screen() {
     printf '  %-12s %s\n' "firmware" "$(plan_firmware_summary "$FW")"
     printf '  %-12s %s\n' "role" "$ROLE"
     printf '  %-12s %s\n' "host name" "$HOSTNAME"
+    printf '  %-12s %s\n' "encrypted" "$enc"
     printf '  %-12s %s\n' "admin" "$ADMIN_USER"
     printf '  %-12s %s\n' "finished" "${COMPLETED[*]:-nothing}"
     if [[ -n $FAILED_PHASE ]]; then
@@ -1072,6 +1253,9 @@ parse_args() {
                 shift
                 read_ssh_key "${1:-}"
                 ;;
+            --encrypt) ENCRYPT_ARG=yes ;;
+            --no-encrypt) ENCRYPT_ARG=no ;;
+            --keep-esp) KEEP_ESP=1 KEEP_ESP_ARG=1 ;;
             -h | --help) usage; exit 0 ;;
             *) die "unknown argument '$1' (try --help)" ;;
         esac
@@ -1083,7 +1267,7 @@ main() {
     parse_args "$@"
 
     if (( ! AUTO )) && [[ ! -t 0 ]]; then
-        die "no console is attached, so there is nobody to answer the three questions.
+        die "no console is attached, so there is nobody to answer the questions.
     Run '$prog --auto' for an unattended install (same defaults, same code path)."
     fi
 
@@ -1095,8 +1279,9 @@ main() {
 
     say ""
     say "${B}Otter installer${N}"
-    say "Three questions - the disk, the role, the host name - then five phases"
-    say "and a summary:"
+    say "Three questions - the disk, the role, the host name - plus, on a UEFI"
+    say "console, whether to encrypt the root (yes by default on a client, no on a"
+    say "server), then five phases and a summary:"
     say "  ${PHASES[*]}"
     say "UEFI and BIOS both install. A whole disk is erased and laid out as Otter's"
     say "own; a partition (or free space on a disk) installs alongside what is"
@@ -1107,7 +1292,7 @@ main() {
     # machine with no link is asked for a Wi-Fi network here - before a disk is
     # offered for wiping, and before a resume tries to continue. A wired machine
     # has a link, and ensure_network returns without printing anything, which is
-    # what keeps this path at the same three questions.
+    # what keeps this path at the same questions.
     ensure_network
 
     CURRENT_FW=$(firmware_mode)
@@ -1121,6 +1306,18 @@ main() {
         if [[ -n $HOSTNAME_ARG && $HOSTNAME_ARG != "$HOSTNAME" ]]; then
             die "the install found on $DISK was planned for host name $HOSTNAME, not $HOSTNAME_ARG.
     A resume continues that plan; use --force to start again from scratch."
+        fi
+        if ((KEEP_ESP_ARG)) && (( ! FORCE )) && (( ! KEEP_ESP )); then
+            die "the install found on $DISK was planned without --keep-esp (it made its own partition table).
+    A resume continues that plan; use --force to start again with --keep-esp."
+        fi
+        if [[ -n $ENCRYPT_ARG ]] && (( ! FORCE )); then
+            want_encrypt=0
+            [[ $ENCRYPT_ARG == yes ]] && want_encrypt=1
+            if ((want_encrypt != ENCRYPT)); then
+                die "the install found on $DISK was planned $([[ $ENCRYPT == 1 ]] && printf 'with' || printf 'without') an encrypted root, and --$([[ $ENCRYPT_ARG == yes ]] && printf encrypt || printf no-encrypt) asks for the other shape.
+    A resume continues that plan; use --force to start again with a new one."
+            fi
         fi
         if [[ -n $ADMIN_USER_ARG && $ADMIN_USER_ARG != "$ADMIN_USER" ]]; then
             die "the install found on $DISK created the admin account $ADMIN_USER, not $ADMIN_USER_ARG.
@@ -1173,9 +1370,24 @@ main() {
             return 0
         fi
     elif (( RESUME )); then
+        if [[ -n ${PROBE_PROBLEM:-} ]]; then
+            die "$PROBE_PROBLEM.
+    Nothing was finished, so there is nothing to resume yet. Run '$prog' to
+    install (add --encrypt if that container was meant to be encrypted), or
+    '$prog --force' to start again from scratch."
+        fi
         die "no otter install was found, so there is nothing to resume.
     An interrupted install leaves /.otter-install-state on its root filesystem;
     no partition attached carries one. Run '$prog' to install."
+    else
+        # A probe can find a partition that is this installer's own but not a
+        # finished plan - the empty container a run leaves when it stops between
+        # luksFormat and mkfs. Saying so here is what stops the next run from
+        # treating it as either a stranger's disk or a finished machine.
+        [[ -z ${PROBE_PROBLEM:-} ]] ||
+            warn "$PROBE_PROBLEM.
+  This run therefore treats its target as a fresh install. Nothing in that
+  container is finished, and nothing in it is readable until it is opened."
     fi
 
     # A probe that found an otter root with no usable state file resets these;
@@ -1192,6 +1404,7 @@ main() {
         choose_hostname
     fi
     [[ -n $ADMIN_USER_ARG ]] && ADMIN_USER=$ADMIN_USER_ARG
+    choose_encryption
     show_plan
 
     run_phases

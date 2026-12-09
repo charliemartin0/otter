@@ -12,15 +12,36 @@ installer.
 Design: `docs/design/server-role.md` (D1, D2, D6, D8 and "To #6"). The server
 steps are `pkg/otter-holt/README.md`'s ordered list, not a re-derivation.
 
-## The three questions
+## The questions
 
-The default path asks three things, and every one has a default Enter accepts:
+The default path asks three things on any console, and on a UEFI one a fourth
+about encryption whose default depends on the role; every one has a default
+Enter accepts:
 
 | Question | Default |
 | --- | --- |
 | Target (the disk list with each disk's free space, and the erase warning) | the first whole disk, `1` |
 | Role | `server` |
 | Host name | `otter` (server) / `otter-client` (client) |
+| Encrypt the root (UEFI only) | **yes** for a client, **no** for a server |
+
+The default follows the role because the machines differ: a client is a laptop
+somebody carries, a server is a headless box where a passphrase at every boot is
+hostile and the tailnet is the boundary. `--encrypt` and `--no-encrypt` answer
+the question for a script, and an unattended install never asks: `--auto
+--encrypt` (with `OTTER_LUKS_PASSPHRASE`) is the only way to encrypt there. A
+BIOS console is not asked, and `--encrypt` there refuses: `/boot` is inside the
+root filesystem on that layout, so GRUB would have to decrypt the root before
+reading its own menu.
+
+A fifth flag, `--keep-esp`, changes the whole-disk shape rather than adding a
+question: it keeps partition 1 as the ESP, deletes every other partition, makes
+one (optionally LUKS2) root as partition 2 and a 2 GiB `OTTERISO` partition as
+partition 3, and removes the previous system's loaders, UKIs and NVRAM entries
+from the ESP before writing its own. The new table is rehearsed with `sgdisk
+--pretend` and compared against the plan before anything is written. It is a
+migration shape, not a conversion: no existing root filesystem is encrypted in
+place.
 
 The target question's prompt text has not changed, so an existing console driver
 still answers it; a partition name instead of a number is the alongside path,
@@ -72,15 +93,15 @@ partition you name plus the ESP that exists (lib/target.sh):
 | --- | --- | --- |
 | Partition 1 | 1 GiB FAT32 (`OTTER_ESP`), type `ef00` | 1 MiB BIOS boot partition, type `ef02` |
 | Alongside | the existing ESP is used as it is; nothing is created | refused: GRUB's i386-pc install writes the MBR |
-| Partition 2 | ext4 root (`otter-root`), mounted at `/` | ext4 root (`otter-root`), mounted at `/` |
+| Partition 2 | ext4 root (`otter-root`), mounted at `/`; inside a LUKS2 container with `--encrypt` | ext4 root (`otter-root`), mounted at `/` (never encrypted) |
 | `/boot` | the ESP | a directory on the root filesystem |
 | Loader | systemd-boot, plus `EFI/BOOT/BOOTX64.EFI` for firmware that loses its NVRAM entry | GRUB `i386-pc` in the BIOS boot partition |
 
 The mode comes from `/sys/firmware/efi`, which the kernel exposes only when the
 firmware booted it through EFI. A UEFI machine booted through CSM is a BIOS
 install. `assert_boot` re-checks the evidence at the end, so an install cannot
-finish with a loader its firmware would not start. No LVM, no btrfs subvolumes,
-no encryption, and no bootloader editing outside what is listed above: an
+finish with a loader its firmware would not start. No LVM and no btrfs
+subvolumes, and no bootloader editing outside what is listed above: an
 alongside install never runs `grub-install` or touches another system's menu.
 
 The base system is installed with `pacstrap` from the network mirrors the ISO
@@ -123,11 +144,46 @@ tests below check it.
 `--auto` takes the same defaults on the same code path with no console reads and
 no reboot countdown; `--target` (`--disk` still works), `--free`, `--esp`,
 `--wipe-partition`, `--role`, `--hostname`, `--admin-user`, `--admin-password`,
-`--ssh-key`, `--no-reboot` are the rest of the interface (`--help`).
+`--ssh-key`, `--encrypt`, `--no-encrypt`, `--no-reboot` are the rest of the interface
+(`--help`).
 
 `--auto` with a partition target takes the sole ESP on that partition's disk and
 refuses when there are two: guessing which ESP is the machine's is not a default
 worth having.
+
+## Encrypted root (`lib/crypt.sh`)
+
+The root filesystem can live inside a LUKS2 container instead of directly on
+its partition. The partition phase then writes the header first
+(`cryptsetup luksFormat --label otter-root`), opens it as `/dev/mapper/otter`,
+and makes the ext4 filesystem on the mapper; the boot phase passes
+`cryptdevice=PARTUUID=<root partition>:otter root=/dev/mapper/otter` to both
+loaders, and the installed initramfs (with `keyboard keymap` ahead of
+`encrypt`) asks for the passphrase on the console before mounting root.
+
+Three invariants the code exists to hold:
+
+- **The passphrase never touches the disk, argv or a transcript.** It is typed
+  with `ask_secret` (echo off, one entry), stored 0600 under `RUN_DIR`, handed to
+  `cryptsetup` as `--key-file`, and removed as soon as the mapper is open.
+  `--auto` reads `OTTER_LUKS_PASSPHRASE`; the state file records
+  `encrypted=yes`, never the passphrase.
+- **A locked install is found by its container label.** The ext4 label is
+  unreadable while the container is closed, so the LUKS2 header carries
+  `otter-root` and `otter_root_parts` finds the partition by it. The probe then
+  asks for the passphrase once, opens the container and reads
+  `/.otter-install-state` inside it.
+- **A container with no filesystem inside is an unfinished install, not a
+  machine and not somebody else's data.** `is_otter_luks` (type + label) is
+  what allows the installer's own container as a target at all;
+  `has_root_filesystem` is what tells a half-created container from a
+  finished one. `--resume` refuses and names it; a rerun with `--encrypt` opens
+  it and creates the filesystem; `--force` is the only path that re-encrypts a
+  container that already has a root in it.
+
+`tests/run.sh` pins the two command lines, the hooks line, the state file's
+`encrypted=yes`/`root_partuuid=`, the label rule and all three
+`prepare_encrypted_root` cases.
 
 ## Network
 
@@ -147,8 +203,7 @@ with no socket, and before #96 the live profile's glob missed `usb0`.
 
 Wireless is `lib/network.sh` plus `otter-wifi` (its own package, shared with
 `otter-first-boot`). The rule the installer follows: **a network is asked for
-only when there is none**, so a wired machine keeps exactly the three prompts it
-had. When there is no link, the person gets a numbered scan, a name for a hidden
+only when there is none**, so a wired machine keeps exactly the prompts it had. When there is no link, the person gets a numbered scan, a name for a hidden
 network, and a passphrase read with the echo off; the connection is then copied
 onto the installed machine (`0600`, root, `permissions=` stripped) so that
 machine comes up on the same network by itself. A Wi-Fi passphrase lives only in
@@ -277,8 +332,10 @@ change for #7.
 
 The state file names the partition (`target=`, `target_mode=`, `esp=`) as well
 as the disk, because an alongside install is one partition among several on a
-disk that is not the installer's. A resume searches partitions for the
-`otter-root` label and refuses to guess when there is more than one.
+disk that is not the installer's, and `encrypted=`/`root_partuuid=` say whether
+that partition is a LUKS2 container and how the boot entry names it. A resume
+searches partitions for the `otter-root` label and refuses to guess when there
+is more than one.
 
 `/etc/otter/host.conf` on the installed machine, 0644, shell-sourceable and a
 valid systemd `EnvironmentFile`:
@@ -306,7 +363,8 @@ host name its role default offers.
 
 `tests/run.sh` covers what can be wrong before a disk is touched: the
 firmware-to-layout decision, both loader entry formats (systemd-boot paths are
-relative to the ESP, GRUB's to the root filesystem), the client's firmware
+relative to the ESP, GRUB's to the root filesystem), an encrypted root's
+command line and initramfs hooks, the client's firmware
 package list by name (a line lost there is a client with no Wi-Fi, and no VM run
 would notice), the generated password, the default host names, the state
 file/phases — including that marking a phase twice records it once and that the

@@ -61,6 +61,11 @@ gptfdisk
 dosfstools
 e2fsprogs
 jq
+# The installer encrypts a UEFI root with LUKS2 (--encrypt) from this
+# environment: cryptsetup writes the header and opens the mapping the root
+# filesystem is created in. The installed system gets cryptsetup from its own
+# base package list when its root is encrypted.
+cryptsetup
 
 # btrfs-progs is not on the install path: the root this installer creates is
 # ext4. It is here because the medium is also the rescue environment for the

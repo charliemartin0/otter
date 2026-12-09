@@ -27,6 +27,8 @@ trap cleanup EXIT
 # shellcheck source=/dev/null
 . "$lib/target.sh"
 # shellcheck source=/dev/null
+. "$lib/crypt.sh"
+# shellcheck source=/dev/null
 . "$lib/firmware.sh"
 
 # The installer reads its package lists from /usr/share/otter/installer on an
@@ -417,8 +419,12 @@ expect_eq "state: no temporary file is left behind" "" \
 # reads to decide what a device is, so it is all a test has to answer.
 declare -A MACHINE=()
 declare -A BYTES=()
+
+LSBLK_OUT='' LSBLK_PKNAME=''; unset OTTER_ARCHISO_RUN
+
 LIVE=
 LIVE_PART=
+
 WIPE_PARTITION=0
 FW=uefi
 ROOT_PART='' ESP_PART='' TARGET_MODE=disk
@@ -426,11 +432,23 @@ ROOT_PART='' ESP_PART='' TARGET_MODE=disk
 block_attrs() { printf '%s' "${MACHINE[$1]:-}"; }
 device_bytes() { printf '%s' "${BYTES[$1]:-$((30 * 1024 * 1024 * 1024))}"; }
 is_block_device() { [[ -n ${MACHINE[$1]:-} ]]; }
+
+# live_medium_disk is the real one: it reads img_dev and lsblk, so the live
+# ISO's own disk is found the way the installer finds it. LIVE stands in for
+# that answer in the tests that only care whether the guard fires.
+lsblk() {
+    case " $* " in
+        *" -P "*) printf '%s\n' "${LSBLK_OUT:-}" ;;
+        *) printf '%s\n' "${LSBLK_PKNAME:-}" ;;
+    esac
+}
+
 live_medium_disk() { printf '%s' "${LIVE:-}"; }
 live_medium_part() { printf '%s' "${LIVE_PART:-}"; }
 live_in_ram() { return "${LIVE_RAM:-1}"; }
 live_medium_in_ram() { return "${LIVE_RAM:-1}"; }
 lsblk() { printf '%s\n' "${LSBLK_OUT:-}"; }
+
 sgdisk() { printf '%s\n' "${SG_TABLE:-}"; return "${SG_RC:-0}"; }
 list_target_disks() { printf '/dev/vda|30G|QEMU HARDDISK|%s\n' "${DISK_FREE:-none}"; }
 disk_is_busy() { return "${DISK_BUSY:-1}"; }
@@ -480,6 +498,7 @@ out=$(target_problem /dev/vda8)
 expect_rc "target: a partition below the floor is refused" 1 $?
 expect_in "target: and names the floor" "8G" "$out"
 
+
 LIVE=/dev/sda
 LIVE_PART=/dev/sda
 MACHINE[/dev/sda1]=$(part_line sda1 20G '' '' 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' sda 1)
@@ -487,6 +506,7 @@ BYTES[/dev/sda1]=$((20 * 1024 * 1024 * 1024))
 expect_rc "target: the live medium's own partition is never a target" 1     "$(target_problem /dev/sda1 >/dev/null 2>&1; echo $?)"
 LIVE=
 LIVE_PART=
+
 
 MACHINE[/dev/vdb]=$(disk_line vdb 30G)
 target_problem /dev/vdb >/dev/null 2>&1
@@ -517,12 +537,14 @@ expect_rc "esp: and in upper case (sgdisk)" 0 $?
 is_esp_type 0fc63daf-8483-4772-8e79-3d69d8477de4
 expect_rc "esp: a Linux filesystem type is not an ESP" 1 $?
 
+
 LSBLK_OUT=$(part_line sda1 512M vfat ESP "$ESP_TYPE" '' sda 1)
 LIVE=/dev/sda
 LIVE_PART=/dev/sda
 expect_eq "esp: a whole-disk medium's ESP is never offered" "" "$(esp_candidates)"
 LIVE=
 LIVE_PART=
+
 
 LSBLK_OUT=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)$'\n'$(part_line vdb1 512M vfat ESP "$ESP_TYPE" '' vdb 1)
 expect_eq "esp: a disk can be named to narrow the list" "/dev/vda1|512M|vfat|ESP|" "$(esp_candidates /dev/vda)"
@@ -857,6 +879,9 @@ unset KEYMAP_LISTING
 
 net=$tmp/net
 net_bin=$tmp/netbin
+# The settle wait is real seconds on a live console; the tests do not wait.
+OTTER_NETWORK_WAIT=0
+export OTTER_NETWORK_WAIT
 mkdir -p "$net" "$net_bin"
 cat >"$net_bin/otter-wifi" <<'STUB'
 #!/usr/bin/env bash
@@ -888,6 +913,23 @@ NET=$net
 export PATH NET
 RUN_DIR=$tmp/run
 mkdir -p "$RUN_DIR"
+
+# The link probe is a default route, not a Wi-Fi question: otter-wifi reports
+# Wi-Fi only, and asking it made every wired machine read as offline (#126).
+cat >"$net_bin/ip" <<'STUB'
+#!/usr/bin/env bash
+[[ -e $NET/link ]] || exit 0
+case "$*" in
+    *"route show default"*) echo "default via 10.0.2.2 dev enp0s1 proto dhcp metric 100" ;;
+esac
+STUB
+chmod +x "$net_bin/ip"
+touch "$net/link"
+( network_in_live_env )
+expect_rc "network: a default route is a link" 0 $?
+rm -f "$net/link"
+( network_in_live_env )
+expect_rc "network: no route is no link" 1 $?
 
 AUTO=0
 touch "$net/link"
@@ -1054,6 +1096,283 @@ expect_rc "power: the configure phase asserts it" 0 $?
 grep -q 'power-profiles-daemon' "$pkg/lib/role.sh"
 expect_rc "power: the role package lists do not carry the driver" 1 $?
 
+
+# --- an encrypted root -----------------------------------------------------
+# lib/crypt.sh: what the boot entry says, what the initramfs carries, and the
+# two facts that stop a half-created container being taken for a machine.
+expect_eq "encrypt: a client's fourth question offers yes" y "$(encryption_default_for_role client)"
+expect_eq "encrypt: a server's offers no" n "$(encryption_default_for_role server)"
+expect_eq "encrypt: an unknown role falls back to no" n "$(encryption_default_for_role other)"
+expect_eq "encrypt: the initramfs types before it decrypts" \
+    "base udev autodetect keyboard keymap modconf block encrypt filesystems" "$(crypt_hooks)"
+expect_in "encrypt: encrypt runs after block and before filesystems" \
+    "block encrypt filesystems" "HOOKS=($(crypt_hooks))"
+
+ENCRYPT=1 ROOT_PARTUUID=aaaa-bbbb
+entry=$(boot_entry 7.3.7-2 '')
+expect_in "encrypt: the loader entry names the container by PARTUUID" \
+    "cryptdevice=PARTUUID=aaaa-bbbb:otter" "$entry"
+expect_in "encrypt: and mounts the opened mapper as /" "root=/dev/mapper/otter rw" "$entry"
+expect_in "encrypt: the serial console is still there" "console=ttyS0,115200n8" "$entry"
+expect_not_in "encrypt: no plain root=UUID survives" "root=UUID=" "$entry"
+grub=$(grub_entry 7.3.7-2 '')
+expect_in "encrypt: GRUB gets the same cryptdevice" "cryptdevice=PARTUUID=aaaa-bbbb:otter" "$grub"
+
+mkdir -p "$TARGET/etc"
+install_mkinitcpio_conf
+expect_in "encrypt: the initramfs configuration carries the encrypt hook" \
+    "HOOKS=(base udev autodetect keyboard keymap modconf block encrypt filesystems)" \
+    "$(cat "$TARGET/etc/mkinitcpio.conf")"
+ENCRYPT=0 ROOT_PARTUUID=
+install_mkinitcpio_conf
+expect_eq "encrypt: an unencrypted install keeps the shipped hooks" \
+    "HOOKS=(base udev autodetect modconf block keyboard keymap filesystems)" \
+    "$(grep '^HOOKS=' "$TARGET/etc/mkinitcpio.conf")"
+
+# The state file says whether the root is encrypted; it never says with what.
+DISK=/dev/vda FW=uefi ROLE=server HOSTNAME=otter ADMIN_USER=otter
+ENCRYPT=1 ROOT_PARTUUID=aaaa-bbbb COMPLETED=() FAILED_PHASE='' INSTALL_STARTED=
+state_save
+expect_in "state: records that the root is encrypted" "encrypted=yes" \
+    "$(cat "$TARGET/$STATE_FILE_NAME")"
+expect_in "state: records the root partition's PARTUUID" "root_partuuid=aaaa-bbbb" \
+    "$(cat "$TARGET/$STATE_FILE_NAME")"
+expect_eq "state: never the passphrase" "" \
+    "$(grep -i 'passphrase' "$TARGET/$STATE_FILE_NAME" || true)"
+ENCRYPT=0 ROOT_PARTUUID=
+state_load
+expect_eq "state: an encrypted plan loads back as encrypted" 1 "$ENCRYPT"
+expect_eq "state: and keeps its PARTUUID" aaaa-bbbb "$ROOT_PARTUUID"
+
+# A LUKS container is ours only by its label: the type alone is somebody
+# else's encrypted data.
+MACHINE[/dev/vda6]=$(part_line vda6 100G crypto_LUKS otter-root 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 6)
+BYTES[/dev/vda6]=$((100 * 1024 * 1024 * 1024))
+is_otter_luks /dev/vda6
+expect_rc "encrypt: a container labelled otter-root is this installer's" 0 $?
+is_otter_luks /dev/vda5
+expect_rc "encrypt: a container with another label is not" 1 $?
+WIPE_PARTITION=0
+target_problem /dev/vda6 >/dev/null 2>&1
+expect_rc "target: this installer's encrypted root is a target, not a stranger" 0 $?
+out=$(WIPE_PARTITION=1 target_problem /dev/vda5 2>&1)
+expect_rc "target: another system's LUKS container is still refused" 1 $?
+expect_in "target: and says why" "never destroys one" "$out"
+
+# The three cases of the partition phase, with the disk stubbed out.
+umount() { return 0; }
+mount() { return 0; }
+mkfs.ext4() { printf 'mkfs\n' >>"$tmp/luks.log"; }
+luks_ask_passphrase() { return 0; }
+luks_read_new_passphrase() { return 0; }
+luks_open() { CRYPT_OPEN=1; return 0; }
+luks_close() { CRYPT_OPEN=0; return 0; }
+luks_forget_passphrase() { LUKS_PASSPHRASE_FILE=; return 0; }
+luks_format() { printf 'format\n' >>"$tmp/luks.log"; }
+read_root_partuuid() { ROOT_PARTUUID=aaaa-bbbb; }
+FW=uefi TARGET=$tmp/target
+
+is_otter_luks() { return 0; }
+has_root_filesystem() { return 1; }
+: >"$tmp/luks.log"
+FORCE=0
+( prepare_encrypted_root /dev/vda6 ) >"$tmp/out" 2>&1
+expect_rc "encrypt: an empty Otter container finishes instead of starting over" 0 $?
+expect_eq "encrypt: the filesystem is created in the existing container" "mkfs" \
+    "$(cat "$tmp/luks.log")"
+expect_in "encrypt: and the console says what it found" "no root filesystem inside" "$(cat "$tmp/out")"
+expect_not_in "encrypt: nothing is formatted again" "format" "$(cat "$tmp/luks.log")"
+
+has_root_filesystem() { return 0; }
+: >"$tmp/luks.log"
+( prepare_encrypted_root /dev/vda6 ) >"$tmp/out" 2>&1
+expect_rc "encrypt: a container that already holds a root is refused" 1 $?
+expect_in "encrypt: and names --force" "--force" "$(cat "$tmp/out")"
+expect_eq "encrypt: and touches nothing" "" "$(cat "$tmp/luks.log")"
+
+FORCE=1
+: >"$tmp/luks.log"
+( prepare_encrypted_root /dev/vda6 ) >/dev/null 2>&1
+expect_eq "encrypt: --force creates the container and the filesystem again" \
+    "format
+mkfs" "$(cat "$tmp/luks.log")"
+FORCE=0
+
+unset -f umount mount mkfs.ext4 luks_ask_passphrase luks_read_new_passphrase \
+    luks_open luks_close luks_forget_passphrase luks_format read_root_partuuid \
+    is_otter_luks has_root_filesystem
+
+
+# --- taking over a disk, keeping its ESP ------------------------------------
+# The migration shape: p1 survives, everything else becomes one root plus an ISO
+# partition at the end. The rehearsal is what makes it safe to write.
+SG_TABLE=$(cat <<'TABLE'
+Disk /dev/vda: 83886080 sectors, 40.0 GiB
+Sector size (logical/physical): 512/512 bytes
+Disk identifier (GUID): 11111111-2222-3333-4444-555555555555
+First usable sector is 2048, last usable sector is 83886046
+Partitions will be aligned on 2048-sector boundaries
+
+Number  Start (sector)    End (sector)  Size       Code  Name
+   1            2048         1050623   512.0 MiB   EF00  ESP
+   2         1050624        22020095   10.0 GiB    8300  omarchy
+   3        22020096        26214399   2.0 GiB     8300  OTTERISO
+   4        26214400        83884031   27.5 GiB    8300  OTTER root
+TABLE
+)
+read -r k_root_start k_root_end k_iso_start k_iso_end <<<"$(keep_esp_layout /dev/vda)"
+expect_eq "keep-esp: the layout keeps partition 1 untouched" 1 \
+    "$(awk -v s="$k_root_start" 'BEGIN { print (s > 1050623) ? 1 : 0 }')"
+expect_eq "keep-esp: the ISO partition ends at the disk's last usable sector" 83886046 "$k_iso_end"
+expect_eq "keep-esp: the root ends before the ISO partition starts" 1 \
+    "$(awk -v r="$k_root_end" -v i="$k_iso_start" 'BEGIN { print (r < i) ? 1 : 0 }')"
+expect_eq "keep-esp: the ISO partition is at least the size asked for" 1 \
+    "$(awk -v i="$k_iso_start" -v e="$k_iso_end" 'BEGIN { print ((e - i + 1) * 512 >= 2 * 1024 * 1024 * 1024) ? 1 : 0 }')"
+
+SG_TABLE=$(cat <<'TABLE'
+Disk /dev/vda: 41945088 sectors, 20.0 GiB
+Sector size (logical/physical): 512/512 bytes
+First usable sector is 2048, last usable sector is 41945054
+
+Number  Start (sector)    End (sector)  Size       Code  Name
+   1            2048        41943040   20.0 GiB    EF00  ESP
+TABLE
+)
+keep_esp_layout /dev/vda >/dev/null 2>&1
+expect_rc "keep-esp: a disk with nothing after the ESP is refused" 1 $?
+
+BEFORE=$(cat <<'TABLE'
+   1            2048         1050623   512.0 MiB   EF00  ESP
+   2         1050624        22020095   10.0 GiB    8300  omarchy
+   4        26214400        83884031   27.5 GiB    8300  OTTER root
+TABLE
+)
+AFTER=$(cat <<'TABLE'
+   1            2048         1050623   512.0 MiB   EF00  ESP
+   2         1050624        79689727   37.0 GiB    8300  OTTER root
+   3        79689728        83886046   2.0 GiB     8300  OTTERISO
+TABLE
+)
+partition_table_keeping_esp "$BEFORE" "$AFTER"
+expect_rc "keep-esp: the rehearsal keeps p1 and replaces the rest" 0 $?
+MOVED=$(sed 's/^   1            2048         1050623/   1            4096         1050623/' <<<"$AFTER")
+partition_table_keeping_esp "$BEFORE" "$MOVED" >/dev/null 2>&1
+expect_rc "keep-esp: a rehearsal that moves partition 1 is refused" 1 $?
+STILL=$(printf '%s\n' "$AFTER" '   4        83884032        83886046   1.0 MiB     8300  leftover')
+partition_table_keeping_esp "$BEFORE" "$STILL" >/dev/null 2>&1
+expect_rc "keep-esp: a rehearsal that leaves an old partition is refused" 1 $?
+
+# The ESP cleanup removes the loaders this installer knows and nothing else.
+esp_tree=$tmp/esp
+mkdir -p "$esp_tree"/{EFI/limine,EFI/Linux,EFI/otter,EFI/Microsoft,EFI/vendor,EFI/otter-prep,loader/entries}
+printf 'x\n' >"$esp_tree/limine.conf"
+printf 'x\n' >"$esp_tree/limine.conf.before-installer"
+printf 'x\n' >"$esp_tree/vmlinuz-stray"
+printf 'x\n' >"$esp_tree/initramfs-stray.img"
+printf 'x\n' >"$esp_tree/EFI/otter-prep/vmlinuz-linux"
+printf 'x\n' >"$esp_tree/EFI/Microsoft/BOOTMGR.EFI"
+printf 'x\n' >"$esp_tree/EFI/vendor/tool.efi"
+printf 'x\n' >"$esp_tree/loader/entries/old.conf"
+ESP_PART=/dev/vda1
+( clean_esp_for_takeover "$esp_tree" ) >/dev/null 2>&1
+expect_eq "keep-esp: Limine, UKIs, the old Otter dir and menus are gone" "" \
+    "$(find "$esp_tree" -mindepth 1 -maxdepth 2 \( -name limine -o -name Linux -o -name otter -o -name 'otter-prep' -o -name loader -o -name 'limine.conf*' -o -name 'vmlinuz-*' -o -name 'initramfs-*' \) 2>/dev/null)"
+# A takeover deletes every partition but the ESP, so a loader in /EFI/<vendor>
+# belongs to an operating system that no longer exists: the firmware or
+# systemd-boot would still offer it, and a menu option that leads nowhere is the
+# bug this shape removes.
+# bootctl makes an empty /EFI/Linux itself; only files in it are UKIs.
+mkdir -p "$esp_tree/EFI/Linux"
+expect_eq "keep-esp: an empty EFI/Linux is bootctl's, not a leftover UKI" "" \
+    "$(find "$esp_tree/EFI/Linux" -name '*.efi' -print 2>/dev/null)"
+expect_eq "keep-esp: another system's loader goes with its operating system" "" \
+    "$(cat "$esp_tree/EFI/Microsoft/BOOTMGR.EFI" 2>/dev/null)"
+expect_eq "keep-esp: an unknown vendor tool goes too" "" \
+    "$(cat "$esp_tree/EFI/vendor/tool.efi" 2>/dev/null)"
+printf 'x\n' >"$esp_tree/not-a-loader.txt"
+expect_eq "keep-esp: a file outside /EFI is still left alone" "x" \
+    "$(cat "$esp_tree/not-a-loader.txt" 2>/dev/null)"
+
+# A reinstall replaces the entry it wrote last time rather than adding to it.
+entries=$tmp/entries
+mkdir -p "$entries/loader/entries"
+printf 'x\n' >"$entries/loader/entries/otter-1111-2222.conf"
+printf 'x\n' >"$entries/loader/entries/otter-3333-4444.conf"
+printf 'x\n' >"$entries/loader/entries/otter.conf"
+printf 'x\n' >"$entries/loader/entries/windows.conf"
+prune_otter_entries "$entries" otter.conf >/dev/null 2>&1
+expect_eq "boot entries: the previous Otter entries are dropped, the new one and other systems' stay" \
+    "otter.conf windows.conf" \
+    "$(ls "$entries/loader/entries" | sort | tr '\n' ' ' | sed 's/ $//')"
+
+# The live medium's own disk is found through img_dev even when the ISO is a
+# loop-mounted file on one of its partitions (otter#90).
+archiso=$tmp/archiso
+mkdir -p "$archiso"
+printf '/dev/vda3' >"$archiso/img_dev"
+out=$( ( unset -f live_medium_disk live_medium_part live_medium_in_ram
+         . "$lib/target.sh"
+         lsblk() { case " $* " in *" -P "*) return 0 ;; *) printf 'vda\n' ;; esac; }
+         OTTER_ARCHISO_RUN=$archiso live_medium_disk ) )
+expect_eq "live medium: an ISO on a partition is found by img_dev" "/dev/vda" "$out"
+: >"$archiso/copytoram"
+out=$(OTTER_ARCHISO_RUN=$archiso LSBLK_PKNAME=vda live_medium_disk)
+expect_eq "live medium: a copytoram boot occupies no disk" "" "$out"
+rm -f "$archiso/copytoram" "$archiso/img_dev"
+
+# --- the installer entry says where the image keeps its root (boot-blocking)
+#
+# archisobasedir names the image's own directory. This profile's ISO keeps the
+# kernel, the initramfs and the squashfs under otter/, upstream archiso under
+# arch/, and an entry naming the wrong one mounts the ISO and then finds no root
+# filesystem in it: a rescue shell instead of an installer.
+out=$(iso_basedir /run/archiso/bootmnt /run/archiso/bootmnt/otter/boot/x86_64/vmlinuz-linux-cachyos)
+expect_eq "iso entry: the basedir is the image's own directory" "otter" "$out"
+out=$(iso_basedir /run/archiso/bootmnt /run/archiso/bootmnt/boot/x86_64/vmlinuz-linux)
+expect_eq "iso entry: an upstream image's basedir" "boot" "$out"
+out=$(iso_basedir /run/archiso/bootmnt /run/archiso/bootmnt/vmlinuz-linux)
+expect_eq "iso entry: a kernel on the medium's root falls back to arch" "arch" "$out"
+out=$(iso_basedir /run/archiso/bootmnt /elsewhere/otter/boot/x86_64/vmlinuz-linux)
+expect_eq "iso entry: a path outside the medium falls back to arch" "arch" "$out"
+
+# The state file records the takeover shape for a resume.
+DISK=/dev/vda FW=uefi ROLE=server HOSTNAME=otter ADMIN_USER=otter
+ENCRYPT=1 KEEP_ESP=1 ROOT_PARTUUID=aaaa-bbbb COMPLETED=() FAILED_PHASE='' INSTALL_STARTED=
+state_save
+expect_in "state: records the takeover shape" "keep_esp=yes" "$(cat "$TARGET/$STATE_FILE_NAME")"
+ENCRYPT=0 KEEP_ESP=0 ROOT_PARTUUID=
+state_load
+expect_eq "state: a takeover plan loads back as one" 1 "$KEEP_ESP"
+KEEP_ESP=0
+
+
+# A kernel package's preset can build UKIs onto the ESP; a UKI is a second boot
+# entry whose command line has no cryptdevice=, so an encrypted install must not
+# leave one there.
+mkdir -p "$TARGET/etc/mkinitcpio.d" "$TARGET/boot/EFI/Linux"
+printf 'ALL_config="/etc/mkinitcpio.conf"\ndefault_uki="/boot/EFI/Linux/otter.efi"\nfallback_uki="/boot/EFI/Linux/otter-fallback.efi"\n' \
+    >"$TARGET/etc/mkinitcpio.d/linux-test.preset"
+printf 'a uki the packages wrote\n' >"$TARGET/boot/EFI/Linux/otter.efi"
+disable_uki_presets >/dev/null 2>&1
+expect_eq "encrypt: the preset no longer builds UKIs" "" \
+    "$(grep -E '^default_uki="/' "$TARGET/etc/mkinitcpio.d/linux-test.preset")"
+expect_in "encrypt: and the preset ends with UKIs turned off" \
+    'default_uki=""' "$(cat "$TARGET/etc/mkinitcpio.d/linux-test.preset")"
+expect_eq "encrypt: a UKI the packages already wrote is removed" "" \
+    "$(find "$TARGET/boot/EFI/Linux" -name '*.efi' -print 2>/dev/null)"
+rm -rf "$TARGET/etc/mkinitcpio.d" "$TARGET/boot/EFI"
+
+# The serial console follows the console the install ran on, not the role: a
+# client installed over serial has to keep the serial console at boot, or the
+# passphrase prompt of its encrypted root is on a screen it does not have.
+ROLE=client
+( exec 0</dev/null; console_is_serial )
+expect_rc "console: an install on /dev/null is not a serial console" 1 $?
+expect_eq "console: a client on a screen gets tty0 only" "console=tty0" "$(boot_console)"
+ROLE=server
+expect_eq "console: a server keeps both consoles" "console=tty0 console=ttyS0,115200n8" "$(boot_console)"
+ROLE=
+
 # --- the takeover phase gate (otter#100) ------------------------------------
 #
 # --takeover may take the console from another installer, and it may kill it
@@ -1100,5 +1419,6 @@ else
     fail=$((fail + 1))
     printf 'FAIL takeover: the lock was not released after SIGKILL\n'
 fi
+
 printf '\n%s: %d passed, %d failed\n' "$(basename "$0")" "$pass" "$fail"
 (( fail == 0 ))
