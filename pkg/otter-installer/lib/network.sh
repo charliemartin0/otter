@@ -37,9 +37,25 @@ EOF
 }
 
 # network_in_live_env -> 0 when the live environment has a link and DNS
+#
+# Any link is enough: what the install needs is a default route and a resolver,
+# not a particular kind of interface. This used to ask `otter-wifi status
+# --quiet`, which was wrong twice (#135, found by installing a wired-only guest,
+# and independently by AGEN-53):
+#
+#   * `status` requires a wireless device, so a machine with only a cable was
+#     told it had no network and asked for Wi-Fi it could not have - a server
+#     installed over ethernet, which is the normal case, blocked there;
+#   * `--quiet` was not in the option parser, so `otter-wifi` died with
+#     "unknown argument" before it ever looked at the link - the check failed on
+#     machines with Wi-Fi too.
+#
+# Both are now tested where they broke: this function against no wireless
+# interface at all, and `otter-wifi` with the arguments this function passes.
 network_in_live_env() {
-    command -v otter-wifi >/dev/null 2>&1 || return 1
-    otter-wifi status --quiet 2>/dev/null
+    ip -4 route show default 2>/dev/null | grep -q . || return 1
+    getent ahostsv4 archlinux.org >/dev/null 2>&1 || return 1
+    return 0
 }
 
 # The unattended path: --wifi SSID plus OTTER_WIFI_PASSPHRASE in the

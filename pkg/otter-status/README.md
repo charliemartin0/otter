@@ -60,6 +60,7 @@ asks each node for over the tailnet, and it runs no checks and dials nothing.
 | `kit.present`, `image`, `version`, `services` | the kit unit exists, the image in the agent's store, the `otter-holt` release this machine ships, and systemd's `is-active` answer per unit. A client answers `present: false`. |
 | `sessions` | Capy session counts. `null` on every machine today: sessions run in Capy's cloud and no node keeps a local record, so the count is `null` and `unavailable.sessions` says why — never a fabricated zero. |
 | `storage.root_used_pct`, `home_free_bytes` | counts only: no mount paths beyond `/` and `$HOME`'s filesystem. |
+| `network.wireless` | `true` when this machine has a radio, from sysfs: a bound interface with a `wireless` directory or an 802.11 phy, a PCI device of class `0x0280`, or a USB wireless controller. The bus is read rather than the interface list, because a card whose firmware never loaded registers no netdev. Optional in schema 1 (#148): a node built before it sends no member, and `false` is the honest answer for a server with a cable — it is what lets a panel tell "its link is down" from "it has no way onto the network". |
 | `uptime_seconds`, `generated_at` | whole seconds, and RFC 3339 UTC. |
 | `unavailable` | dotted path -> reason, for every field that is `null`. Empty when nothing was missing. |
 
