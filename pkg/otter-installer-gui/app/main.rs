@@ -62,6 +62,11 @@ const H2: TextStyle = TextStyle::new(16.0, 600.0);
 
 const DEFAULT_INSTALLER: &str = "/usr/bin/otter-installer";
 
+/// The `--describe` schema this window was written against. A newer document is
+/// rendered anyway - it is additive - but the header says so, because a screen
+/// that silently ignores a key it does not know is a screen that lies by omission.
+const DESCRIBE_SCHEMA: u32 = 1;
+
 /// The installer's phases, in the order `--progress-fd` reports them. The window
 /// shows the list before the first event arrives, so the row a person is waiting
 /// on is already there - and it never invents a seventh.
@@ -108,8 +113,6 @@ struct Disk {
     model: String,
     #[serde(default)]
     free: String,
-    #[serde(default)]
-    free_bytes: u64,
     #[serde(default)]
     refusal: Option<String>,
     #[serde(default)]
@@ -531,15 +534,21 @@ fn header(s: &State, step: u32) -> El {
                 .fill(rgb(if i <= step { COPPER } else { TRACK })),
         );
     }
+    let schema = if s.facts.schema == 0 || s.facts.schema == DESCRIBE_SCHEMA {
+        String::new()
+    } else {
+        format!("schema {}", s.facts.schema)
+    };
     let facts = format!(
-        "{} · {}{}",
+        "{} · {}{}{}",
         if s.facts.firmware.is_empty() { "firmware unknown" } else { s.facts.firmware.as_str() },
         if s.facts.bootloader.is_empty() { "loader unknown" } else { s.facts.bootloader.as_str() },
         s.facts
             .esp_candidates
             .first()
             .map(|e| format!(" on {} ({})", e.dev, e.size))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        if schema.is_empty() { String::new() } else { format!(" · {schema}") }
     );
     row()
         .w_full()
@@ -632,6 +641,17 @@ fn disk_card(s: &State, i: usize) -> El {
         .child(text(d.model.clone()).font(type_::BODY).color(rgb(MUTED)));
     if live {
         head = head.child(text("live medium").font(type_::LABEL).color(rgb(COPPER)));
+    }
+    if s.facts
+        .otter_roots
+        .iter()
+        .any(|root| d.partitions.iter().any(|p| &p.dev == root))
+    {
+        head = head.child(
+            text("already has an Otter root")
+                .font(type_::LABEL)
+                .color(rgb(MUTED)),
+        );
     }
     if d.free != "none" && !d.free.is_empty() {
         head = head.child(
