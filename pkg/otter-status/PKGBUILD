@@ -2,7 +2,7 @@
 
 pkgname=otter-status
 pkgver=0.1.0
-pkgrel=3
+pkgrel=5
 pkgdesc='Otter status: one command that says whether this machine works, on a server or a client'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -12,6 +12,7 @@ license=('custom')
 # implementation, as in otter-client and otter-holt.
 depends=('bash' 'jq' 'pacman' 'systemd')
 optdepends=('tailscale: the tailnet every check about the server path reads'
+            'otter-tailnet: the five tailnet states the node contract carries (#120)'
             'openssh: the fallback transport a client probes with')
 
 # This package owns the shared resolver and the status command. otter-client
@@ -34,8 +35,15 @@ package() {
     install -Dm0755 "$startdir/files/otter-resolve" "$pkgdir/usr/bin/otter-resolve"
     install -Dm0644 "$startdir/files/resolve.sh" "$pkgdir/usr/lib/otter/resolve.sh"
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-status/README.md"
+    # The node contract's schema, where a consumer (otter-panel, the welcome
+    # app, an otter-support bundle) finds it without reading this package's
+    # source. The contract itself is schema 1 and the shape is tested against
+    # this file on both roles.
+    install -Dm0644 "$startdir/schema/otter-status.schema.json" \
+        "$pkgdir/usr/share/otter/schema/otter-status.schema.json"
 
     bash -n "$pkgdir/usr/bin/otter-status"
     bash -n "$pkgdir/usr/bin/otter-resolve"
     bash -n "$pkgdir/usr/lib/otter/resolve.sh"
+    jq -e . "$pkgdir/usr/share/otter/schema/otter-status.schema.json" >/dev/null
 }

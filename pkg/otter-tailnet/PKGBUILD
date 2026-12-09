@@ -1,0 +1,27 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-tailnet
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='The tailnet state of this machine: one verb for tailscale status, up, down and netcheck'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# tailscale is an optdepend: the package's own logic is bash and jq, and a host
+# building it must not be made to install the daemon. The live ISO and the
+# installed system both carry tailscale unconditionally (profiles/otter/
+# packages.x86_64 and base_packages in lib/target.sh), and every verb reports
+# the state `absent` by name when the binary is missing.
+depends=('bash' 'coreutils' 'jq')
+optdepends=('tailscale: the daemon and CLI this program reports on')
+
+package() {
+    install -Dm0755 "$startdir/otter-tailnet" "$pkgdir/usr/bin/otter-tailnet"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-tailnet/README.md"
+    bash -n "$pkgdir/usr/bin/otter-tailnet"
+}
+
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}

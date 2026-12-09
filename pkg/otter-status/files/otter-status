@@ -57,13 +57,18 @@ OTTER_HOLT_STATE=${OTTER_HOLT_STATE:-$(conf_value OTTER_HOLT_STATE)}
 
 usage() {
     cat <<'EOF'
-usage: otter-status [--json] [--check NAME]
+usage: otter-status [--json [--contract]] [--check NAME]
 
 One command that says whether this machine works. The role is detected: a
 server runs a kit, a client finds and reaches one.
 
   (no options)     every check for this role, in words
-  --json           the same as one JSON object, for machines
+  --json           the same as one JSON object, for machines: the node
+                   contract plus this machine's own checks
+  --contract       with --json: the node contract alone (schema 1) - counts and
+                   states, no journal lines and no hints. This is the shape a
+                   collector may carry off this machine; the checks stay here.
+                   It runs no checks and dials nothing.
   --check NAME     one check only: its line, and its exit code
 
   --version | --help
@@ -598,6 +603,250 @@ client_checks() {
     check_package
 }
 
+# --- the node contract (schema 1) ------------------------------------------
+#
+# `--json` carries two things. One is this machine's health report: check
+# summaries, hints and journal lines, which is local detail and is useful here.
+# The other is the *contract* - role, hostname, os, tailnet state, kit, session
+# counts, storage, uptime - which is the only part that may leave the machine.
+#
+# The contract carries counts and states, never content: no session text, no
+# repository names, no journal lines, no tokens. A panel aggregates it across a
+# tailnet, and whoever reads the aggregate must not learn more about a node
+# than the node chose to say - so `--json --contract` emits the contract alone
+# and that is the wire format a collector should ask for.
+#
+# The shape is fixed by schema/otter-status.schema.json and held to it by
+# tests/run.sh on both roles. A field this machine cannot produce is null *and*
+# named in `unavailable` with the reason, so a consumer can tell "no sessions"
+# from "I cannot count them".
+CONTRACT_SCHEMA=1
+OS_RELEASE_FILE=${OTTER_OS_RELEASE:-/etc/os-release}
+VERSION_FILE=${OTTER_VERSION_FILE:-/usr/lib/otter/version}
+UPTIME_FILE=${OTTER_UPTIME_FILE:-/proc/uptime}
+
+declare -A CONTRACT_GAPS=()
+
+contract_gap() { CONTRACT_GAPS[$1]=${2//$'\t'/ }; }
+
+os_release_value() {
+    [[ -r $OS_RELEASE_FILE ]] || return 0
+    sed -nE "s/^$1=(.*)$/\1/p" "$OS_RELEASE_FILE" | tail -n1 |
+        sed -E 's/^"(.*)"$/\1/'
+}
+
+release_value() {
+    [[ -r $VERSION_FILE ]] || return 0
+    sed -nE "s/^$1=\"?([^\"#]*)\"?$/\1/p" "$VERSION_FILE" | tail -n1 |
+        sed -E 's/[[:space:]]+$//'
+}
+
+CONTRACT_OS=null
+contract_os() {
+    local pretty build
+    pretty=$(os_release_value PRETTY_NAME)
+    [[ -n $pretty ]] || contract_gap os.pretty "$OS_RELEASE_FILE has no PRETTY_NAME"
+    build=$(release_value OTTER_RELEASE)
+    [[ -n $build ]] || build=$(os_release_value BUILD_ID)
+    [[ -n $build ]] || contract_gap os.build "neither $VERSION_FILE nor $OS_RELEASE_FILE carries a build"
+    CONTRACT_OS=$(jq -cn --arg p "$pretty" --arg b "$build" \
+        '{pretty: (if $p == "" then null else $p end),
+          build: (if $b == "" then null else $b end)}')
+}
+
+# The five tailnet states `otter-tailnet` defines, and nothing else:
+# absent | needs_login | running | expired | error.
+#
+# One owner of the transition (#120/#123). This field is that verb's answer,
+# carried verbatim: `reason` is its reason, `node`/`ip`/`tailnet`/`dns_name`
+# are what it reports on a running node, and this file never derives a state
+# from `tailscale status` itself - two places classifying the tailnet is how a
+# panel and an installer come to disagree about one machine. When the verb is
+# not installed the field is null with the reason, never a guessed state.
+#
+# Only the five states and these fields cross the wire: the verb's `message`
+# and `auth_url` stay local (a sentence from tailscaled is free text, and the
+# login flow belongs to otter-tailnet's own surface).
+CONTRACT_TAILSCALE=null
+contract_tailscale() {
+    local doc
+    if ! command -v otter-tailnet >/dev/null 2>&1; then
+        contract_gap tailscale "otter-tailnet is not installed: this machine cannot report its tailnet state"
+        CONTRACT_TAILSCALE=null
+        return 0
+    fi
+    # A non-zero exit is still an answer here: `status --json` prints `error`
+    # as a state and exits 1, and that document is the one to carry.
+    doc=$(otter-tailnet status --json 2>/dev/null) || true
+    if [[ -z $doc ]]; then
+        contract_gap tailscale "otter-tailnet status --json produced no document"
+        CONTRACT_TAILSCALE=null
+        return 0
+    fi
+    CONTRACT_TAILSCALE=$(printf '%s' "$doc" | jq -c '
+        (.state // "") as $s
+        | if ($s == "absent" or $s == "needs_login" or $s == "running"
+              or $s == "expired" or $s == "error") then
+            {state: $s,
+             reason: (.reason // null),
+             node: (.node // null),
+             ip: (.ip // null),
+             tailnet: (.tailnet // null),
+             dns_name: (.dns_name // null)}
+          else empty end')
+    if [[ -z $CONTRACT_TAILSCALE ]]; then
+        contract_gap tailscale "otter-tailnet reported a state outside the five: $(printf '%s' "$doc" | head -c 200)"
+        CONTRACT_TAILSCALE=null
+    fi
+}
+
+# The kit is the package and the unit; `kit.version` is the otter-holt release
+# this machine ships, which is the kit implementation's version. The Dock
+# version baked into the image stays in the `image` check: reading it costs a
+# container run, and a collector polls this object every few seconds.
+CONTRACT_KIT=null
+contract_kit() {
+    local present=false image=null version=null services='{}' active
+    if systemctl cat holt.service >/dev/null 2>&1; then
+        present=true
+        prepare_podman
+        active=$(systemctl is-active holt 2>/dev/null || true)
+        services=$(jq -cn --arg s "${active:-unknown}" '{holt: $s}')
+        if ((podman_readable)); then
+            if as_agent podman image inspect --format '{{.Id}}' "$OTTER_HOLT_IMAGE" >/dev/null 2>&1; then
+                image=$OTTER_HOLT_IMAGE
+            else
+                contract_gap kit.image "$OTTER_HOLT_IMAGE is not in $OTTER_AGENT_USER's image store"
+            fi
+        else
+            contract_gap kit.image "the image store belongs to $OTTER_AGENT_USER: run as root"
+        fi
+        version=$(pacman -Q otter-holt 2>/dev/null | awk '{print $2}') || version=''
+        [[ -n $version ]] || {
+            version=null
+            contract_gap kit.version "otter-holt is not installed"
+        }
+    fi
+    CONTRACT_KIT=$(jq -cn --argjson present "$present" --arg image "$image" \
+        --arg version "$version" --argjson services "$services" '
+        {present: $present,
+         image: (if $image == "null" then null else $image end),
+         version: (if $version == "null" then null else $version end),
+         services: $services}')
+}
+
+# Sessions are Capy cloud state: a session runs in Capy's cloud against the
+# kit's device, and no Otter machine keeps a local session record to count
+# (docs/status.md, "What this does not do"). Reporting a number here would mean
+# asking the credential-bearing kit to phone home from a health check, so the
+# contract says null and why - which a panel renders as "not reported", never
+# as zero. One function, so a real source is a one-line change.
+CONTRACT_SESSIONS=null
+contract_sessions() {
+    contract_gap sessions "sessions are Capy cloud state; this machine keeps no local session record"
+    CONTRACT_SESSIONS=null
+}
+
+CONTRACT_STORAGE=null
+contract_storage() {
+    local root_pct home_avail home
+    home=${HOME:-/}
+    root_pct=$(df -P -B1 / 2>/dev/null | awk 'NR == 2 { print $5 }') || root_pct=''
+    home_avail=$(df -P -B1 "$home" 2>/dev/null | awk 'NR == 2 { print $4 }') || home_avail=''
+    root_pct=${root_pct%\%}
+    [[ -n $root_pct ]] || contract_gap storage.root_used_pct "df could not read /"
+    [[ -n $home_avail ]] || contract_gap storage.home_free_bytes "df could not read $home"
+    CONTRACT_STORAGE=$(jq -cn \
+        --argjson pct "${root_pct:-null}" --argjson free "${home_avail:-null}" '
+        {root_used_pct: $pct, home_free_bytes: $free}')
+}
+
+CONTRACT_UPTIME=null
+contract_uptime() {
+    local up
+    up=$(awk '{ printf "%d", $1 }' "$UPTIME_FILE" 2>/dev/null) || up=''
+    [[ -n $up ]] || contract_gap uptime_seconds "$UPTIME_FILE is not readable"
+    CONTRACT_UPTIME=${up:-null}
+}
+
+# contract_network: whether this machine has a radio at all. A collector that
+# cannot tell a server whose cable is out from one that never had a way onto the
+# network reads "offline" where the answer is "no radio".
+#
+# The bus is the evidence, not the interface list: a card whose firmware never
+# loaded registers no netdev, so an interface test would report no radio on
+# exactly the machine that has one. Same shape as the installer's firmware
+# decision (#143) and otter-wifi's diagnosis (#147) - copied rather than shared
+# for now, which is worth one shell library when a fourth caller appears.
+has_wireless_hardware() {
+    local root=${OTTER_STATUS_SYSFS:-/sys} dev
+    for dev in "$root"/class/net/*; do
+        [[ -d $dev/wireless || -e $dev/phy80211 ]] && return 0
+    done
+    for dev in "$root"/bus/pci/devices/*; do
+        [[ -r $dev/class ]] || continue
+        [[ $(<"$dev/class") == 0x0280* ]] && return 0
+    done
+    for dev in "$root"/bus/usb/devices/*; do
+        [[ -r $dev/bDeviceClass && -r $dev/bDeviceSubClass ]] || continue
+        [[ $(<"$dev/bDeviceClass") == e0 && $(<"$dev/bDeviceSubClass") == 01 ]] && return 0
+    done
+    return 1
+}
+
+CONTRACT_NETWORK=null
+contract_network() {
+    local root=${OTTER_STATUS_SYSFS:-/sys} wireless=false
+    if [[ ! -d $root/class/net ]]; then
+        contract_gap network "there is no $root/class/net to read: this machine cannot say whether it has a radio"
+        CONTRACT_NETWORK=null
+        return 0
+    fi
+    has_wireless_hardware && wireless=true
+    CONTRACT_NETWORK=$(jq -cn --argjson w "$wireless" '{wireless: $w}')
+}
+
+contract_unavailable() {
+    local key
+    ((${#CONTRACT_GAPS[@]})) || {
+        printf '{}'
+        return 0
+    }
+    for key in "${!CONTRACT_GAPS[@]}"; do
+        printf '%s\t%s\n' "$key" "${CONTRACT_GAPS[$key]}"
+    done | sort | jq -Rn '[inputs | split("\t") | {(.[0]): (.[1:] | join("\t"))}] | add // {}'
+}
+
+contract_json() {
+    local host
+    host=$(host_conf OTTER_HOSTNAME)
+    host=${host:-$(hostname 2>/dev/null || uname -n)}
+    contract_os
+    contract_tailscale
+    contract_kit
+    contract_sessions
+    contract_storage
+    contract_network
+    contract_uptime
+    CONTRACT_DOC=$(jq -cn \
+        --argjson schema "$CONTRACT_SCHEMA" \
+        --arg role "$role" \
+        --arg hostname "$host" \
+        --argjson os "$CONTRACT_OS" \
+        --argjson tailscale "$CONTRACT_TAILSCALE" \
+        --argjson kit "$CONTRACT_KIT" \
+        --argjson sessions "$CONTRACT_SESSIONS" \
+        --argjson storage "$CONTRACT_STORAGE" \
+        --argjson network "$CONTRACT_NETWORK" \
+        --argjson uptime "$CONTRACT_UPTIME" \
+        --arg generated "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        --argjson unavailable "$(contract_unavailable)" '
+        {schema: $schema, role: $role, hostname: $hostname, os: $os,
+         tailscale: $tailscale, kit: $kit, sessions: $sessions,
+         storage: $storage, network: $network, uptime_seconds: $uptime,
+         generated_at: $generated, unavailable: $unavailable}')
+}
+
 # --- output ----------------------------------------------------------------
 
 status_rank() {
@@ -648,7 +897,8 @@ print_report() {
 }
 
 print_json() {
-    local i checks='[]' code
+    local i checks='[]' code path_json=null
+    contract_json
     for i in "${!CK_NAMES[@]}"; do
         checks=$(printf '%s' "$checks" | jq -c \
             --arg name "${CK_NAMES[$i]}" \
@@ -661,20 +911,19 @@ print_json() {
                    detail: (if $detail == "" then null else $detail end)}]')
     done
     code=$(exit_code)
-    local path_json=null
     if [[ $role == client ]]; then
         path_json=$(otter_path_json 2>/dev/null || printf null)
     fi
+    # The contract first, then this machine's own checks. The checks are local
+    # detail (journal lines and hints): a consumer that carries the object off
+    # the machine asks for --json --contract instead.
     jq -n \
+        --argjson contract "$CONTRACT_DOC" \
         --arg version "$version" \
-        --arg role "$role" \
-        --arg hostname "$(hostname 2>/dev/null || uname -n)" \
-        --arg generated "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
         --argjson code "$code" \
         --argjson checks "$checks" \
         --argjson path "$path_json" \
-        '{version: $version, role: $role, hostname: $hostname,
-          generated: $generated, exit: $code, healthy: ($code == 0),
+        '$contract + {version: $version, exit: $code, healthy: ($code == 0),
           checks: $checks, server: $path}'
 }
 
@@ -707,10 +956,12 @@ print_one() {
 # --- main ------------------------------------------------------------------
 
 json=0
+contract=0
 check=''
 while (($#)); do
     case $1 in
         --json) json=1; shift ;;
+        --contract) contract=1; json=1; shift ;;
         --check) check=${2:-}; shift 2 || shift ;;
         --check=*) check=${1#*=}; shift ;;
         --version) printf '%s %s\n' "$prog" "$version"; exit 0 ;;
@@ -718,6 +969,12 @@ while (($#)); do
         *) printf '%s: unknown argument %s (try: %s --help)\n' "$prog" "$1" "$prog" >&2; exit 2 ;;
     esac
 done
+
+if ((contract)) && [[ -n $check ]]; then
+    printf '%s: --contract is the node contract as one object, not one check; use --json --check %s\n' \
+        "$prog" "$check" >&2
+    exit 2
+fi
 
 # The resolver's result, so a role that never resolves still has a defined
 # answer (an unset variable under `set -u` is not a status).
@@ -728,6 +985,17 @@ rp_found=no rp_rows='' rp_matches=0 rp_server='' rp_node='' rp_online=unknown \
     rp_identity_port='' rp_self_ip='' rp_cause=''
 
 role=$(otter_role)
+
+if ((contract)); then
+    # The contract is an answer about this machine, not a verdict on it, and a
+    # collector polls it every few seconds: this mode runs no checks, reads no
+    # journal and dials nothing - on a client the server probe would otherwise
+    # open an SSH session from inside a health poll.
+    contract_json
+    printf '%s\n' "$CONTRACT_DOC"
+    exit 0
+fi
+
 load_tailnet
 
 case $role in
@@ -758,4 +1026,8 @@ if ((json)); then
 else
     print_report
 fi
+# The contract is an answer, not a verdict: a broken node still produces an
+# object, and a collector must store it. Only a run that could produce nothing
+# exits non-zero (jq missing, or the object failing to build) - the health code
+# belongs to the report and to --check.
 exit "$code"

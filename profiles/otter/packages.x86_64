@@ -74,6 +74,10 @@ btrfs-progs
 # the installer runs them, the installed system owns the results.
 tailscale
 podman
+# The tailnet state in one verb: the graphical installer's tailnet panel, the
+# first-boot wizard and the control panel all read these five states rather
+# than parsing `tailscale status` themselves (otter#120).
+otter-tailnet
 
 less
 nano

@@ -92,6 +92,13 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   `[otter]` packages for both roles.
 - **No pairing.** The installed server pairs at its first boot; see
   [first-boot.md](first-boot.md).
+- **The keyboard layout is one value in three places**, not a question yet:
+  `KEYMAP` in `vconsole.conf`, `LayoutList` in `/etc/xdg/kxkbrc`, and the
+  keymaps inside the initramfs (the `keyboard` and `keymap` hooks in
+  `files/mkinitcpio.conf`). The initramfs is where an encrypted root's
+  passphrase is typed, so the installer asserts the map is in it before it
+  finishes and refuses to leave a machine whose disk nobody could open. The
+  layout is `us` unless `OTTER_KEYBOARD_LAYOUT` names another.
 - **The bootloader** follows the firmware the ISO booted under (see below).
 
 ## Installing alongside an existing system
@@ -419,7 +426,9 @@ A resume asks nothing else: the target, role and host name come from the state
 file.
 Passing `--role`, `--hostname` or `--admin-user` with a value the install was
 not planned with is refused, because a resume continues one plan rather than
-editing it. Use `--force` to start again from scratch.
+editing it. Use `--force` to start again from scratch: it shows the recorded
+answers (role, host name, admin, target) and asks, so a reinstall does not
+silently keep a layout or a name it was told last time.
 
 If the disk already carries a **finished** install, the installer reports it and
 changes nothing:
@@ -557,8 +566,9 @@ install on an ESP with no loader, fails at install time instead of at boot.
 - **The bootloader is wrong or missing.** `otter-installer --phase bootloader`
   re-runs the kernel/initramfs/loader step from the state file.
 - **Start over.** `otter-installer --force` installs again from scratch: a whole
-  disk is wiped, an alongside install formats only its own partition. With
-  `--target` it goes back into the same target without asking.
+  disk is wiped, an alongside install formats only its own partition. It offers
+  the previous install's recorded answers and asks before it uses them;
+  `--target` still names the target on the command line.
 
 ## See also
 

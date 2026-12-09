@@ -132,7 +132,9 @@ says what the machine does next.
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
   --force             install again from scratch, even when the disk already
-                      carries a finished otter install.
+                      carries a finished otter install. It prints the answers
+                      that install recorded and asks before using them: Enter
+                      keeps them, anything else asks every question again.
   --no-reboot         stay in the live shell when the install finishes.
   --takeover          take over from an installer already running on another
                       console (refused once that one has started writing).
@@ -418,14 +420,15 @@ choose_esp() {
 # ESP. One function so every caller - the prompt, --auto and the flags - lands
 # in the same state before the plan screen reads it.
 choose_target() {
-    local -a paths=() sizes=() models=() frees=()
-    local path size model free i answer dev rest problem
+    local -a paths=() sizes=() models=() frees=() media=()
+    local path size model free medium i answer dev rest problem
 
-    while IFS='|' read -r path size model free; do
+    while IFS='|' read -r path size model free medium; do
         paths+=("$path")
         sizes+=("$size")
         models+=("$model")
         frees+=("${free:-none}")
+        media+=("${medium:-medium=no}")
     done < <(list_target_disks)
 
     step "Target disk"
@@ -438,8 +441,9 @@ $(lsblk -o NAME,SIZE,TYPE,MODEL 2>&1 | sed 's/^/      /')"
     say "  other operating system, every file on it. There is no undo."
     say ""
     for i in "${!paths[@]}"; do
-        printf '  %d) %-12s %6s  %-22s free: %s\n' "$((i + 1))" "${paths[$i]}" \
-            "${sizes[$i]}" "${models[$i]}" "${frees[$i]}"
+        printf '  %d) %-12s %6s  %-22s free: %s%s\n' "$((i + 1))" "${paths[$i]}" \
+            "${sizes[$i]}" "${models[$i]}" "${frees[$i]}" \
+            "$([[ ${media[$i]} == medium=yes ]] && printf '  (carries this live session)')"
     done
     say ""
     say "  To keep what is already on this machine, answer with a partition"
@@ -556,6 +560,26 @@ choose_hostname() {
     HOSTNAME=$answer
 }
 
+# What a whole-disk install is about to destroy, partition by partition. The
+# screen above says "erased completely"; this says what that means on this disk,
+# because a reinstall's disk holds the machine's other system, the Otter root
+# being replaced, and often the very ISO that booted the installer.
+show_erase_inventory() {
+    local disk=$1 line dev size fstype what count=0
+    while IFS='|' read -r dev size fstype what; do
+        [[ -n $dev ]] || continue
+        printf '  %-12s %s (%s, %s)\n' "$([[ $count == 0 ]] && printf 'erases')" \
+            "$dev" "$size" "$what"
+        count=$((count + 1))
+    done < <(disk_erase_inventory "$disk")
+    if ((count == 0)); then
+        printf '  %-12s %s\n' "erases" "nothing: the disk carries no partition"
+        return
+    fi
+    printf '  %-12s %s\n' "" "every one of them, and every file on them: this installer"
+    printf '  %-12s %s\n' "" "cannot undo it, and it does not back anything up first"
+}
+
 # Exactly what will and will not be written, before anything is. For a whole
 # disk this is the line it always was; for an alongside install it names the
 # partition, what the table gains, what the ESP gains, and everything that is
@@ -590,6 +614,7 @@ show_plan() {
         printf '  %-12s %s\n' "" "boot loader, its menu entries and its default entry; the live medium"
     else
         printf '  %-12s %s\n' "disk" "$DISK${DISK_DESCRIPTION:+ ($DISK_DESCRIPTION)}, erased completely"
+        show_erase_inventory "$DISK"
     fi
     printf '  %-12s %s\n' "firmware" "$(plan_firmware_summary "$FW")"
     printf '  %-12s %s\n' "role" "$ROLE, tag $(role_tag "$ROLE")"
@@ -739,6 +764,7 @@ phase_bootloader() {
 
     assert_esp_room
     install_kernel
+    assert_initramfs_keymap
     if [[ $FW == uefi ]]; then
         install_boot_uefi "$uuid" "$DISK"
     else
@@ -1112,10 +1138,25 @@ main() {
         fi
 
         if (( FORCE )); then
-            if alongside; then
-                say "  --force: the install in $ROOT_PART is dropped and that partition is formatted again."
+            if confirm_recorded_plan; then
+                if alongside; then
+                    say "  --force: the install in $ROOT_PART is dropped and that partition is formatted again."
+                else
+                    say "  --force: the install on $DISK is dropped and the disk is wiped again."
+                fi
             else
-                say "  --force: the install on $DISK is dropped and the disk is wiped again."
+                # Answering again means the record is forgotten and every
+                # question asked: a reinstall that quietly kept the previous
+                # keyboard layout or host name is the bug this exists for.
+                say "  answering again: the recorded plan is forgotten and every question is asked."
+                DISK=
+                ROLE=
+                HOSTNAME=
+                ROOT_PART=
+                ESP_PART=
+                TARGET_MODE=disk
+                ADMIN_USER=${ADMIN_USER_ARG:-${OTTER_ADMIN_USER:-otter}}
+                FW=$CURRENT_FW
             fi
             state_drop
             umount -R -- "$TARGET" 2>/dev/null || true
