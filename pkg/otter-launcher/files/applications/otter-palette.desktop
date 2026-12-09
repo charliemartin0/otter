@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Otter Palette
+Comment=Open the Otter command palette
+Exec=vicinae toggle
+Icon=otter-palette
+NoDisplay=true
+StartupNotify=false
+X-KDE-Shortcuts=Meta

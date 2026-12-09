@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Otter palette
+Comment=The command palette server. Super and the panel mark toggle its window.
+Exec=vicinae server
+Terminal=false
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=1
+X-KDE-StartupNotify=false

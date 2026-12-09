@@ -22,6 +22,10 @@ die() {
 # The panel window is pinned from otter-desktop and is not an ISO package.
 # Fail here, before mkarchiso, if the skip in build-repo.sh is gone.
 bash "$repo_root/scripts/tests/build-repo-skip.sh"
+# A package built with --nodeps gets no dependency resolution from makepkg, so
+# build-repo.sh has to install its build tools itself. Fail here, in seconds and
+# with no pacman, rather than an hour into mkarchiso.
+bash "$repo_root/scripts/tests/build-repo-deps.sh"
 
 command -v mkarchiso >/dev/null || die "mkarchiso not found (install the archiso package)"
 [[ -f $profile_dir/profiledef.sh ]] || die "profile not found: $profile_dir"

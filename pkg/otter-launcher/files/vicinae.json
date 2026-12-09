@@ -1,0 +1,55 @@
+{
+  "telemetry": { "system_info": false },
+  "input_server": { "enabled": false },
+  "tray": { "enabled": false },
+  "updates": { "show_notice": false },
+  "search_files_in_root": false,
+  "favicon_service": "none",
+  "font": { "normal": { "family": "auto" } },
+  "theme": {
+    "dark": { "name": "otter", "icon_theme": "breeze-dark" },
+    "light": { "name": "otter", "icon_theme": "breeze" }
+  },
+  "launcher_window": {
+    "opacity": 1.0,
+    "material": "none",
+    "client_side_decorations": {
+      "enabled": true,
+      "border_width": 1,
+      "shadow_size": 0
+    },
+    "layer_shell": {
+      "enabled": true,
+      "keyboard_interactivity": "exclusive",
+      "layer": "top"
+    },
+    "size": { "width": 770, "height": 480 }
+  },
+  "favorites": ["wm:switch-windows"],
+  "fallbacks": [],
+  "providers": {
+    "clipboard": {
+      "enabled": false,
+      "preferences": { "monitoring": false, "eraseOnStartup": true }
+    },
+    "ai": { "enabled": false },
+    "dictation": { "enabled": false },
+    "raycast-compat": { "enabled": false },
+    "files": { "enabled": false },
+    "font": { "enabled": false },
+    "browser": { "enabled": false },
+    "developer": { "enabled": false },
+    "media": { "enabled": false },
+    "notes": { "enabled": false },
+    "screenshots": { "enabled": false },
+    "power": { "enabled": false },
+    "core": {
+      "entrypoints": {
+        "store": { "enabled": false },
+        "list-extensions": { "enabled": false }
+      }
+    },
+    "calculator": { "enabled": true },
+    "wm": { "enabled": true }
+  }
+}

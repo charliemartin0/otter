@@ -84,3 +84,8 @@ xdg-utils
 # like every other Otter package; the CI preflight checks it is built here
 # rather than looked for in a remote repo.
 otter-branding
+
+# The command palette. Super and the panel mark open it; Kickoff stays
+# installed and unbound. Built from pkg/, same as otter-branding, so a fresh
+# client install gets the binding without a person configuring it.
+otter-launcher

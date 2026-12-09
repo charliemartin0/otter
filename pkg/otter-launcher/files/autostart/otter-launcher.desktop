@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Otter launcher bindings
+Comment=Binds Super and the panel mark to the palette, once
+Exec=otter-launcher apply --quiet
+Terminal=false
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-after=panel
+X-KDE-autostart-phase=2
+X-KDE-StartupNotify=false

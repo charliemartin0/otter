@@ -83,6 +83,45 @@ for pkgbuild in "${pkgbuilds[@]}"; do
     done < <(sed -nE 's/^[[:space:]]*pkgname = //p' <<<"${srcinfo_of[$pkg_dir]}")
 done
 
+# `--nodeps` turns dependency resolution off for the whole build, so `-s` cannot
+# help the one package that needed it: makepkg skips its depends and makedepends
+# alike, and the build stops on the first thing it expected -- a Rust package on
+# "cargo: command not found", otter-launcher on its cmake (which is how the ISO
+# job failed). Install what this repo does not provide itself, the set `-s`
+# resolves for every other package, and look first, so a host that already has
+# them needs no privilege at all. Roots get pacman called directly; anyone else
+# needs sudo, the same demand `-s` makes.
+install_external_deps() {
+    local srcinfo=$1 pkgbase=$2 dep name
+    local -a want=() missing=() bare=() unsat=() run=()
+    while read -r dep; do
+        name=${dep%%[<>=]*}
+        [[ -n $name && -z ${repo_pkgnames[$name]:-} ]] && want+=("$dep")
+    done < <(sed -nE 's/^[[:space:]]*(depends|makedepends) = //p' <<<"$srcinfo")
+    ((${#want[@]})) || return 0
+    while read -r dep; do
+        [[ -n $dep ]] && missing+=("$dep")
+    done < <(pacman -T -- "${want[@]}")
+    ((${#missing[@]})) || return 0
+    if ((EUID != 0)); then
+        command -v sudo >/dev/null ||
+            die "$pkgbase needs ${missing[*]}, which are not installed, and installing them needs root"
+        run=(sudo)
+    fi
+    # pacman -S takes package names, not dependency specs; the constraints are
+    # checked again below.
+    for dep in "${missing[@]}"; do bare+=("${dep%%[<>=]*}"); done
+    printf 'build-repo: installing %s for %s (--nodeps means makepkg will not)\n' \
+        "${missing[*]}" "$pkgbase"
+    "${run[@]}" pacman -S --noconfirm --needed --asdeps -- "${bare[@]}" ||
+        die "could not install ${missing[*]} for $pkgbase"
+    while read -r dep; do
+        [[ -n $dep ]] && unsat+=("$dep")
+    done < <(pacman -T -- "${missing[@]}")
+    ((${#unsat[@]})) || return 0
+    die "installed ${bare[*]} but the repositories cannot satisfy ${unsat[*]} for $pkgbase"
+}
+
 artifacts=()
 for pkgbuild in "${pkgbuilds[@]}"; do
     pkg_dir=${pkgbuild%/PKGBUILD}
@@ -102,20 +141,7 @@ for pkgbuild in "${pkgbuilds[@]}"; do
             args+=(--nodeps)
             printf 'build-repo: %s depends on %s from this repo; building with --nodeps\n' \
                 "$pkgbase" "${intra[*]}"
-            # --nodeps drops the *makedepends* too, not just the dependency on the
-            # package this repo has not published yet: a Rust package then fails
-            # with "cargo: command not found" instead of building. So the build
-            # tools are installed here, by name, when they are missing.
-            missing=()
-            while read -r dep; do
-                dep=${dep%%[<>=]*}
-                [[ -n $dep ]] || continue
-                pacman -T "$dep" >/dev/null 2>&1 || missing+=("$dep")
-            done < <(sed -nE 's/^[[:space:]]*makedepends = //p' <<<"$srcinfo")
-            if ((${#missing[@]})); then
-                printf 'build-repo: installing %s, which --nodeps skipped\n' "${missing[*]}"
-                pacman -S --noconfirm --needed --asdeps "${missing[@]}"
-            fi
+            install_external_deps "$srcinfo" "$pkgbase"
         fi
         printf 'build-repo: makepkg %s (%s)\n' "${args[*]}" "$pkgbase"
         (cd -- "$pkg_dir" && makepkg "${args[@]}")

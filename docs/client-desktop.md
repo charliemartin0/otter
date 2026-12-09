@@ -24,6 +24,7 @@ which is data so CI can resolve it against the same repos the install uses.
 | **xdg-desktop-portal-kde** | the portal desktop applications use for file pickers, screen sharing and notifications |
 | **Noto + DejaVu fonts** | Latin text and the emoji font Plasma pulls in; `pacman -S noto-fonts-cjk` adds CJK |
 | **otter-branding** | the Otter global theme, panel layout and splash, the SDDM screen, and the rotating public-domain wallpaper set; it applies once at first login and never overwrites later changes |
+| **otter-launcher** | the command palette (Vicinae, Otter theme). Super and the panel mark open it; Kickoff stays installed. Applies once at first login, after branding |
 
 Everything comes from the network mirrors the base system already installs
 from, so the live ISO stays at its ~567 MB. The client's installed system grows
