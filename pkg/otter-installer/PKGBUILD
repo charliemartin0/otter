@@ -42,14 +42,14 @@ optdepends=('otter-wifi: the console Wi-Fi flow when there is no link'
 
 package() {
     install -Dm0755 "$startdir/otter-installer" "$pkgdir/usr/bin/otter-installer"
-    install -Dm0644 "$startdir/lib/common.sh" "$pkgdir/usr/lib/otter-installer/common.sh"
-    install -Dm0644 "$startdir/lib/state.sh" "$pkgdir/usr/lib/otter-installer/state.sh"
-    install -Dm0644 "$startdir/lib/target.sh" "$pkgdir/usr/lib/otter-installer/target.sh"
-    install -Dm0644 "$startdir/lib/crypt.sh" "$pkgdir/usr/lib/otter-installer/crypt.sh"
-    install -Dm0644 "$startdir/lib/role.sh" "$pkgdir/usr/lib/otter-installer/role.sh"
-    install -Dm0644 "$startdir/lib/desktop.sh" "$pkgdir/usr/lib/otter-installer/desktop.sh"
-    install -Dm0644 "$startdir/lib/firmware.sh" "$pkgdir/usr/lib/otter-installer/firmware.sh"
-    install -Dm0644 "$startdir/lib/network.sh" "$pkgdir/usr/lib/otter-installer/network.sh"
+    # Every lib/*.sh, by the glob rather than by a list kept here: the installer
+    # sources them by name, and a list is how power.sh came to be sourced but
+    # never installed - every install from such an ISO died on the first line of
+    # the program, before it touched a disk (2026-12-09).
+    local helper
+    for helper in "$startdir"/lib/*.sh; do
+        install -Dm0644 "$helper" "$pkgdir/usr/lib/otter-installer/${helper##*/}"
+    done
 
     # Files the installer copies into the installed system, verbatim.
     install -Dm0644 "$startdir/files/mkinitcpio.conf" "$pkgdir/usr/share/otter/installer/mkinitcpio.conf"
@@ -67,8 +67,8 @@ package() {
     # The installer is a program, and `sh -n` catches the one class of bug a
     # serial-console install cannot: a syntax error after the disk is wiped.
     bash -n "$pkgdir/usr/bin/otter-installer"
-    for helper in common state target crypt role desktop firmware network; do
-        bash -n "$pkgdir/usr/lib/otter-installer/$helper.sh"
+    for helper in "$pkgdir"/usr/lib/otter-installer/*.sh; do
+        bash -n "$helper"
     done
 }
 
