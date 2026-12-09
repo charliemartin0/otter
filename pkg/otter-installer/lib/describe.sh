@@ -98,11 +98,20 @@ _describe_esps() {
 
 # describe_json -> the whole document on stdout, formatted for a person to read
 # in a terminal and still a single JSON value for a program to parse.
+#
+# `encryption` is the same shape as everything else here: the capability comes
+# from encryption_refusal (crypt.sh), so a window that greys out the question
+# shows the console's own sentence, and the two defaults come from
+# encryption_default_for_role, so a window pre-selects what the console would.
 describe_json() {
-    local firmware loader live disks esps roots
+    local firmware loader live disks esps roots refused=''
+    local enc_server=false enc_client=false
     firmware=$(firmware_mode)
     loader=$(boot_loader)
     live=$(live_medium_disk || true)
+    refused=$(encryption_refusal "$firmware" 2>/dev/null || true)
+    if [[ $(encryption_default_for_role server) == y ]]; then enc_server=true; fi
+    if [[ $(encryption_default_for_role client) == y ]]; then enc_client=true; fi
     disks=$(_describe_disks | jq -s -c '.')
     esps=$(_describe_esps | jq -s -c '.')
     roots=$(otter_root_parts | cut -d'|' -f1 | jq -R -s -c 'split("\n") | map(select(. != ""))')
@@ -114,11 +123,18 @@ describe_json() {
         --argjson disks "$disks" \
         --argjson esps "$esps" \
         --argjson roots "$roots" \
+        --arg refused "$refused" \
+        --argjson enc_server "$enc_server" \
+        --argjson enc_client "$enc_client" \
         '{schema: $schema,
           firmware: $firmware,
           bootloader: $bootloader,
           live_medium: (if $live == "" then null else $live end),
           disks: $disks,
           esp_candidates: $esps,
-          otter_roots: $roots}'
+          otter_roots: $roots,
+          encryption: {
+            supported: ($refused == ""),
+            refusal: (if $refused == "" then null else $refused end),
+            defaults: {server: $enc_server, client: $enc_client}}}'
 }

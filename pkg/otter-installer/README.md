@@ -392,7 +392,11 @@ the ISO. `--json` is accepted beside it for the family's habit
   "esp_candidates": [                      # exactly esp_candidates, with
     {"dev": "/dev/vda1", "size": "1G", "fstype": "vfat", "label": "",        # esp_problem
      "mountpoint": "", "refusal": null, "room_refusal": null}],              # and esp_room_problem
-  "otter_roots": ["/dev/vda2"]             # partitions labelled otter-root
+  "otter_roots": ["/dev/vda2"],            # partitions labelled otter-root
+  "encryption": {
+    "supported": true,                     # UEFI, and cryptsetup is in this image
+    "refusal": null,                       # encryption_refusal's sentence, or null
+    "defaults": {"server": false, "client": true}}   # encryption_default_for_role
 }
 ```
 
@@ -401,10 +405,22 @@ the ISO. `--json` is accepted beside it for the family's habit
 about it, and `--describe` on a machine that booted the ISO through CSM says
 `grub` while the same machine in UEFI mode says `systemd-boot`.
 
+`encryption` is the question a window may not ask twice: `supported` is whether
+this install can put its root in a LUKS2 container at all, `refusal` is the
+sentence the console dies with when it cannot (a BIOS boot, or a live image
+without cryptsetup), and `defaults` is `encryption_default_for_role`'s answer
+for each role: the default Enter accepts at the console's own encryption
+question. A window greys the question out with the console's words and
+pre-selects the console's answer, which is why both come from `lib/crypt.sh`
+(`encryption_refusal`, `encryption_default_for_role`) rather than from the front
+end.
+
 The guarantee that matters: **every refusal in this document is the sentence
-`lib/target.sh` would print**, not a re-wording. A front end that paraphrases a
+the installer would print**, not a re-wording. A front end that paraphrases a
 refusal is a front end that lies about somebody's disk, so `tests/run.sh` asserts
-equality against the function itself. The document is additive: a consumer may
+equality against the function itself - `target_problem`, `esp_problem`,
+`esp_room_problem`, `boot_loader`, `encryption_refusal`,
+`encryption_default_for_role`. The document is additive: a consumer may
 ignore keys it does not know, and `schema` moves only when an existing key
 changes meaning.
 

@@ -1229,6 +1229,15 @@ unset -f umount mount mkfs.ext4 luks_ask_passphrase luks_read_new_passphrase \
     luks_open luks_close luks_forget_passphrase luks_format read_root_partuuid \
     is_otter_luks has_root_filesystem
 
+# `unset -f` on a stub removes crypt.sh's own function with it, and the tests
+# below ask target_problem for a refusal, which reads is_otter_luks. Put the
+# real definitions back, keeping the state the encryption tests left behind.
+crypt_state=$(declare -p CRYPT_NAME CRYPT_LABEL ENCRYPT CRYPT_OPEN ROOT_PARTUUID \
+    LUKS_PASSPHRASE_FILE MIN_PASSPHRASE_LENGTH)
+. "$lib/crypt.sh"
+eval "$crypt_state"
+unset crypt_state
+
 
 # --- taking over a disk, keeping its ESP ------------------------------------
 # The migration shape: p1 survives, everything else becomes one root plus an ISO
@@ -1537,6 +1546,47 @@ expect_eq "describe: the ESP candidates are esp_candidates'" "/dev/vda1" \
     "$(jq -r '.esp_candidates[0].dev' <<<"$json")"
 expect_eq "describe: and carry no refusal of their own" "null" \
     "$(jq -r '.esp_candidates[0].refusal' <<<"$json")"
+# The encryption question is a capability plus the two role defaults, and neither
+# is a second copy of a rule: the refusal is encryption_refusal's sentence (the
+# one choose_encryption and prepare_encrypted_root die with) and the defaults
+# are encryption_default_for_role's. A stub cryptsetup on PATH keeps the answer
+# off this machine's package list.
+encbin=$tmp/encbin
+install -d "$encbin"
+printf '#!/bin/sh\nexit 0\n' >"$encbin/cryptsetup"
+chmod 0755 "$encbin/cryptsetup"
+json_uefi=$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'uefi'; }; describe_json ) )
+expect_eq "describe: a UEFI install can put its root in a LUKS2 container" "true" \
+    "$(jq -r '.encryption.supported' <<<"$json_uefi")"
+expect_eq "describe: so there is nothing to refuse" "null" \
+    "$(jq -r '.encryption.refusal' <<<"$json_uefi")"
+expect_eq "describe: a client encrypts by default, a server does not" "true false" \
+    "$(jq -r '[.encryption.defaults.client, .encryption.defaults.server] | join(" ")' <<<"$json_uefi")"
+
+# Flip the role default and the document has to follow it, or the defaults are a
+# copy rather than the rule.
+json_roleflip=$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'uefi'; }
+    encryption_default_for_role() { case $1 in server) printf y ;; *) printf n ;; esac; }
+    describe_json ) )
+expect_eq "describe: the defaults are encryption_default_for_role's" "false true" \
+    "$(jq -r '[.encryption.defaults.client, .encryption.defaults.server] | join(" ")' <<<"$json_roleflip")"
+
+json_bios=$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'bios'; }; describe_json ) )
+expect_eq "describe: a legacy BIOS install cannot encrypt its root" "false" \
+    "$(jq -r '.encryption.supported' <<<"$json_bios")"
+expect_eq "describe: and the document carries the console's own refusal" \
+    "$(encryption_refusal bios)" \
+    "$(jq -r '.encryption.refusal' <<<"$json_bios")"
+expect_in "describe: which is the UEFI sentence, not a placeholder" "needs a UEFI install" \
+    "$(jq -r '.encryption.refusal' <<<"$json_bios")"
+expect_eq "describe: a live image without cryptsetup refuses it too, in require_cryptsetup's words" \
+    "$( ( command() { [[ $1 == -v && $2 == cryptsetup ]] && return 1; builtin command "$@"; }
+        encryption_refusal uefi ) )" \
+    "$(jq -r '.encryption.refusal' \
+        <<<"$( ( PATH=$encbin:$PATH; firmware_mode() { printf 'uefi'; }
+                command() { [[ $1 == -v && $2 == cryptsetup ]] && return 1; builtin command "$@"; }
+                describe_json ) )")"
+
 expect_eq "describe: disk_partitions follows the table's order" "/dev/vda1 /dev/vda2 /dev/vda3 /dev/vda4" \
     "$(disk_partitions /dev/vda | tr '\n' ' ' | sed 's/ $//')"
 

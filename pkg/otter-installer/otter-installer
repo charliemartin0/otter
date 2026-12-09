@@ -657,11 +657,7 @@ choose_encryption() {
 
     if [[ $FW != uefi ]]; then
         if [[ $ENCRYPT_ARG == yes ]]; then
-            die "an encrypted root needs a UEFI install: this console booted in BIOS/legacy mode,
-    where /boot is inside the root filesystem and the boot loader would have to
-    decrypt the LUKS2 container before it could read its own menu - a path this
-    installer has not proven. Reboot the ISO in UEFI mode, or install without
-    --encrypt. Nothing was changed."
+            die "$(encryption_refusal "$FW")"
         fi
         ENCRYPT=0
         return 0
