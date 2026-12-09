@@ -203,8 +203,8 @@ panel_fetch() {
 # `otter-status` has no `power` key and jq makes it null, which the window
 # renders as unknown rather than as a machine with no battery.
 panel_project() {
-    jq -c '{schema, role, hostname, os, tailscale, kit, power, sessions, storage,
-            uptime_seconds, generated_at, unavailable}' 2>/dev/null
+    jq -c '{schema, role, hostname, os, tailscale, kit, power, network, sessions,
+            storage, uptime_seconds, generated_at, unavailable}' 2>/dev/null
 }
 
 node_key() {

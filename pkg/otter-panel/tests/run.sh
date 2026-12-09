@@ -160,11 +160,22 @@ expect_eq "report: the node's own document is stored as it came" \
     "$(jq -cS . "$here/node-otter-1.json")" \
     "$(jq -cS --arg n otter-1 '.nodes[] | select(.name == $n).report' <<<"$view")"
 expect_eq "report: its members are the contract's" \
-    "generated_at,hostname,kit,os,power,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
+    "generated_at,hostname,kit,network,os,power,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
     "$(jq -r --arg n otter-1 '.nodes[] | select(.name == $n).report | keys | join(",")' <<<"$view")"
 # otter-2's canned answer is the whole --json, journal text and all.
 expect_eq "report: a superset is projected down to the contract" null \
     "$(jq --arg n otter-2 '.nodes[] | select(.name == $n) | .report.checks // null' <<<"$view")"
+# Whether a machine has a radio is the contract's own answer (otter#151) and the
+# collector carries it: a server with a cable reads false, a client reads true,
+# and a node that predates the member reads null - which the window shows as
+# unknown rather than as "no radio".
+expect_eq "report: a server with a cable says it has no radio" false \
+    "$(jq -r --arg n otter-1 '.nodes[] | select(.name == $n).report.network.wireless' <<<"$view")"
+expect_eq "report: a client carries its radio" true \
+    "$(jq -r --arg n otter-client-b '.nodes[] | select(.name == $n).report.network.wireless' <<<"$view")"
+expect_eq "report: a node older than the member is unknown, not wired" null \
+    "$(jq --arg n otter-2 '.nodes[] | select(.name == $n).report.network' <<<"$view")"
+
 # The power state is the node's own answer, carried not re-derived, and a server
 # reads no battery: null is a state, not a missing field.
 expect_eq "report: a server's power profile, with no battery to read" "performance null null" \
@@ -199,7 +210,7 @@ expect_eq "report: a client's null storage stays null, with its reasons" \
 # send a member this collector has never heard of. The projection keeps the
 # contract's members and drops the rest - the node stays in the list, stays
 # healthy, and keeps everything the collector does understand.
-jq '. + {network: {wireless: true}}' "$here/node-otter-client-b.json" \
+jq '. + {thermal: {zones: 3}}' "$here/node-otter-client-b.json" \
     >"$FAKE_DIR/otter-client-b.json"
 view=$("$panel" snapshot 2>/dev/null)
 expect_eq "additive: a node sending an unknown member still answers" true \
@@ -207,7 +218,7 @@ expect_eq "additive: a node sending an unknown member still answers" true \
 expect_eq "additive: and it is still in the list, with the others" 4 \
     "$(jq '.nodes | length' <<<"$view")"
 expect_eq "additive: the unknown member is not carried into the view" false \
-    "$(jq --arg n otter-client-b '.nodes[] | select(.name == $n).report | has("network")' <<<"$view")"
+    "$(jq --arg n otter-client-b '.nodes[] | select(.name == $n).report | has("thermal")' <<<"$view")"
 expect_eq "additive: while the members it does know still come through" "balanced true 82" \
     "$(jq -r --arg n otter-client-b '.nodes[] | select(.name == $n).report.power | "\(.profile) \(.ac) \(.battery)"' <<<"$view")"
 
@@ -223,7 +234,7 @@ expect_eq "unreachable: reachable is false" false \
 expect_in "unreachable: and the reason is the transport's line" "Connection refused" \
     "$(jq -r --arg n raft-client '.nodes[] | select(.name == $n).error' <<<"$view")"
 expect_eq "unreachable: the last good report is kept" \
-    "$(jq -cS '. + {power: null}' <<<"$(cat -- "$here/node-raft-client.json")")" \
+    "$(jq -cS '. + {power: null, network: null}' <<<"$(cat -- "$here/node-raft-client.json")")" \
     "$(jq -cS --arg n raft-client '.nodes[] | select(.name == $n).report' <<<"$view")"
 expect_eq "unreachable: last_seen is not moved by a failure" "$last_seen_before" \
     "$(jq -r --arg n raft-client '.nodes[] | select(.name == $n).last_seen' <<<"$view")"
@@ -251,7 +262,7 @@ expect_eq "timeout: and the other nodes are unaffected" "true" \
 expect_eq "timeout: two slow nodes are asked in parallel" true \
     "$([[ $elapsed -lt 4 ]] && echo true || echo "false ($elapsed s)")"
 expect_eq "timeout: a slow node keeps its last good report" \
-    "$(jq -cS 'del(.version, .exit, .healthy, .checks, .server) | . + {power: null}' <<<"$(cat -- "$here/node-otter-2.json")")" \
+    "$(jq -cS 'del(.version, .exit, .healthy, .checks, .server) | . + {power: null, network: null}' <<<"$(cat -- "$here/node-otter-2.json")")" \
     "$(jq -cS --arg n otter-2 '.nodes[] | select(.name == $n).report' <<<"$view")"
 rm -f -- "$FAKE_DIR/otter-2.sleep" "$FAKE_DIR/otter-client-b.sleep"
 

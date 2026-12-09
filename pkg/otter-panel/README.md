@@ -42,10 +42,13 @@ Enable both halves; the socket starts the handler, the service fills the cache:
    percent and `otter-power`'s reason — is carried with the rest and never
    re-derived here; a node whose `otter-status` predates it sends no such key, so
    its `power` is `null` (unknown), which is not the same as a machine with no
-   battery. An unknown member inside a known schema is the opposite case and is
-   *tolerated*: the projection drops it, the node stays healthy and keeps
-   everything the collector understands (otter#148's rule — the contract is
-   additive, so a newer node must never cost the view a node).
+   battery. `network.wireless` — whether the machine has a radio at all — is
+   carried the same way (otter#151), so the window can tell "its link is down"
+   from "it has no way onto the network". An unknown member inside a known
+   schema is the opposite case and is *tolerated*: the projection drops it, the
+   node stays healthy and keeps everything the collector understands (otter#148's
+   rule — the contract is additive, so a newer node must never cost the view a
+   node).
 4. **Cache.** One file per node under `/var/lib/otter/panel/nodes/`, holding the
    last good report, `last_seen` and the current error. The cache is what makes a
    dropped node render as "last seen 4m ago" instead of disappearing.

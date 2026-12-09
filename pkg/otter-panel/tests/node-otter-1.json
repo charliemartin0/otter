@@ -30,6 +30,9 @@
   "battery": null,
   "reason": "server: the rule wants performance on AC or battery"
  },
+ "network": {
+  "wireless": false
+ },
  "sessions": null,
  "storage": {
   "root_used_pct": 41,

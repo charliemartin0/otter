@@ -28,6 +28,9 @@
   "battery": 82,
   "reason": "on AC: the client rule wants balanced"
  },
+ "network": {
+  "wireless": true
+ },
  "sessions": null,
  "storage": null,
  "uptime_seconds": null,
