@@ -194,6 +194,23 @@ expect_eq "report: a client's null storage stays null, with its reasons" \
     "null 3" "$(jq -r --arg n otter-client-b '.nodes[] | select(.name == $n)
         | "\(.report.storage) \(.report.unavailable | length)"' <<<"$view")"
 
+# --- an unknown member is ignored, not a reason to drop a node -------------
+# otter#148: the contract is additive inside a known schema, so a newer node may
+# send a member this collector has never heard of. The projection keeps the
+# contract's members and drops the rest - the node stays in the list, stays
+# healthy, and keeps everything the collector does understand.
+jq '. + {network: {wireless: true}}' "$here/node-otter-client-b.json" \
+    >"$FAKE_DIR/otter-client-b.json"
+view=$("$panel" snapshot 2>/dev/null)
+expect_eq "additive: a node sending an unknown member still answers" true \
+    "$(jq -r --arg n otter-client-b '.nodes[] | select(.name == $n).reachable' <<<"$view")"
+expect_eq "additive: and it is still in the list, with the others" 4 \
+    "$(jq '.nodes | length' <<<"$view")"
+expect_eq "additive: the unknown member is not carried into the view" false \
+    "$(jq --arg n otter-client-b '.nodes[] | select(.name == $n).report | has("network")' <<<"$view")"
+expect_eq "additive: while the members it does know still come through" "balanced true 82" \
+    "$(jq -r --arg n otter-client-b '.nodes[] | select(.name == $n).report.power | "\(.profile) \(.ac) \(.battery)"' <<<"$view")"
+
 # --- unreachable is a state, not a disappearance --------------------------
 # The same cache directory, one node now refusing connections.
 printf 'ssh: connect to host raft-client port 22: Connection refused\n' >"$FAKE_DIR/raft-client.fail"
