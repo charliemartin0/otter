@@ -128,7 +128,7 @@ class VM:
         text = b" ".join(cmdline).decode("utf-8", "replace")
         return "qemu-system-x86_64" in text and str(self.disk) in text
 
-    def start(self, boot="c", iso=None, no_reboot=False):
+    def start(self, boot="c", iso=None, no_reboot=False, iso_disk=None):
         pid = self.alive()
         if pid:
             raise SystemExit(f"{self.ident}: already running as pid {pid} ({self.pidfile}); stop it first")
@@ -145,7 +145,7 @@ class VM:
                "-name", self.ident,
                "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
                "-drive", f"if=pflash,format=raw,file={self.vars}",
-               "-drive", f"file={self.disk},if=virtio,format=qcow2,cache=unsafe",
+               "-drive", f"file={self.disk},if=virtio,format=qcow2,cache=unsafe,discard=unmap",
                "-device", "virtio-rng-pci",
                "-nic", f"user,model=virtio-net-pci,mac={self.mac},net={self.net}",
                "-display", "none", "-vga", "none", "-monitor", "none",
@@ -154,6 +154,11 @@ class VM:
             cmd.append("-no-reboot")
         if iso:
             cmd += ["-cdrom", str(iso)]
+        if iso_disk:
+            # The same ISO as a plain read-only virtio disk, so a guest can copy
+            # its own bytes onto a partition that will later boot it (the
+            # reinstall proof needs the medium on the disk, not on a CD).
+            cmd += ["-drive", f"file={iso_disk},if=virtio,readonly=on,format=raw"]
         self.run.host(f"qemu {self.ident}: " + " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      start_new_session=True)
