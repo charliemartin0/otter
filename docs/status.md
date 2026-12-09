@@ -112,8 +112,8 @@ the key: mint a new one with the right tag and re-join with `--reset`
 One `--json` run carries two things.
 
 **The node contract** is what this machine says about itself: `schema`, `role`,
-`hostname`, `os`, `tailscale`, `kit`, `sessions`, `storage`, `uptime_seconds`,
-`generated_at` and `unavailable`. It is counts and states, never content, and it
+`hostname`, `os`, `tailscale`, `kit`, `power`, `sessions`, `storage`,
+`uptime_seconds`, `generated_at` and `unavailable`. It is counts and states, never content, and it
 is the only part that may leave the machine. `--json --contract` emits it alone
 and runs no checks, which is the shape a collector fetches from every node over
 the tailnet (`otter-panel`). The shape is fixed by
@@ -123,6 +123,15 @@ in `unavailable` with the reason, so a consumer can tell "none" from "cannot
 count" — `sessions` is the standing example: a session runs in Capy's cloud
 against the kit's device, no node keeps a local session record, and a health
 command must not phone home with the kit's credential to count them.
+
+`power` is carried, never re-derived: `otter-power status --json` owns the
+profile and the reason, and the contract projects six of its facts (`driver`,
+`profile`, `wanted`, `ac`, `battery` percent, `reason`) so a panel can show the
+machine's power state without a second implementation of the rule (#124). A
+server reads no battery at all — `ac` and `battery` are `null`, `profile` is
+still `performance` — and a consumer has to render that rather than a blank
+cell. Until `otter-power` is installed the block is `null` with the reason in
+`unavailable.power`.
 
 **This machine's check report** is local detail: `version`, `exit`, `healthy`,
 `checks[]` (`name`, `status`, `summary`, `hint`, `detail`) and, on a client,
