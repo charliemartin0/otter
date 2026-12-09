@@ -1,0 +1,43 @@
+# The window for the read-only panel: every Otter node on the tailnet, what it
+# says about itself, and the fleet's session count - nothing that can change a
+# node. Read-only is a decision (docs/panel-gui.md), not a missing feature.
+#
+# The # The source lives in app/, not src/: pkg/*/src/ is git-ignored in this repo
+# because makepkg materialises package sources there.
+[[bin]]
+name = "otter-panel-gui"
+path = "app/main.rs"
+
+[dependencies] and [patch.crates-io] entries below are rune-pin.toml at
+# the repo root, copied verbatim. Copy them, do not retype them: scripts/check-rune-pin.sh
+# fails the build when this file and the pin disagree.
+
+[package]
+name = "otter-panel-gui"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Otter panel: the read-only tailnet and session view"
+publish = false
+
+# The source lives in app/, not src/: pkg/*/src/ is git-ignored in this repo
+# because makepkg materialises package sources there.
+[[bin]]
+name = "otter-panel-gui"
+path = "app/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "2187e016578420bcee6db41774311ba6d845c461" }
