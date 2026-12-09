@@ -2,7 +2,7 @@
 
 pkgname=otter-status
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Otter status: one command that says whether this machine works, on a server or a client'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
