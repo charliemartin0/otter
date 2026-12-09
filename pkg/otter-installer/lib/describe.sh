@@ -42,9 +42,14 @@ _describe_partitions() {
 }
 
 # _describe_disks -> NDJSON, one object per whole disk the installer can see.
+#
+# list_target_disks' fifth field says whether the disk carries the live session.
+# It is carried as `medium`, because a window must not decide that for itself by
+# comparing a device name: a stick is the medium, and a partition of a disk can
+# be too.
 _describe_disks() {
-    local dev size model free problem parts have
-    while IFS='|' read -r dev size model free; do
+    local dev size model free medium problem parts have
+    while IFS='|' read -r dev size model free medium; do
         [[ -n $dev ]] || continue
         problem=$(target_problem "$dev" 2>/dev/null || true)
         have=$(disk_free_bytes "$dev" 2>/dev/null || true)
@@ -54,12 +59,14 @@ _describe_disks() {
             --arg size "${size:-?}" \
             --arg model "${model}" \
             --arg free "${free:-none}" \
+            --arg medium "${medium#medium=}" \
             --argjson free_bytes "${have:-0}" \
             --arg problem "$problem" \
             --argjson partitions "$parts" \
             '{dev: $dev, size: $size,
               model: (if $model == "" or $model == "?" then null else $model end),
               free: $free,
+              medium: ($medium == "yes"),
               free_bytes: $free_bytes,
               refusal: (if $problem == "" then null else $problem end),
               partitions: $partitions}'

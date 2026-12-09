@@ -383,6 +383,7 @@ the ISO. `--json` is accepted beside it for the family's habit
   "disks": [                               # exactly list_target_disks
     {"dev": "/dev/vda", "size": "30G", "model": "QEMU HARDDISK" | null,
      "free": "20G", "free_bytes": 21474836480,
+     "medium": false,                      # this disk carries the live session
      "refusal": null,                      # target_problem's sentence, or null
      "partitions": [                       # in table order
        {"dev": "/dev/vda1", "size": "1G", "fstype": "vfat", "label": "OTTER_ESP",
