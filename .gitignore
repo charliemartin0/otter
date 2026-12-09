@@ -6,6 +6,8 @@
 *.pkg.tar.zst
 pkg/*/pkg/
 pkg/*/src/
+# makepkg's build directory for a crate that is built in place (the installer window)
+pkg/*/target/
 pkg/*/tests/.stubs/
 pkg/*/tests/.run/
 pkg/*/tests/.state/

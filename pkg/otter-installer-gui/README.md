@@ -35,18 +35,38 @@ selected at all.
 
 | # | Screen | Source of truth |
 |---|--------|-----------------|
-| 1 | **Plan** — every whole disk, its partitions, its refusal, the live medium greyed out | `--describe` |
-| 2 | **Role** — server or client, with the host-name default each role carries | the installer's role defaults |
-| 3 | **Confirm** — disk, role, host name, firmware, boot chain and ESP, and the erase sentence | `--describe` + the answers |
-| 4 | **Installing** — the six phases, pending/running/done with elapsed seconds, the failed phase named with its exit code | `--progress-fd` |
-| 5 | **Done / Failed** — reboot, or the phase that stopped and what the retry will do | `--progress-fd` + the exit status |
+| 1 | **Plan** — every whole disk, its partitions, its refusal, the live medium greyed out, and the `--keep-esp` choice when the installer offers a takeover | `--describe` |
+| 2 | **Role** — server or client, the host-name default each role carries, and the root encryption choice (client: on, server: off) or the installer's own refusal | the installer's role defaults and `encryption.defaults` |
+| 3 | **Passphrase** — the LUKS2 passphrase twice, masked by the field itself, compared before the disk is touched | `--describe`'s `encryption` and `MIN_PASSPHRASE_LENGTH` |
+| 4 | **Confirm** — disk, role, host name, firmware, boot chain, root encryption, and the takeover sentence the install is gated on | `--describe` + the answers |
+| 5 | **Installing** — the six phases, pending/running/done with elapsed seconds, the failed phase named with its exit code | `--progress-fd` |
+| 6 | **Done / Failed** — reboot (or the phase that stopped), and the installer's own console output, which is where the generated admin password is | `--progress-fd`, the exit status, and the child's stdout |
+
+The window installs the way the console does, and the whole-disk install it
+sends is Charlie's:
+
+```
+otter-installer --auto --disk <disk> --role <role> --hostname <name> \
+                --no-reboot --progress-fd 3 --keep-esp --encrypt
+```
+
+`--keep-esp` is on wherever the document offers a takeover, because a disk whose
+partition 1 is an ESP is the one a person is installing over; recreating the ESP
+is the explicit other choice. The passphrase is **never** in that argv: it goes
+to the child as `OTTER_LUKS_PASSPHRASE`, which `crypt.sh` writes to a 0600 file
+and hands to `cryptsetup` as `--key-file`. `cargo test` pins both facts.
 
 Deliberately not here yet, and named so nobody assumes otherwise: the **keyboard
 layout** screen (CHA-172; it will set `KEYBOARD_LAYOUT`, AGEN-60's one variable,
-and write none of the three files itself), the **host-name field** (it needs the
-same typed-input primitive as the layout test field, and Rune has no text element
-in the pinned revision — the buffer is drawn by hand), and the **tailnet** step
-(CHA-180; it consumes `otter-tailnet`, never `tailscale`).
+and write none of the three files itself), the **host-name field** (the role's
+default is sent today; the editable field is a later change), and the **tailnet**
+step (CHA-180; it consumes `otter-tailnet`, never `tailscale`). There is no
+Wi-Fi UI on purpose: tty2 is the shell escape, and the network is joined there.
+
+The passphrase is typed again at every boot, on the us keymap; the passphrase
+screen says so in one line. The admin password is not a field here - the
+installer generates it, prints it in its own summary, and the Done screen shows
+that summary verbatim.
 
 ## On the live medium
 
@@ -96,10 +116,14 @@ delete it afterwards — a Rune cache filled this device's root filesystem once.
 ## Tests
 
 `cargo test --release` covers the rules that can be wrong without a disk: the
-`--describe` document parses and carries the boot chain, a refused disk cannot be
-selected, the flags sent to the installer are exactly the decisions, the flow
-walks plan → role → confirm, progress events build the phase list (including a
-phase a newer installer adds), and a failure names its phase and exit code.
+`--describe` document parses and carries the boot chain, the encryption defaults
+and the takeover sentence, a refused disk cannot be selected, the flags sent to
+the installer are exactly the decisions (`--keep-esp --encrypt` for a client on
+a takeover disk), the passphrase reaches the child in its environment and never
+in argv, the install does not start without the installer's own takeover
+sentence, the flow walks plan → role → passphrase → confirm and back, progress
+events build the phase list (including a phase a newer installer adds), and a
+failure names its phase and exit code.
 
 `pkg/otter-installer-gui/tests/describe.json` is a **real capture** from
 `otter-installer --describe --json` on the machine this package was written on:

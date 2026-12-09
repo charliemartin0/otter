@@ -23,9 +23,10 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use rune::tok::{type_, TextStyle};
-use rune::{col, el, row, text, App, AppHandle, AppSpec, Color, Cx, El, Tx};
+use rune::{col, el, row, text, text_input, App, AppHandle, AppSpec, Color, Cx, El, TextEdit, Tx};
 use serde::Deserialize;
 
 /// Otter's brand palette (`pkg/otter-branding/tools/brand.py`), sRGB hex.
@@ -61,6 +62,15 @@ const H1: TextStyle = TextStyle::new(26.0, 700.0);
 const H2: TextStyle = TextStyle::new(16.0, 600.0);
 
 const DEFAULT_INSTALLER: &str = "/usr/bin/otter-installer";
+
+/// `lib/crypt.sh`'s MIN_PASSPHRASE_LENGTH. The installer refuses a shorter one,
+/// so the window refuses it before the disk is touched rather than after.
+const MIN_PASSPHRASE: usize = 8;
+
+/// How much of the installer's own console output the end screens keep. The
+/// console prints the generated admin password near the top of its summary and
+/// the phase list below it, so the tail has to be long enough to hold both.
+const OUTPUT_TAIL: usize = 80;
 
 /// The `--describe` schema this window was written against. A newer document is
 /// rendered anyway - it is additive - but the header says so, because a screen
@@ -99,6 +109,28 @@ struct Facts {
     esp_candidates: Vec<Esp>,
     #[serde(default)]
     otter_roots: Vec<String>,
+    #[serde(default)]
+    encryption: Encryption,
+}
+
+/// Whether this install can encrypt its root at all, the console's own sentence
+/// when it cannot, and the answer `encryption_default_for_role` gives each role.
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Encryption {
+    #[serde(default)]
+    supported: bool,
+    #[serde(default)]
+    refusal: Option<String>,
+    #[serde(default)]
+    defaults: EncryptionDefaults,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct EncryptionDefaults {
+    #[serde(default)]
+    server: bool,
+    #[serde(default)]
+    client: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -120,7 +152,27 @@ struct Disk {
     #[serde(default)]
     refusal: Option<String>,
     #[serde(default)]
+    takeover: Takeover,
+    #[serde(default)]
     partitions: Vec<Part>,
+}
+
+/// The `--keep-esp` shape of a disk, as `--describe` carries it: what survives,
+/// what goes, and the installer's own sentence for the confirm screen. The
+/// window quotes `sentence`; it never assembles its own list of what a takeover
+/// deletes.
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Takeover {
+    #[serde(default)]
+    available: bool,
+    #[serde(default)]
+    keeps: Option<String>,
+    #[serde(default)]
+    deletes: Vec<String>,
+    #[serde(default)]
+    sentence: Option<String>,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -176,6 +228,7 @@ struct Event {
 enum Screen {
     Plan,
     Role,
+    Passphrase,
     Confirm,
     Installing,
     Done,
@@ -252,6 +305,19 @@ struct State {
     selected: usize,
     role: Role,
     hostname: String,
+    /// `--keep-esp`: keep the disk's partition 1 and replace the rest. Defaults
+    /// on wherever the installer offers a takeover, because the disk that
+    /// already boots something is the one a person is most likely installing
+    /// over; recreating the ESP is the explicit other choice.
+    keep_esp: bool,
+    /// A LUKS2 root. Defaults from `encryption.defaults` for the role, so the
+    /// window pre-selects the console's answer instead of its own opinion.
+    encrypt: bool,
+    pass: TextEdit,
+    pass_again: TextEdit,
+    /// The installer's own console output, kept for the end screens: the
+    /// generated admin password is printed there and nowhere else.
+    output: Vec<String>,
     phases: Vec<PhaseRow>,
     current: Option<usize>,
     failed: Option<String>,
@@ -280,15 +346,26 @@ impl State {
             .iter()
             .position(|d| d.refusal.is_none())
             .unwrap_or(0);
+        let encryption = facts.encryption.clone();
+        let keep_esp = facts
+            .disks
+            .get(selected)
+            .map(|d| d.takeover.available)
+            .unwrap_or(false);
         Self {
+            encrypt: encryption.supported && encryption.defaults.server,
             facts,
             error: None,
             installer: DEFAULT_INSTALLER.to_string(),
             handle: None,
             screen: Screen::Plan,
             selected,
+            keep_esp,
             role: Role::Server,
             hostname: Role::Server.hostname().to_string(),
+            pass: TextEdit::default().secure(),
+            pass_again: TextEdit::default().secure(),
+            output: Vec::new(),
             phases: Vec::new(),
             current: None,
             failed: None,
@@ -310,6 +387,10 @@ impl State {
         if let Some(d) = self.facts.disks.get(i) {
             if d.refusal.is_none() {
                 self.selected = i;
+                // Charlie's rule, and it is the installer's own fact: a disk
+                // whose partition 1 is an ESP is taken over rather than wiped
+                // back to bare metal.
+                self.keep_esp = d.takeover.available;
             }
         }
     }
@@ -317,12 +398,37 @@ impl State {
     fn select_role(&mut self, role: Role) {
         self.role = role;
         self.hostname = role.hostname().to_string();
+        self.encrypt = self.facts.encryption.supported
+            && match role {
+                Role::Client => self.facts.encryption.defaults.client,
+                Role::Server => self.facts.encryption.defaults.server,
+            };
+    }
+
+    /// The takeover the selected disk offers, if any. A choice the installer did
+    /// not describe is a choice this window does not offer.
+    fn takeover(&self) -> Option<&Takeover> {
+        self.disk().map(|d| &d.takeover).filter(|t| t.available)
+    }
+
+    fn toggle_keep_esp(&mut self) {
+        if self.takeover().is_some() {
+            self.keep_esp = !self.keep_esp;
+        }
+    }
+
+    fn toggle_encrypt(&mut self) {
+        if self.facts.encryption.supported {
+            self.encrypt = !self.encrypt;
+        }
     }
 
     fn next(&mut self) {
         self.screen = match self.screen {
             Screen::Plan if self.disk().is_some() => Screen::Role,
+            Screen::Role if self.encrypt && self.encryption_offered() => Screen::Passphrase,
             Screen::Role => Screen::Confirm,
+            Screen::Passphrase => Screen::Confirm,
             Screen::Confirm => Screen::Installing,
             other => other,
         };
@@ -331,9 +437,98 @@ impl State {
     fn back(&mut self) {
         self.screen = match self.screen {
             Screen::Role => Screen::Plan,
+            Screen::Passphrase => Screen::Role,
+            Screen::Confirm if self.encrypt && self.encryption_offered() => Screen::Passphrase,
             Screen::Confirm => Screen::Role,
             other => other,
         };
+    }
+
+    fn encryption_offered(&self) -> bool {
+        self.facts.encryption.supported
+    }
+
+    /// What the window will not do. Every sentence here is either the
+    /// installer's own (a refusal from the document) or a statement that the
+    /// document did not say enough - and in that case the install does not
+    /// start, because the confirm screen could not have said what the disk is
+    /// about to lose.
+    fn plan_problem(&self) -> Option<String> {
+        let Some(disk) = self.disk() else {
+            return Some("No disk can be installed to.".to_string());
+        };
+        if self.encrypt && !self.encryption_offered() {
+            return Some(
+                self.facts
+                    .encryption
+                    .refusal
+                    .clone()
+                    .unwrap_or_else(|| "The installer cannot encrypt this machine's root.".into()),
+            );
+        }
+        if self.keep_esp {
+            let Some(takeover) = self.takeover() else {
+                return Some(disk
+                    .takeover
+                    .refusal
+                    .clone()
+                    .unwrap_or_else(|| format!("{} cannot keep its partition 1.", disk.dev)));
+            };
+            if takeover.sentence.as_deref().unwrap_or("").trim().is_empty() {
+                return Some(format!(
+                    "The installer did not say what a takeover of {} keeps and deletes, so this install will not start.",
+                    disk.dev
+                ));
+            }
+            if let Some(kept) = takeover.keeps.as_deref() {
+                if let Some(room) = self
+                    .facts
+                    .esp_candidates
+                    .iter()
+                    .find(|e| e.dev == kept)
+                    .and_then(|e| e.room_refusal.as_deref())
+                {
+                    return Some(room.to_string());
+                }
+            }
+        }
+        self.passphrase_problem()
+    }
+
+    fn passphrase_problem(&self) -> Option<String> {
+        if !self.encrypt {
+            return None;
+        }
+        let pass = self.pass.text.as_str();
+        if pass.chars().count() < MIN_PASSPHRASE {
+            return Some(format!(
+                "At least {MIN_PASSPHRASE} characters: the installer refuses a shorter passphrase."
+            ));
+        }
+        if pass != self.pass_again.text.as_str() {
+            return Some("The two passphrases do not match.".to_string());
+        }
+        None
+    }
+
+    /// The passphrase leaves the window in the child's environment and nowhere
+    /// else: `--auto --encrypt` takes it from `OTTER_LUKS_PASSPHRASE`, which
+    /// crypt.sh writes to a 0600 file under its run directory and hands to
+    /// cryptsetup as `--key-file`. Never argv (visible in `ps`), never the
+    /// progress stream (that is a log), never a transcript.
+    fn install_env(&self) -> Vec<(String, String)> {
+        if self.encrypt && !self.pass.text.is_empty() {
+            vec![("OTTER_LUKS_PASSPHRASE".to_string(), self.pass.text.clone())]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Drop the passphrase as soon as the child has it, without leaving the old
+    /// allocation in the window's heap.
+    fn clear_passphrase(&mut self) {
+        self.pass.replace_text(String::new());
+        self.pass_again.replace_text(String::new());
     }
 
     /// The install is the installer with flags - the window adds nothing to the
@@ -341,7 +536,7 @@ impl State {
     /// console nobody is looking at.
     fn install_args(&self) -> Vec<String> {
         let disk = self.disk().map(|d| d.dev.clone()).unwrap_or_default();
-        vec![
+        let mut args = vec![
             "--auto".to_string(),
             "--disk".to_string(),
             disk,
@@ -352,7 +547,12 @@ impl State {
             "--no-reboot".to_string(),
             "--progress-fd".to_string(),
             "3".to_string(),
-        ]
+        ];
+        if self.keep_esp && self.takeover().is_some() {
+            args.push("--keep-esp".to_string());
+        }
+        args.push(if self.encrypt { "--encrypt" } else { "--no-encrypt" }.to_string());
+        args
     }
 
     fn begin_install(&mut self) {
@@ -451,7 +651,12 @@ fn describe(installer: &str) -> Result<Facts, String> {
 /// needs `unsafe`, which this crate forbids. The shell opens it, execs the
 /// installer, and the write end closing when the installer exits is what ends
 /// the read loop.
-fn spawn_install(handle: AppHandle<State>, installer: String, args: Vec<String>) {
+fn spawn_install(
+    handle: AppHandle<State>,
+    installer: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+) {
     std::thread::spawn(move || {
         let fifo = std::env::temp_dir().join(format!("otter-installer-gui-{}.fifo", std::process::id()));
         let _ = std::fs::remove_file(&fifo);
@@ -471,6 +676,8 @@ fn spawn_install(handle: AppHandle<State>, installer: String, args: Vec<String>)
             return;
         }
 
+        // The passphrase is in `env` and only here: the argv below is what a
+        // person can read from `ps` on the live system while the install runs.
         let mut child = match Command::new("sh")
             .arg("-c")
             .arg("fifo=$1; shift; exec 3>\"$fifo\"; exec \"$@\"")
@@ -478,6 +685,7 @@ fn spawn_install(handle: AppHandle<State>, installer: String, args: Vec<String>)
             .arg(&fifo)
             .arg(&installer)
             .args(&args)
+            .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -497,6 +705,18 @@ fn spawn_install(handle: AppHandle<State>, installer: String, args: Vec<String>)
             }
         };
 
+        // The console output is drained as it arrives: a piped stdout nobody
+        // reads fills its pipe and stops the installer mid-install, and the
+        // generated admin password is printed there at the end.
+        let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut readers = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            readers.push(drain(out, Arc::clone(&tail)));
+        }
+        if let Some(err) = child.stderr.take() {
+            readers.push(drain(err, Arc::clone(&tail)));
+        }
+
         if let Ok(file) = std::fs::File::open(&fifo) {
             for line in BufReader::new(file).lines() {
                 let Ok(line) = line else { break };
@@ -515,13 +735,37 @@ fn spawn_install(handle: AppHandle<State>, installer: String, args: Vec<String>)
         }
 
         let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        for reader in readers {
+            let _ = reader.join();
+        }
         let _ = std::fs::remove_file(&fifo);
+        let output = tail.lock().map(|t| t.clone()).unwrap_or_default();
         handle.update_if(move |s: &mut State, tx: &mut Tx| {
+            s.output = output.clone();
             s.finish(code);
             tx.instant();
             true
         });
     });
+}
+
+/// Keep the last OUTPUT_TAIL lines of one of the child's pipes.
+fn drain<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    tail: Arc<Mutex<Vec<String>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(mut lines) = tail.lock() {
+                lines.push(line);
+                if lines.len() > OUTPUT_TAIL {
+                    let excess = lines.len() - OUTPUT_TAIL;
+                    lines.drain(..excess);
+                }
+            }
+        }
+    })
 }
 
 // --- the window -----------------------------------------------------------
@@ -575,6 +819,52 @@ fn action(key: &str, label: &str, primary: bool) -> El {
         .radius(8.0)
         .fill(fill)
         .child(text(label).font(H2).color(ink))
+}
+
+/// A two-answer choice, rendered as the row a person presses: the installer's
+/// fact on the right, the current answer in copper. No checkbox state lives
+/// anywhere but in `State`, so the drawn row and the argv cannot disagree.
+fn choice(
+    key: &str,
+    title: &str,
+    value: String,
+    on: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    el()
+        .key(key.to_string())
+        .role("button")
+        .label(format!("{title}: {value}"))
+        .focusable(true)
+        .w_full()
+        .padding(12.0)
+        .radius(8.0)
+        .fill(if on {
+            rgb(SURFACE).mix(rgb(COPPER), 0.18)
+        } else {
+            rgb(SURFACE)
+        })
+        .on_press(press)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(text(title).font(type_::BODY).color(rgb(INK)))
+                .child(text(value).font(type_::LABEL).color(rgb(if on { COPPER } else { MUTED }))),
+        )
+}
+
+fn alert(key: &str, label: &str, message: String) -> El {
+    el()
+        .key(key.to_string())
+        .role("alert")
+        .label(label.to_string())
+        .w_full()
+        .padding(14.0)
+        .radius(10.0)
+        .fill(rgb(DANGER_BG))
+        .child(text(message).font(type_::BODY).color(rgb(DANGER_INK)))
 }
 
 fn size_mb(size: &str) -> f32 {
@@ -736,6 +1026,19 @@ fn plan(s: &State, body: El) -> El {
     for i in 0..s.facts.disks.len() {
         body = body.child(disk_card(s, i));
     }
+    // The takeover choice, offered only where the installer described one: a
+    // disk whose partition 1 is an ESP is kept, not wiped back to bare metal.
+    if let Some(takeover) = s.takeover() {
+        let keeps = takeover.keeps.clone().unwrap_or_else(|| "partition 1".to_string());
+        let value = if s.keep_esp {
+            format!("{keeps} is kept, the rest is replaced")
+        } else {
+            "recreated with the rest of the disk".to_string()
+        };
+        body = body.child(choice("keep-esp", "EFI system partition", value, s.keep_esp, |s: &mut State| {
+            s.toggle_keep_esp()
+        }));
+    }
     let label = s
         .disk()
         .map(|d| format!("Install on {}", d.dev))
@@ -790,13 +1093,88 @@ fn role(s: &State, body: El) -> El {
                 ),
         );
     }
-    body.child(cards).child(
+    let mut body = body.child(cards);
+    body = body.child(text("Root filesystem").font(H2).color(rgb(INK)));
+    if s.encryption_offered() {
+        let value = if s.encrypt {
+            "LUKS2: a passphrase at every boot".to_string()
+        } else {
+            "not encrypted".to_string()
+        };
+        body = body.child(choice("encrypt", "encryption", value, s.encrypt, |s: &mut State| {
+            s.toggle_encrypt()
+        }));
+    } else {
+        // The console's own refusal, never a placeholder: the window does not
+        // invent a reason the installer would not give.
+        body = body.child(alert(
+            "encrypt-refusal",
+            "the installer refuses an encrypted root here",
+            s.facts
+                .encryption
+                .refusal
+                .clone()
+                .unwrap_or_else(|| "The installer cannot encrypt this machine's root.".to_string()),
+        ));
+    }
+    body.child(
         row()
             .w_full()
             .gap(12.0)
             .center_y()
             .child(action("role-back", "Back", false).on_press(|s: &mut State| s.back()))
             .child(action("role-next", "Continue", true).on_press(|s: &mut State| s.next())),
+    )
+}
+
+/// The passphrase, typed twice, masked by the field itself (`TextEdit::secure`),
+/// and compared here before the disk is touched. One line says the one thing a
+/// person has to know afterwards: the same passphrase comes back at every boot.
+fn passphrase(s: &State, body: El) -> El {
+    let first = text_input(&s.pass, type_::BODY)
+        .key("pass")
+        .label("passphrase")
+        .single_line()
+        .w_full()
+        .padding(10.0)
+        .radius(8.0)
+        .on_edit(|s: &mut State| &mut s.pass);
+    let second = text_input(&s.pass_again, type_::BODY)
+        .key("pass-again")
+        .label("passphrase again")
+        .single_line()
+        .w_full()
+        .padding(10.0)
+        .radius(8.0)
+        .on_edit(|s: &mut State| &mut s.pass_again);
+    let mut body = body
+        .child(text("Encrypt the root filesystem").font(H2).color(rgb(INK)))
+        .child(
+            text("The installer asks for this passphrase again at every boot, typed on the us keymap.")
+                .font(type_::BODY)
+                .color(rgb(MUTED)),
+        )
+        .child(first)
+        .child(second);
+    if !s.pass.text.is_empty() {
+        if let Some(why) = s.passphrase_problem() {
+            body = body.child(alert("passphrase-problem", "the passphrase is not usable yet", why));
+        }
+    }
+    let ready = s.passphrase_problem().is_none();
+    body.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(action("pass-back", "Back", false).on_press(|s: &mut State| s.back()))
+            .child(
+                action("pass-next", "Continue", ready).on_press(|s: &mut State| {
+                    if s.passphrase_problem().is_none() {
+                        s.next()
+                    }
+                }),
+            ),
     )
 }
 
@@ -833,60 +1211,131 @@ fn confirm(s: &State, body: El) -> El {
     } else {
         s.facts.bootloader.clone()
     };
-    body.child(text("Ready to install").font(H2).color(rgb(INK)))
-        .child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .padding(16.0)
-                .radius(10.0)
-                .fill(rgb(SURFACE))
-                .child(summary_row("sum-disk", "disk", format!("{dev} (erased)"), true))
-                .child(summary_row("sum-role", "role", s.role.title().to_string(), false))
-                .child(summary_row("sum-host", "host name", s.hostname.clone(), false))
-                .child(summary_row("sum-fw", "firmware", s.facts.firmware.clone(), false))
-                .child(summary_row(
-                    "sum-boot",
-                    "boot chain",
-                    format!("{bootloader} on {esp}"),
-                    false,
-                )),
-        )
-        .child(
-            el()
-                .key("erase-warning")
-                .role("alert")
-                .label("erase warning")
-                .w_full()
-                .padding(14.0)
-                .radius(10.0)
-                .fill(rgb(DANGER_BG))
-                .child(
-                    text(format!(
-                        "Everything on {dev} is erased: the partition table, any other operating system, every file on it. There is no undo."
-                    ))
-                    .font(type_::BODY)
-                    .color(rgb(DANGER_INK)),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(action("confirm-back", "Back", false).on_press(|s: &mut State| s.back()))
-                .child(
-                    action("install", &format!("Erase {dev} and install"), true).on_press(
-                        |s: &mut State| {
-                            s.begin_install();
-                            let args = s.install_args();
-                            if let Some(handle) = s.handle.clone() {
-                                spawn_install(handle, s.installer.clone(), args);
-                            }
-                        },
+    let root = if s.encrypt {
+        "LUKS2: a passphrase at every boot".to_string()
+    } else {
+        "not encrypted".to_string()
+    };
+    let mut rows = col()
+        .w_full()
+        .gap(10.0)
+        .padding(16.0)
+        .radius(10.0)
+        .fill(rgb(SURFACE))
+        .child(summary_row("sum-disk", "disk", format!("{dev} (erased)"), true))
+        .child(summary_row("sum-role", "role", s.role.title().to_string(), false))
+        .child(summary_row("sum-host", "host name", s.hostname.clone(), false))
+        .child(summary_row("sum-fw", "firmware", s.facts.firmware.clone(), false))
+        .child(summary_row(
+            "sum-boot",
+            "boot chain",
+            format!("{bootloader} on {esp}"),
+            false,
+        ))
+        .child(summary_row("sum-root", "root", root, false));
+    if let Some(kept) = s.takeover().and_then(|t| t.keeps.clone()) {
+        if s.keep_esp {
+            rows = rows.child(summary_row(
+                "sum-esp",
+                "partition 1",
+                format!("{kept} is kept, never formatted"),
+                false,
+            ));
+        }
+    }
+
+    // What is about to be lost, in the installer's own words. This is the
+    // sentence the install is gated on: no sentence, no install.
+    let mut body = body.child(text("Ready to install").font(H2).color(rgb(INK))).child(rows);
+    if s.keep_esp {
+        match s.takeover().and_then(|t| t.sentence.clone()) {
+            Some(sentence) if !sentence.trim().is_empty() => {
+                body = body.child(alert("takeover", "what this install keeps and deletes", sentence));
+            }
+            _ => {
+                body = body.child(alert(
+                    "takeover-missing",
+                    "the installer did not describe this takeover",
+                    format!(
+                        "There is no sentence from the installer saying what a takeover of {dev} keeps and deletes, so this install will not start."
                     ),
-                ),
-        )
+                ));
+            }
+        }
+    } else {
+        body = body.child(alert(
+            "erase-warning",
+            "erase warning",
+            format!(
+                "Everything on {dev} is erased: the partition table, any other operating system, every file on it. There is no undo."
+            ),
+        ));
+    }
+
+    let problem = s.plan_problem();
+    if let Some(why) = &problem {
+        body = body.child(alert("plan-problem", "this install cannot start", why.clone()));
+    }
+    body.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(action("confirm-back", "Back", false).on_press(|s: &mut State| s.back()))
+            .child(
+                action(
+                    "install",
+                    &if s.keep_esp {
+                        format!("Erase {} and install", dev)
+                    } else {
+                        format!("Erase {dev} and install")
+                    },
+                    problem.is_none(),
+                )
+                .on_press(|s: &mut State| {
+                    if s.plan_problem().is_some() {
+                        return;
+                    }
+                    s.begin_install();
+                    let args = s.install_args();
+                    let env = s.install_env();
+                    // The child has the passphrase in its environment now; the
+                    // window does not keep a copy of it through the install.
+                    s.clear_passphrase();
+                    if let Some(handle) = s.handle.clone() {
+                        spawn_install(handle, s.installer.clone(), args, env);
+                    }
+                }),
+            ),
+    )
+}
+
+/// The installer's own console output, as it printed it. It is what the console
+/// ends with - including the generated admin password - so the window shows it
+/// rather than keeping a second copy of the one secret in it.
+fn output_block(s: &State) -> Option<El> {
+    if s.output.is_empty() {
+        return None;
+    }
+    let mut lines = col().w_full().gap(2.0);
+    for line in &s.output {
+        lines = lines.child(
+            text(line.clone())
+                .font(type_::MONO_CAPTION)
+                .color(rgb(MUTED)),
+        );
+    }
+    Some(
+        el()
+            .key("installer-output")
+            .role("log")
+            .label("the installer's own output")
+            .w_full()
+            .padding(12.0)
+            .radius(8.0)
+            .fill(rgb(SURFACE))
+            .child(lines),
+    )
 }
 
 fn phase_list(s: &State) -> El {
@@ -940,16 +1389,20 @@ fn installing(s: &State, body: El) -> El {
         )
 }
 
-fn done(_s: &State, body: El) -> El {
-    body.child(text("Otter is installed").font(H1).color(rgb(OK)))
+fn done(s: &State, body: El) -> El {
+    let mut body = body
+        .child(text("Otter is installed").font(H1).color(rgb(OK)))
         .child(
             text("Remove the medium and start the machine. The rest - the host name, the tailnet, the pairing ticket - happens on first boot.")
                 .font(type_::BODY)
                 .color(rgb(INK)),
-        )
-        .child(action("reboot", "Reboot now", true).on_press(|_: &mut State| {
-            let _ = Command::new("reboot").spawn();
-        }))
+        );
+    if let Some(block) = output_block(s) {
+        body = body.child(block);
+    }
+    body.child(action("reboot", "Reboot now", true).on_press(|_: &mut State| {
+        let _ = Command::new("reboot").spawn();
+    }))
 }
 
 fn failed(s: &State, body: El) -> El {
@@ -975,13 +1428,14 @@ fn failed(s: &State, body: El) -> El {
                 .color(rgb(MUTED)),
         )
         .child(phase_list(s))
+        .child(output_block(s).unwrap_or_else(|| col()))
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let step = match s.screen {
         Screen::Plan => 1,
         Screen::Role => 2,
-        Screen::Confirm => 3,
+        Screen::Passphrase | Screen::Confirm => 3,
         _ => 4,
     };
     let body = col()
@@ -994,6 +1448,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     match s.screen {
         Screen::Plan => plan(s, body),
         Screen::Role => role(s, body),
+        Screen::Passphrase => passphrase(s, body),
         Screen::Confirm => confirm(s, body),
         Screen::Installing => installing(s, body),
         Screen::Done => done(s, body),
@@ -1042,8 +1497,25 @@ mod tests {
                 "model": "QEMU HARDDISK",
                 "free": "32G",
                 "free_bytes": 34_359_738_368u64,
+                "medium": false,
                 "refusal": null,
-                "partitions": []
+                // The glucose of Charlie's install: partition 1 is the ESP a
+                // takeover keeps, and the sentence is the installer's own.
+                "takeover": {
+                    "available": true,
+                    "keeps": "/dev/vda1",
+                    "deletes": ["/dev/vda2"],
+                    "sentence": "/dev/vda1 (512M, vfat) is kept and never formatted. Every other partition on /dev/vda is deleted, with everything on it: /dev/vda2 (31.5G, ext4, label 'omarchy'). That space becomes one Otter root at /dev/vda2 and a 2G FAT32 OTTERISO partition at /dev/vda3, at the end of the disk. The kept ESP's previous loaders, UKIs and menus are removed, and systemd-boot with exactly one Otter entry is written.",
+                    "refusal": null
+                },
+                "partitions": [
+                    {"dev": "/dev/vda1", "size": "512M", "fstype": "vfat", "label": "",
+                     "mountpoint": "", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                     "is_esp": true, "refusal": null},
+                    {"dev": "/dev/vda2", "size": "31.5G", "fstype": "ext4", "label": "omarchy",
+                     "mountpoint": "", "parttype": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                     "is_esp": false, "refusal": null}
+                ]
             }));
         serde_json::from_value(raw).expect("the appended disk keeps describe's own shape")
     }
@@ -1061,6 +1533,30 @@ mod tests {
         );
         assert_eq!(f.esp_candidates[0].dev, "/dev/nvme0n1p1");
         assert_eq!(f.otter_roots, vec!["/dev/nvme0n1p4".to_string()]);
+        assert!(
+            f.encryption.supported,
+            "this machine boots UEFI with cryptsetup installed"
+        );
+        assert!(f.encryption.defaults.client, "a client encrypts by default");
+        assert!(!f.encryption.defaults.server, "a server does not");
+        assert!(f.encryption.refusal.is_none());
+        assert!(
+            f.disks[0].takeover.available,
+            "the running system's disk is still a takeover shape, not a blank one"
+        );
+        assert_eq!(
+            f.disks[0].takeover.keeps.as_deref(),
+            Some("/dev/nvme0n1p1"),
+            "the ESP it keeps is partition 1"
+        );
+        assert_eq!(f.disks[0].takeover.deletes.len(), 3);
+        let sentence = f.disks[0]
+            .takeover
+            .sentence
+            .as_deref()
+            .expect("an available takeover carries the installer's sentence");
+        assert!(sentence.contains("is kept and never formatted"), "{sentence}");
+        assert!(sentence.contains("systemd-boot"), "{sentence}");
     }
 
     #[test]
@@ -1099,6 +1595,8 @@ mod tests {
     fn the_flags_sent_to_the_installer_are_the_decisions_and_nothing_else() {
         let mut s = State::with_facts(facts_with_blank_disk());
         s.select_role(Role::Client);
+        s.pass.replace_text("correct horse battery");
+        s.pass_again.replace_text("correct horse battery");
         assert_eq!(
             s.install_args(),
             vec![
@@ -1112,20 +1610,148 @@ mod tests {
                 "--no-reboot",
                 "--progress-fd",
                 "3",
+                "--keep-esp",
+                "--encrypt",
             ]
         );
         s.select_role(Role::Server);
         assert_eq!(s.hostname, "otter", "the role's documented default host name");
+        assert!(!s.encrypt, "a server does not encrypt by default");
+        assert!(
+            s.install_args().contains(&"--no-encrypt".to_string()),
+            "the answer is sent either way, never left to a default"
+        );
     }
 
     #[test]
-    fn the_flow_walks_plan_role_confirm_and_back() {
+    fn the_passphrase_reaches_the_child_in_its_environment_and_never_argv() {
+        let secret = "correct horse battery";
+        let mut s = State::with_facts(facts_with_blank_disk());
+        s.select_role(Role::Client);
+        s.pass.replace_text(secret);
+        s.pass_again.replace_text(secret);
+        assert_eq!(s.plan_problem(), None, "a matching passphrase clears the plan");
+        assert_eq!(
+            s.install_env(),
+            vec![("OTTER_LUKS_PASSPHRASE".to_string(), secret.to_string())],
+            "--auto --encrypt takes it from the environment"
+        );
+        for arg in s.install_args() {
+            assert!(
+                !arg.contains(secret),
+                "the passphrase must never be an argument (it is visible in ps): {arg}"
+            );
+        }
+        s.clear_passphrase();
+        assert!(
+            s.install_env().is_empty(),
+            "the window keeps no copy once the child has it"
+        );
+    }
+
+    #[test]
+    fn the_install_cannot_start_without_the_installers_own_takeover_sentence() {
+        let mut facts = facts_with_blank_disk();
+        facts.disks[1].takeover.sentence = None;
+        let s = State::with_facts(facts);
+        assert!(s.keep_esp, "the takeover is offered by the document");
+        let why = s.plan_problem().expect("no sentence, no install");
+        assert!(why.contains("did not say"), "{why}");
+
+        let mut facts = facts_with_blank_disk();
+        facts.disks[1].takeover.available = false;
+        facts.disks[1].takeover.refusal = Some("partition 1 of /dev/vda is not an EFI system partition".into());
+        let mut s = State::with_facts(facts);
+        s.keep_esp = true;
+        let why = s.plan_problem().expect("no takeover, no install");
+        assert!(why.contains("not an EFI system partition"), "{why}");
+    }
+
+    #[test]
+    fn keep_esp_defaults_on_and_recreating_the_esp_is_the_explicit_other_choice() {
+        let mut s = State::with_facts(facts_with_blank_disk());
+        assert!(
+            s.keep_esp,
+            "a disk whose partition 1 is an ESP is taken over, not wiped back to bare metal"
+        );
+        s.toggle_keep_esp();
+        assert!(!s.keep_esp);
+        assert!(!s.install_args().contains(&"--keep-esp".to_string()));
+        assert_eq!(s.plan_problem(), None, "a full wipe needs no takeover sentence");
+    }
+
+    #[test]
+    fn a_disk_with_no_takeover_offers_no_keep_esp() {
+        let mut s = State::with_facts(facts_with_blank_disk());
+        s.facts.disks[1].takeover.available = false;
+        s.select(1);
+        assert!(!s.keep_esp, "the choice is not offered, so it is not on");
+        assert!(s.takeover().is_none());
+    }
+
+    #[test]
+    fn a_client_encrypts_by_default_and_a_server_does_not() {
+        let mut s = State::with_facts(facts_with_blank_disk());
+        assert!(!s.encrypt, "the document's server default");
+        s.select_role(Role::Client);
+        assert!(s.encrypt, "the document's client default");
+        s.select_role(Role::Server);
+        assert!(!s.encrypt);
+    }
+
+    #[test]
+    fn an_unofferable_encryption_is_the_installers_refusal() {
+        let mut facts = facts_with_blank_disk();
+        facts.encryption.supported = false;
+        facts.encryption.refusal = Some("an encrypted root needs a UEFI install".into());
+        facts.encryption.defaults.client = true;
+        let mut s = State::with_facts(facts);
+        s.select_role(Role::Client);
+        assert!(!s.encrypt, "the window does not offer what the installer refuses");
+        assert!(!s.install_args().contains(&"--encrypt".to_string()));
+        s.encrypt = true;
+        let why = s.plan_problem().expect("a forced encryption still cannot start");
+        assert!(why.contains("needs a UEFI install"), "{why}");
+    }
+
+    #[test]
+    fn the_installers_output_is_kept_for_the_end_screens() {
+        // The generated admin password is printed in the console summary, which
+        // is why the tail is worth showing at all - and why it must be long
+        // enough to still hold the password after the phase list has printed.
+        let mut text = String::new();
+        for i in 1..=100 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        drain(std::io::Cursor::new(text.into_bytes()), Arc::clone(&tail))
+            .join()
+            .expect("the drain thread finishes");
+        let lines = tail.lock().expect("the tail is readable");
+        assert_eq!(lines.len(), OUTPUT_TAIL);
+        assert_eq!(lines.last().map(String::as_str), Some("line 100"));
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("line 21"),
+            "the oldest lines are the ones dropped"
+        );
+    }
+
+    #[test]
+    fn the_flow_walks_plan_role_passphrase_confirm_and_back() {
         let mut s = State::with_facts(facts_with_blank_disk());
         assert_eq!(s.screen, Screen::Plan);
         s.next();
         assert_eq!(s.screen, Screen::Role);
+        s.select_role(Role::Client);
+        s.next();
+        assert_eq!(s.screen, Screen::Passphrase, "an encrypted root asks for its passphrase");
+        s.pass.replace_text("correct horse battery");
+        s.pass_again.replace_text("correct horse battery");
         s.next();
         assert_eq!(s.screen, Screen::Confirm);
+        s.back();
+        assert_eq!(s.screen, Screen::Passphrase);
         s.back();
         assert_eq!(s.screen, Screen::Role);
     }

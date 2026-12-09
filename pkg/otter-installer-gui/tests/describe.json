@@ -9,8 +9,20 @@
       "size": "953.9G",
       "model": "3500 Micron 1024GB",
       "free": "none",
+      "medium": false,
       "free_bytes": 0,
       "refusal": "/dev/nvme0n1 has partitions mounted; refusing to touch it",
+      "takeover": {
+        "available": true,
+        "keeps": "/dev/nvme0n1p1",
+        "deletes": [
+          "/dev/nvme0n1p2",
+          "/dev/nvme0n1p3",
+          "/dev/nvme0n1p4"
+        ],
+        "sentence": "/dev/nvme0n1p1 (2G, vfat) is kept and never formatted. Every other partition on /dev/nvme0n1 is deleted, with everything on it: /dev/nvme0n1p2 (881.9G, LUKS2 container), /dev/nvme0n1p3 (2G, vfat, label 'OTTERISO'), /dev/nvme0n1p4 (60G, ext4, label 'otter-root'). That space becomes one Otter root at /dev/nvme0n1p2 and a 2G FAT32 OTTERISO partition at /dev/nvme0n1p3, at the end of the disk. The kept ESP's previous loaders, UKIs and menus are removed, and systemd-boot with exactly one Otter entry is written.",
+        "refusal": null
+      },
       "partitions": [
         {
           "dev": "/dev/nvme0n1p1",
@@ -68,5 +80,13 @@
   ],
   "otter_roots": [
     "/dev/nvme0n1p4"
-  ]
+  ],
+  "encryption": {
+    "supported": true,
+    "refusal": null,
+    "defaults": {
+      "server": false,
+      "client": true
+    }
+  }
 }
