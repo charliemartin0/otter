@@ -20,6 +20,7 @@ a Plasma upgrade is a non-event.
 | Lock screen | an **Otter** painting (`/etc/xdg/kscreenlockerrc`) |
 | Terminal | Konsole profile and colour scheme **Otter** |
 | Scrolling | natural (two fingers down moves the content down) |
+| Titlebar | minimize, maximize and close, on the right |
 
 ## Applying it
 
@@ -56,7 +57,7 @@ person who prefers otherwise keeps their choice (the person's own
 `~/.config/kdeglobals`, `kwinrc` or `kscreenlockerrc` wins):
 
 - `kdeglobals` — the **Otter** global theme;
-- `kwinrc` — natural scrolling;
+- `kwinrc` — natural scrolling, and minimize, maximize, close on the right;
 - `kscreenlockerrc` — the lock-screen painting.
 
 ## Your own wallpaper folder

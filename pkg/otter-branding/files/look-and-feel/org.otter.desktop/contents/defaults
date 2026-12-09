@@ -27,6 +27,11 @@ cursorTheme=breeze_cursors
 [kwinrc][org.kde.kdecoration2]
 library=org.kde.breeze
 theme=Breeze
+# Minimize, maximize, close, on the right, where close already sits. Breeze's
+# own default is close-only, and this desktop does not add a menu, shade or
+# keep-above button.
+ButtonsOnLeft=
+ButtonsOnRight=IAX
 
 [ksplashrc][KSplash]
 Theme=org.otter.desktop
