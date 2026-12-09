@@ -102,6 +102,20 @@ for pkgbuild in "${pkgbuilds[@]}"; do
             args+=(--nodeps)
             printf 'build-repo: %s depends on %s from this repo; building with --nodeps\n' \
                 "$pkgbase" "${intra[*]}"
+            # --nodeps drops the *makedepends* too, not just the dependency on the
+            # package this repo has not published yet: a Rust package then fails
+            # with "cargo: command not found" instead of building. So the build
+            # tools are installed here, by name, when they are missing.
+            missing=()
+            while read -r dep; do
+                dep=${dep%%[<>=]*}
+                [[ -n $dep ]] || continue
+                pacman -T "$dep" >/dev/null 2>&1 || missing+=("$dep")
+            done < <(sed -nE 's/^[[:space:]]*makedepends = //p' <<<"$srcinfo")
+            if ((${#missing[@]})); then
+                printf 'build-repo: installing %s, which --nodeps skipped\n' "${missing[*]}"
+                pacman -S --noconfirm --needed --asdeps "${missing[@]}"
+            fi
         fi
         printf 'build-repo: makepkg %s (%s)\n' "${args[*]}" "$pkgbase"
         (cd -- "$pkg_dir" && makepkg "${args[@]}")
