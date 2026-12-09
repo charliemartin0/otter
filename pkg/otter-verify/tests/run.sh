@@ -267,6 +267,40 @@ rc=$?
 expect_rc "client on mkinitcpio 42: the same machine still exits 0" 0 "$rc"
 expect_in "client on mkinitcpio 42: the compiled keymap is a keymap" "PASS keymap" "$out"
 
+# A machine that also boots another system: that OS's entry sits in the same
+# menu and names its own root=, and a check that counts every such entry reports
+# two Otter entries on a machine that is correct. The reinstall walk's client had
+# exactly this shape (otter.conf beside other-os.conf).
+root=$tmp/dual
+stubs=$tmp/dual-stubs
+mk_client "$root" "$stubs"
+one_file "$root" /boot/loader/entries/other-os.conf <<'EOF'
+title   Another OS
+linux   /EFI/other/vmlinuz-linux
+initrd  /EFI/other/initramfs-linux.img
+options root=PARTUUID=44444444-5555-6666-7777-888888888888 rw
+EOF
+out=$(verify "$root" "$stubs")
+rc=$?
+expect_rc "dual boot: another system's entry does not fail the report" 0 "$rc"
+expect_in "dual boot: one Otter entry is still one Otter entry" "PASS bootchain" "$out"
+
+# The rule still has to catch a second Otter entry that was renamed: it is ours
+# by where its kernel lives, not only by its file name.
+root=$tmp/renamed
+stubs=$tmp/renamed-stubs
+mk_client "$root" "$stubs"
+one_file "$root" /boot/loader/entries/second-otter.conf <<'EOF'
+title   Otter again
+linux   /EFI/otter/215ed8c7-ab63-40db-bc34-a0d6e8c74af3/vmlinuz-linux-cachyos
+initrd  /EFI/otter/215ed8c7-ab63-40db-bc34-a0d6e8c74af3/initramfs-linux-cachyos.img
+options root=UUID=aaaa rw
+EOF
+out=$(verify "$root" "$stubs")
+rc=$?
+expect_rc "renamed: a second entry whose kernel is ours still fails" 1 "$rc"
+expect_in "renamed: both entries are named" "2 Otter entries" "$out"
+
 root=$tmp/today
 stubs=$tmp/today-stubs
 mk_client "$root" "$stubs"
