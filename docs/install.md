@@ -1,8 +1,10 @@
 # Installing Otter
 
 The Otter live ISO boots to a text installer on tty1 and on the serial console.
-On the default path it asks **three questions**, installs in five named phases,
-and ends on a screen that says what the machine does on its first boot.
+On the default path it asks **three questions** - the disk, the role and the
+host name - plus, on a UEFI console, one about encrypting the root whose default
+depends on the role. It installs in five named phases and ends on a screen that
+says what the machine does on its first boot.
 
 The default target is a whole disk, which is erased and laid out as Otter's own.
 A machine that already runs something - the laptop you actually use - can take
@@ -20,13 +22,30 @@ The other console is a root shell and says where the installer is running; from
 there `otter-installer` installs on that console, and `otter-installer
 --takeover` takes over from one that has not started writing the disk.
 
-## The three questions
+## The questions
 
 | Question | Default (Enter accepts) |
 | --- | --- |
 | **Disk** | the first whole disk the installer can see, offered as `1` |
 | **Role** | `server` |
 | **Host name** | `otter` for a server, `otter-client` for a client |
+| **Encrypt the root** (UEFI consoles only) | **yes** on a client, **no** on a server |
+
+The encryption question is asked last, because it names the partition
+(`/dev/vda2`, or the partition an alongside install was given) and the plan
+screen repeats it. Its default follows the role:
+
+| Role | Default | Why |
+| --- | --- | --- |
+| client | **yes** | a laptop somebody carries is the machine that gets lost or stolen |
+| server | **no** | a passphrase at every boot of a headless box is hostile, and its boundary is the tailnet |
+
+`--encrypt` and `--no-encrypt` answer it without a console, and `--auto` never
+asks at all (only `--encrypt` turns encryption on there). A BIOS/legacy console
+is not asked: on that layout `/boot` is inside the root filesystem, so the
+loader would have to decrypt the root before it could read its own menu, and
+`--encrypt` there refuses rather than leaving a disk that might not boot. Boot
+the ISO in UEFI mode for an encrypted root. See [Encrypted root](#encrypted-root).
 
 The disk question carries the warning, because a whole disk cannot be undone:
 
@@ -80,8 +99,10 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   once (never echoed, never written to a file); a failed join is reported and
   does not stop the install.
 - **The network is a question only when there is none.** A machine that already
-  has a link - a cable, a USB adapter, a tether - is asked nothing extra, so the
-  prompts stay the disk, the role and the host name. A machine with no link is
+  has a link - a cable, a USB adapter, a tether - is asked nothing extra by the
+  network step; the installer waits about twenty seconds for a lease before it
+  decides there is none, because a live console starts before DHCP has landed.
+  A machine that really has no link is
   asked for a Wi-Fi network before any disk is offered for wiping, because the
   packages come over it; the passphrase is never echoed, and it is stored only
   in the NetworkManager profile that goes onto the disk (0600 root). Nothing
@@ -100,6 +121,52 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   finishes and refuses to leave a machine whose disk nobody could open. The
   layout is `us` unless `OTTER_KEYBOARD_LAYOUT` names another.
 - **The bootloader** follows the firmware the ISO booted under (see below).
+
+## Encrypted root
+
+A UEFI install can put the root filesystem inside a **LUKS2** container: the
+fourth question, or `--encrypt` / `--no-encrypt`. The question's default follows
+the role (on for a client, off for a server - see
+[the questions](#the-questions)), and both roles are offered it: a home server is
+the machine with the most to lose, but it is also the one nobody sits in front
+of to type a passphrase.
+
+What happens to the disk:
+
+    /dev/vda1  1 GiB FAT32 ESP   the kernel and initramfs, unencrypted
+    /dev/vda2  LUKS2 container   the ext4 root filesystem inside it
+
+The ESP cannot be encrypted: the firmware, the loader and the kernel have to be
+readable before anybody can type a passphrase. Everything else - `/home`,
+`/var/lib/otter/kits`, the admin account, the generated password file - is on
+the encrypted root.
+
+At boot the kernel's `encrypt` hook asks for the passphrase on the console
+before the root is mounted, once per boot. The kernel command line is
+`cryptdevice=PARTUUID=<root partition>:otter root=/dev/mapper/otter`, so the
+container is named by its partition UUID rather than by a device name. The
+installed initramfs carries `keyboard` and `keymap` ahead of `encrypt`, so a
+passphrase can be typed on a keyboard the initramfs has brought up.
+
+The passphrase is asked for **once** at the console with echo off, is handed
+to `cryptsetup` through a 0600 file in the live environment's tmpfs (never
+argv, so it is not in `ps`), and is removed as soon as the container is open.
+It is not written to the disk, the state file or a log. An `--auto` install
+takes it from `OTTER_LUKS_PASSPHRASE`, and never prompts.
+
+Things worth knowing before choosing it:
+
+- **A forgotten passphrase is the data.** There is no recovery key, no TPM
+  seal and no key on the ESP: the passphrase is the only way in. Keep a copy
+  somewhere that is not the machine.
+- **No swap and no hibernation.** The layout has no swap; that is unchanged by
+  encryption and means the machine suspends to RAM only.
+- **An alongside install encrypts only its own new partition.** The existing
+  system, its ESP and its boot loader are untouched, exactly as an unencrypted
+  alongside install leaves them.
+- **The initramfs asks once.** There is no second-stage prompt and no keyfile
+  in the initramfs. A machine that has to boot unattended cannot use this yet.
+- **BIOS consoles are refused**, for the reason in [UEFI and BIOS](#uefi-and-bios).
 
 ## Installing alongside an existing system
 
@@ -122,11 +189,15 @@ record is the existing system's.
 
 ### What it writes, and what it does not
 
-The plan screen says it before anything happens. For a partition target:
+The plan screen says it before anything happens. For a partition target (shown
+with encryption on):
 
     ==> Plan
       installs into /dev/nvme0n1p5 (40G, no filesystem), formatted ext4
                    and labelled otter-root: it becomes this machine's Otter root
+      encrypted    /dev/nvme0n1p5: LUKS2, the passphrase is typed at every boot
+                   only that partition is encrypted: the ESP, the existing
+                   system and its boot loader are not touched
       partition    the table on /dev/nvme0n1 is not changed: no partition is created,
                    resized, moved or renumbered
       esp          /dev/nvme0n1p1 (300M free) is used as it is, never formatted:
@@ -149,6 +220,81 @@ With `--free 40G` instead of a partition, the plan says what the table gains:
 Nothing is written before that screen, and its ten-second Ctrl-C window stops
 the run with every disk unchanged. (A whole-disk install keeps its shorter
 five-second window: it is the default path and nothing about it changed.)
+
+### Taking over a disk and keeping its ESP
+
+`--keep-esp` is the shape for a machine that already boots something and should
+stop booting it while keeping its EFI system partition: the disk that runs
+omarchy, taken over by Otter without a second disk and without a partition
+editor. It keeps partition 1, consumes everything else and leaves room at the
+end:
+
+| Partition | What it becomes |
+| --- | --- |
+| 1 | kept as it is: the existing ESP, never formatted |
+| 2 | everything else as one root, ext4 labelled `otter-root`, inside a LUKS2 container when `--encrypt` |
+| 3 | 2 GiB FAT32 labelled `OTTERISO`, type `8300`, at the end of the disk |
+
+Partition 3 is the disk's own copy of the installer, and the menu is given an
+entry that starts it: systemd-boot cannot read inside an ISO, so
+`/EFI/otter/iso/vmlinuz-linux` and `initramfs-linux.img` are copied to the ESP
+from the live medium and `/loader/entries/otter-iso.conf` boots the kernel with
+
+    archisobasedir=arch img_dev=/dev/disk/by-partuuid/<p3> img_loop=/otter.iso
+
+so the file at `/otter.iso` on partition 3 is loop-mounted and the installer
+runs from this disk with no USB stick. The ISO file itself is not on a USB
+medium (the stick *is* the image, not a file inside it), so it is copied when
+one is named - `OTTER_ISO_SOURCE=<file or block device>` for the installer, or a
+`*.iso` file on the live medium's mount - and the entry is written either way: a
+later `cp otter.iso /mnt/p3/otter.iso` is all it needs. Nothing about that
+changes where the machine boots: `otter.conf` is still the default entry, and
+the ISO entry is the second line of the menu.
+
+The plan screen lists every partition it is about to delete, by number and by
+what is on it, so the ten-second window is spent reading that list rather than a
+summary of it. Partition 3 holds the installer that travels with the machine:
+the ISO file can live there and be re-run from the boot menu without a USB
+stick. It is written last, after the root exists, so a run that fails earlier
+leaves a disk with no ISO partition rather than a stale one.
+
+The ESP is cleaned before Otter writes to it: `EFI/limine`, `EFI/refind`,
+`EFI/GRUB`, `EFI/systemd`, `EFI/BOOT`, `EFI/Linux`, `EFI/otter`, `loader/`,
+`limine.conf` and the `.efi` files that belong to those loaders are removed,
+along with every Otter firmware entry NVRAM holds, and then - and only then -
+systemd-boot, the kernel, the initramfs and exactly one `Otter` firmware entry
+are written. A takeover also removes every `/EFI/<vendor>` directory on the ESP,
+because it deleted every operating system on that disk - a Windows loader whose
+Windows partition is gone is exactly the second menu option that points at
+nothing. Nothing outside `/EFI` is touched, except the previous loaders' own files at the
+root of the ESP (`limine.conf`, its `.before-installer` copies and a stray
+kernel pair). An ESP shared with an earlier Otter install also loses that
+install's `loader/entries/otter-*.conf`: a reinstall into a reformatted
+partition gets a new PARTUUID, so last time's entry names a root that no longer
+exists. Anything on the ESP that is not one of those paths is left alone,
+including another operating system's own loader in its own directory.
+
+Nothing is written until a rehearsal agrees with the plan: `sgdisk --pretend`
+writes the new table to a scratch copy, and the installer refuses unless
+partition 1 is unchanged in number, start and size, every other old partition is
+gone, and the new rows are exactly the root and the ISO partition. The firmware's
+own boot entries for this disk go too, except the one Otter writes: an entry
+whose device path names a partition the takeover deleted is a menu option that
+leads nowhere, whatever operating system it belonged to. A disk whose
+partitions would not fit, or whose partition 1 is not an ESP, is refused before
+that.
+
+A resume reads the shape back from the install state file (`keep_esp=yes`), so
+`--resume` finishes the takeover it started; passing `--keep-esp` at a resume of
+a different shape is refused rather than silently ignored.
+
+**What it cannot do.** Otter does not convert a root filesystem into a LUKS2
+container in place: there is no shrink-then-encrypt path, and `--keep-esp`
+always creates its root from scratch, so the existing system's files are gone
+when the run starts, not encrypted. Copy what you need off the machine first.
+`/boot` also stays on the unencrypted ESP, because the kernel has to be readable
+before anybody can type a passphrase; the room that costs is the same room an
+unencrypted install uses. See [Encrypted root](#encrypted-root).
 
 ### The EFI system partition
 
@@ -215,7 +361,7 @@ Refused, before anything is written:
 | Partition | Why |
 | --- | --- |
 | anything with a filesystem on it | that is another system's data; `--wipe-partition` says you mean it |
-| LUKS, LVM, RAID, swap, ZFS | another system's storage, never destroyed even with `--wipe-partition` |
+| LUKS, LVM, RAID, swap, ZFS | another system's storage, never destroyed even with `--wipe-partition` (a LUKS2 container labelled `otter-root` is this installer's own, and is a target) |
 | a mounted partition | something is using it |
 | an EFI system partition | that is the boot partition, not a root filesystem |
 | one on the live medium | that is the ISO you are running from |
@@ -267,7 +413,7 @@ Every run installs in the same six steps, and each one is printed as it starts:
 
 | Phase | What it does |
 | --- | --- |
-| `partition` | the filesystems and the mount at `/mnt` (and the ESP at `/mnt/boot`), and the install state file: a whole-disk install writes a GPT layout first, an alongside install formats the partition it was given (or creates one in free space) and changes nothing else |
+| `partition` | the filesystems and the mount at `/mnt` (and the ESP at `/mnt/boot`), and the install state file: a whole-disk install writes a GPT layout first, an alongside install formats the partition it was given (or creates one in free space) and changes nothing else; an encrypted install writes the LUKS2 header first and makes the filesystem inside the mapping |
 | `base` | `pacman -Sy`, `pacstrap` of the base system, the `[otter]` repo staged onto the target, and the target's own pacman sources |
 | `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set, the device firmware and `otter-client` on a client; and, on both, the power stack (`power-profiles-daemon` and `otter-power`) unless another power daemon already owns the machine, in which case the install reports which one won instead ([power](power.md)) |
 | `configure` | `/etc/fstab`, host name, locale and time zone, network stack, accounts (the agent user before the admin), sshd, the kit image, this host's `host.conf` and motd, the role's power policy, the tailnet join when a key was supplied |
@@ -276,7 +422,7 @@ Every run installs in the same six steps, and each one is printed as it starts:
 
 Each finished phase is recorded on the target disk in `/.otter-install-state`:
 
-    version=3
+    version=4
     target=/dev/vda2
     target_mode=disk
     disk=/dev/vda
@@ -285,6 +431,8 @@ Each finished phase is recorded on the target disk in `/.otter-install-state`:
     role=server
     hostname=otter
     admin_user=otter
+    encrypted=yes
+    root_partuuid=8f0c2a51-...
     completed=partition base packages configure bootloader done
     failed=
     started=2026-12-07T11:02:10Z
@@ -292,7 +440,9 @@ Each finished phase is recorded on the target disk in `/.otter-install-state`:
 
 `target` is the partition the install actually lives in and `target_mode` is
 how it was chosen (`disk`, `partition` or `space`); `disk` is the disk that
-partition is on and `esp` the EFI system partition it adds its loader to. An
+partition is on and `esp` the EFI system partition it adds its loader to, and
+`encrypted=yes` says the root filesystem is inside a LUKS2 container on it
+(`root_partuuid` names that partition on the kernel command line). An
 alongside install is one partition among several, and the file says which one
 rather than assuming the disk is the installer's. The file holds no secret. It
 is what makes resume possible and what stops a second run from wiping a machine
@@ -399,9 +549,11 @@ finished phases left it:
 
 `otter-installer --resume` (or simply running `otter-installer` again, or
 booting the ISO again and letting `/root/.bash_profile` start it) finds the
-root filesystem by the `otter-root` label - the *partition*, not the disk - reads
-the state file, and continues at the first phase that is not recorded. Finished
-phases are skipped and the target is **not** wiped:
+root filesystem by the `otter-root` label - the *partition*, not the disk -
+reads the state file, and continues at the first phase that is not recorded.
+An encrypted install's container carries that label too, so the resume asks
+for its passphrase once, opens it, and then reads the state file inside.
+Finished phases are skipped and the target is **not** wiped:
 
     ==> Resuming
       An install is already started on /dev/vda, so nothing is wiped.
@@ -445,6 +597,13 @@ changes nothing:
 - **A failure in the `partition` phase itself, before the state file is
   written.** There is nothing on the disk yet to continue from, so the next run
   starts from the beginning (and wipes, which is what it was doing anyway).
+- **A failure between `luksFormat` and `mkfs`.** The container exists and is
+  labelled `otter-root`, but there is no filesystem inside it and so no state
+  file: nothing in it is finished and nothing can be resumed. The next run says
+  exactly that - `--resume` refuses and names the container - and a plain run
+  with `--encrypt` opens it with its existing passphrase and creates the
+  filesystem in it. A container that already has a root filesystem in it is
+  never formatted again without `--force`.
 - **A disk that was repartitioned, formatted or wiped by something else.** The
   state file lives on the root filesystem it describes; if that filesystem is
   gone, the disk is not resumable.
@@ -470,7 +629,10 @@ Every phase can run again without harm, which is what makes resume safe:
   `/root/otter-initial-password`, so a repeat sets the same one;
 - the kit image build is skipped when `otter-holt:local` is already in the
   target's agent home;
-- `bootctl install` / `grub-install` and their entries are rewritten.
+- `bootctl install` / `grub-install` and their entries are rewritten;
+- the LUKS2 container is opened once and the filesystem on the mapping is
+  written whole, so a resumed `partition` phase finds its own container rather
+  than creating a second one.
 
 `otter-installer --phase <name>` re-runs one recorded phase on purpose, which is
 how the idempotency of a finished phase is tested:
@@ -485,6 +647,14 @@ answers taken from the defaults instead of the console:
     otter-installer --auto                     # first disk, server, otter
     otter-installer --auto --target /dev/nvme0n1 --role client --hostname desk
     otter-installer --auto --target /dev/nvme0n1p5 --esp /dev/nvme0n1p1 --role client
+    otter-installer --auto --encrypt           # a LUKS2 root; passphrase from the environment
+    otter-installer --auto --no-encrypt        # never ask, never encrypt (the default)
+    otter-installer --auto --keep-esp --encrypt # take over a disk and keep its ESP
+
+`--keep-esp` takes over the whole disk while keeping partition 1 as the ESP; it
+is a whole-disk install, so it takes `--target <disk>`, not a partition. The
+passphrase still comes from `OTTER_LUKS_PASSPHRASE`, as with any `--auto
+--encrypt` run.
 
 `--disk` is the old name of `--target` and still works.
 
@@ -495,6 +665,12 @@ single one it is used automatically.
 `--auto` never reads stdin. There is no prompt and no reboot countdown: the
 machine reboots as soon as the summary is printed. `--no-reboot` keeps it in the
 live shell instead.
+
+An encrypted `--auto` install takes the root passphrase from
+`OTTER_LUKS_PASSPHRASE` in the live environment - never argv, because argv is in
+`ps`. It is used to write the LUKS2 header and is not stored on the target, in
+the state file or in a transcript; a run without the variable refuses before
+anything is written.
 
 Exit status is 0 when the install finished (or when a finished install was
 reported and nothing was changed), non-zero with the failing phase named
@@ -522,17 +698,27 @@ boot will work with.
 | | UEFI | BIOS / legacy |
 | --- | --- | --- |
 | Partition 1 | 1 GiB FAT32 ESP (`OTTER_ESP`), type `ef00` | 1 MiB BIOS boot partition, type `ef02` |
-| Partition 2 | ext4 root (`otter-root`) | ext4 root (`otter-root`) |
+| Partition 2 | ext4 root (`otter-root`); inside a LUKS2 container when `--encrypt` | ext4 root (`otter-root`) |
 | Mount | root at `/`, ESP at `/boot` | root at `/`, `/boot` a directory |
 | Loader | systemd-boot (`bootctl install`) plus the removable-media copy at `EFI/BOOT/BOOTX64.EFI` for firmware that loses its NVRAM entry | GRUB `i386-pc` in the BIOS boot partition and `/boot/grub` |
 | Entry | `/boot/loader/entries/otter.conf` | `/boot/grub/grub.cfg` |
 | Packages | `efibootmgr` | `grub` |
+
+A `--keep-esp` takeover is the whole-disk UEFI column with the first two rows
+replaced by the shape above (kept ESP, one root, an ISO partition at the end),
+its loader in `/EFI/otter` like an alongside install, and the previous system's
+loaders and UKIs removed from the ESP first. The kernel and initramfs still go
+on the ESP, which is why `/boot` is not encrypted there either.
 
 An alongside install is the UEFI column with two differences: it does not
 create partition 1 (it uses the ESP that exists, and adds `/EFI/otter` to it
 rather than `/boot`'s root), and the loader entry points at
 `/EFI/otter/vmlinuz-<pkgbase>` instead of `/vmlinuz-<pkgbase>`. A BIOS console
 cannot do an alongside install at all: GRUB's `i386-pc` install writes the MBR.
+It cannot encrypt its root either: `/boot` is inside the root filesystem there,
+so GRUB would have to unlock the LUKS2 container before it could read its own
+menu, and this installer refuses `--encrypt` on a BIOS console instead of
+shipping that unproven path.
 
 The kernel and initramfs are built the same way in both modes
 (`/boot/vmlinuz-<pkgbase>`, `/boot/initramfs-<pkgbase>.img`, from CachyOS's
@@ -554,17 +740,51 @@ install on an ESP with no loader, fails at install time instead of at boot.
 
 - **Lost the initial password.** Mount the installed root from the live ISO and
   read `/root/otter-initial-password` (the partition is the one the install
-  reported, `/dev/vda2` for a whole-disk install):
+  reported, `/dev/vda2` for a whole-disk install). An encrypted root is opened
+  first:
 
-      mount /dev/vda2 /mnt && cat /mnt/root/otter-initial-password
+      cryptsetup open /dev/vda2 otter
+      mount /dev/mapper/otter /mnt && cat /mnt/root/otter-initial-password
 
 - **Which partition is Otter's?** `blkid -L otter-root` prints it, wherever it
-  was installed.
+  was installed. An encrypted install prints two devices once it is open: the
+  container (the partition) and the ext4 filesystem inside it (`/dev/mapper/otter`).
+  The partition is the one to `cryptsetup open`.
 
 - **A phase failed and you rebooted.** Boot the ISO again (UEFI entry or legacy,
   the same mode as the install) and run `otter-installer --resume`.
 - **The bootloader is wrong or missing.** `otter-installer --phase bootloader`
   re-runs the kernel/initramfs/loader step from the state file.
+- **The ESP has no working entry (the machine drops to the firmware menu, or to
+  a `systemd-boot` screen that lists nothing).** The disk is fine; only the
+  entry is missing. Boot the live medium - the stick you installed from, or the
+  disk's own installer on partition 3 - and rebuild it from the installed system:
+
+      lsblk -f                                  # find the ESP and the Otter root
+      cryptsetup open /dev/vda2 otter           # encrypted root only
+      mount /dev/mapper/otter /mnt              # or /dev/vda2 when unencrypted
+      mount /dev/vda1 /mnt/boot                 # the ESP
+      arch-chroot /mnt
+      bootctl install                           # rewrites EFI/systemd + EFI/BOOT
+      bootctl list                             # one entry named Otter
+      exit
+
+  If `bootctl list` is empty, the entry file is what is missing:
+
+      printf 'title   Otter\nlinux   /vmlinuz-linux-cachyos\ninitrd  /initramfs-linux-cachyos.img\noptions root=UUID=<root-uuid> rw console=tty0 console=ttyS0,115200n8\n' \
+          >/mnt/boot/loader/entries/otter.conf
+
+  (`ls /mnt/boot/vmlinuz-*` names the kernel; `blkid -s UUID -o value` the root.
+  With encryption the options are
+  `cryptdevice=PARTUUID=<root-partuuid>:otter root=/dev/mapper/otter`.) Then add
+  the firmware entry, from the live environment rather than the chroot:
+
+      efibootmgr -c -d /dev/vda -p 1 -L Otter -l '\EFI\systemd\systemd-bootx64.efi'
+
+  A machine that still boots but shows the previous system's menu means the
+  takeover did not finish its bootloader phase: `otter-installer --resume`
+  completes it, and refuses if the disk no longer matches the recorded plan.
+
 - **Start over.** `otter-installer --force` installs again from scratch: a whole
   disk is wiped, an alongside install formats only its own partition. It offers
   the previous install's recorded answers and asks before it uses them;

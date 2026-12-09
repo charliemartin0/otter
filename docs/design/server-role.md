@@ -588,13 +588,14 @@ recorded with what shipped, why, and what changing each would cost.
   other OS users. A secret that must be hidden from the owner needs a separate
   machine, and the agent user is dedicated and non-login, so there is no
   *other* actor at that uid.
-- **No disk encryption in v0.1.** VM installs; the threat is v0.2 real
-  hardware. Physical/boot access to an always-on home server yields the
-  pairing credential and the GitHub token; both are revocable from Capy's
-  settings and GitHub, and the token is fine-grained, but that is response,
-  not protection. LUKS on the installed system is cleanly #6's to add; the
-  server role only requires that `/var/lib/otter/kits` live on the encrypted
-  root when it exists.
+- **Disk encryption is opt-in, UEFI-only, and real (CHA-140).** `--encrypt`
+  (or the fourth question) puts the root filesystem - `/var/lib/otter/kits`
+  included - inside a LUKS2 container whose passphrase is typed at each boot.
+  The threat it removes: a powered-off machine's disk read by someone else,
+  which is exactly the stolen-home-server case. What it does not remove: a
+  machine that is *running* is unlocked, so boot or root access on a live
+  server still yields the pairing credential and the GitHub token. A BIOS
+  console is refused rather than given an unproven GRUB-unlocks-LUKS2 path.
 - **Unfenced kit.** Capy shows host hardware, not container limits; CPU/RAM/
   disk are unfenced by default (D9) and network egress is unrestricted in
   v0.1. Threads run with the agent user's permissions inside the container —
@@ -655,8 +656,9 @@ extends the role:
 
 - **Registry-published image** — publishing infra does not exist; build-at-
   install removes the need.
-- **Disk encryption / LUKS** — VM-only milestone (#1); owned by #6 when real
-  hardware arrives.
+- **Disk encryption on BIOS installs** — a separate unencrypted `/boot`
+  partition would let GRUB read its menu without unlocking the root; not built
+  or proven yet, so a BIOS console refuses `--encrypt`.
 - **Tailscale-managed SSH** — promising, untested here, no v0.1 value over
   plain sshd.
 - **Multi-kit `holt@<kit>.service` templates** — v0.4 milestone; namespaced

@@ -100,10 +100,12 @@ installer_questions() {
     local fn file body
     # The order the console sees: the network comes before a disk is offered,
     # and the ESP question only exists when the machine has more than one.
-    for fn in confirm_recorded_plan ensure_network choose_target choose_esp choose_role choose_hostname; do
+    for fn in confirm_recorded_plan ensure_network choose_target choose_esp choose_role \
+              choose_hostname choose_encryption luks_read_new_passphrase luks_ask_passphrase; do
         case $fn in
             confirm_recorded_plan) file=$repo_root/pkg/otter-installer/lib/state.sh ;;
             ensure_network) file=$repo_root/pkg/otter-installer/lib/network.sh ;;
+            luks_read_new_passphrase | luks_ask_passphrase) file=$repo_root/pkg/otter-installer/lib/crypt.sh ;;
             *) file=$repo_root/pkg/otter-installer/otter-installer ;;
         esac
         body=$(sed -n "/^${fn}()/,/^}/p" "$file" 2>/dev/null || true)

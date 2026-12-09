@@ -1,8 +1,8 @@
 """Install one role from the live ISO, answering the installer at the console.
 
-The installer asks three questions - the disk, the role, the host name - and
-every one has a default, so a scenario answers them in that order and nothing
-else. `--takeover` is how this console gets the install: on a headless VM the
+The installer asks the disk, the role and the host name, and on a UEFI console
+a fourth question about encrypting the root; every one has a default, so a
+scenario answers them in that order and nothing else. `--takeover` is how this console gets the install: on a headless VM the
 serial console runs the installer itself, and on a VM with a display tty1 does,
 so the driver leaves any running installer for a shell and starts its own.
 
@@ -19,6 +19,10 @@ import time
 from . import console, guest
 
 DISK_PROMPT = r"Disk \(number, or /dev/\.\.\.; Enter for 1\) \["
+ENCRYPT_PROMPT = r"Encrypt the root filesystem \(LUKS2\)\? \["
+PASSPHRASE_PROMPT = r"Root encryption passphrase: "
+REPEAT_PROMPT = r"Repeat the passphrase: "
+OPEN_PROMPT = r"Passphrase for the encrypted root on \S+: "
 
 
 def _await(serial, pattern, timeout, phase):
@@ -65,12 +69,18 @@ def _set_env(serial, key=None, admin_password=None):
         serial.note("TAILSCALE_AUTHKEY is in the live environment; the installer reads it, it is never written")
 
 
-def _answer(serial, hostname, role):
+def _answer(serial, hostname, role, encrypt=False, luks_passphrase=None):
     questions = [
         (DISK_PROMPT, "1", False, 300),
         (r"Role \(server or client\) \[", role, False, 120),
         (r"Host name \[", hostname, False, 120),
+        (ENCRYPT_PROMPT, "y" if encrypt else "n", False, 120),
     ]
+    if encrypt:
+        questions += [
+            (PASSPHRASE_PROMPT, luks_passphrase, True, 600),
+            (REPEAT_PROMPT, luks_passphrase, True, 60),
+        ]
     for pattern, answer, secret, timeout in questions:
         serial.expect(pattern, timeout)
         serial.send(answer, secret=secret)
@@ -83,7 +93,8 @@ def _finish_install(serial, phase_timeout=3600):
     _await(serial, r"Rebooting in 30 seconds|Rebooting now", 300, "reboot")
 
 
-def install(vm, run, password, auth_key=None, admin="otter", fresh=False, iso=None, require_key=True):
+def install(vm, run, password, auth_key=None, admin="otter", fresh=False, iso=None, require_key=True,
+            encrypt=False, luks_passphrase=None):
     if vm.installed() and not fresh:
         run.note(f"{vm.ident}: disk already installed from this ISO ({vm.disk}); reusing it")
         run.host(f"install {vm.ident}: cached, no install run this time")
@@ -108,7 +119,9 @@ def install(vm, run, password, auth_key=None, admin="otter", fresh=False, iso=No
         _set_env(serial, key=auth_key if vm.role == "server" else None, admin_password=password)
         run.note(f"{vm.ident}: answering the installer")
         serial.send("otter-installer --takeover")
-        _answer(serial, vm.hostname, vm.role)
+        if encrypt and not luks_passphrase:
+            raise SystemExit("an encrypted install needs a luks_passphrase to type at the console")
+        _answer(serial, vm.hostname, vm.role, encrypt=encrypt, luks_passphrase=luks_passphrase)
         _finish_install(serial)
         run.note(f"{vm.ident}: installed; the installer is rebooting the machine")
         try:
@@ -129,11 +142,11 @@ def install(vm, run, password, auth_key=None, admin="otter", fresh=False, iso=No
     return "installed"
 
 
-def boot(vm, run, password, user="otter"):
+def boot(vm, run, password, user="otter", luks_passphrase=None):
     if not vm.installed():
         raise AssertionError(f"{vm.ident}: the disk was never installed from this ISO; install it first")
     vm.start(boot="c", iso=None, no_reboot=False)
-    session = guest.attach(vm, run, password, user=user)
+    session = guest.attach(vm, run, password, user=user, luks_passphrase=luks_passphrase)
     res = session.run("cat /etc/hostname 2>/dev/null || hostname; id -un; cat /etc/otter/host.conf", timeout=60)
     if vm.hostname not in res.output:
         raise AssertionError(f"{vm.ident}: booted as something else than {vm.hostname}:\n{res.output}")
