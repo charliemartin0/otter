@@ -64,7 +64,23 @@ consumer cannot mistake what it has.
 real collector against files instead of a network, which is the only way to test
 "unreachable", "slow" and "speaks a newer schema" without a tailnet.
 
-**D7 — A node speaking a newer contract is refused, not guessed.** The view holds
+**D7 — Sessions are the collector's knowledge, not the node's, and they are
+fleet-wide.** A node genuinely cannot count its sessions: they run in Capy's
+cloud against the kit's device, so its contract says `sessions: null` with that
+reason. The collector asks Capy's API (`GET /api/v1/threads?projectId=…`) and
+carries the answer as its own object, with `source: "capy-api"` and
+`scope: "fleet"`. The scope is in the object because the API lists threads with
+a status but **no machine**: `ThreadEncoded` and `SubagentEncoded` have no
+device field and there is no devices endpoint, so a per-node count would be an
+assumption. The window therefore never prints this number against a node, and
+per-node sessions stay `null` with the node's own reason until something on the
+node publishes the binding (a kit-side follow-up, not the collector's to
+invent). The key is read from a 0600 file at request time and handed to curl on
+stdin (`curl -K -`), so it is never in argv, a log, the contract or the window;
+no key or no project id is `configured: false` with the reason, which is a
+state, not an error and not a zero.
+
+**D8 — A node speaking a newer contract is refused, not guessed.** The view holds
 the contract's `schema`; a node answering `schema: 2` keeps its last good report
 and carries an error naming the mismatch. Silently reading a document this
 program does not understand would be the drift the contract exists to prevent.
@@ -80,8 +96,14 @@ program does not understand would be the drift the contract exists to prevent.
   "tailnet": {"state": "running", "reason": null, "node": "otter-1",
               "ip": "100.64.0.1", "tailnet": "tailnet-abc.ts.net",
               "dns_name": "otter-1.tailnet-abc.ts.net"},
+  "sessions": {"configured": true, "source": "capy-api", "scope": "fleet",
+               "project": "proj_…", "as_of": "2026-12-08T23:42:40Z", "stale": false,
+               "threads": 5, "working": 1, "waiting": 1, "idle": 2, "failed": 1,
+               "approvals_waiting": 1, "needs_you": 2, "error": null,
+               "age_seconds": 3},
   "unavailable": {},
-  "counts": {"nodes": 4, "online": 3, "reachable": 4, "stale": 0, "sessions_known": 0},
+  "counts": {"nodes": 4, "online": 3, "reachable": 4, "stale": 0,
+             "sessions_known": 0, "sessions_total": 5},
   "nodes": [
     {"key": "otter-1", "name": "otter-1", "fqdn": "otter-1.tailnet-abc.ts.net",
      "ip": "100.64.0.1", "self": true, "online": true, "reachable": true,
@@ -93,9 +115,11 @@ program does not understand would be the drift the contract exists to prevent.
 ```
 
 `sessions_known` is the number of nodes whose contract carries a session count.
-It is `0` on every machine today: sessions are Capy cloud state and no node keeps
-a local record (`docs/status.md`), so a node's `sessions` is `null` with its
-reason, and the window renders "not reported" — never zero.
+It is `0` on every machine today, and `sessions_total` is the fleet-wide count
+the collector got from Capy, or `null` when it is not configured. They are two
+different facts and both are labelled: a node's `sessions` is `null` with its
+reason (`docs/status.md`), the fleet's count is `scope: "fleet"`, and the window
+renders "not reported" per node rather than borrowing the fleet number.
 
 ## What is proven, and what is not
 
@@ -106,6 +130,13 @@ parallel), the projection, the cache's last-seen semantics across separate
 processes, recovery, the schema-2 refusal, an unreadable netmap, the five tailnet
 states, the HTTP handler's answers (200/404/405/503, Content-Length as bytes), and
 the units' directives.
+
+Proven for sessions: nine assertions against a canned API page — counts with
+archived threads excluded, the key absent from the request line and present as a
+`Bearer` header, a 401 falling back to the aged cache, a non-page answer, and no
+cache at all still serving the nodes. **Not proven against the real API**: this
+machine has no Capy API key, so the endpoint has only been observed rejecting an
+unauthenticated request (401), which the error path handles.
 
 Not proven: a real two-node tailnet. This build machine is a logged-out client
 (`tailscale status` → `NeedsLogin`), so the fan-out has never dialled a peer over

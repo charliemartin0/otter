@@ -8,8 +8,10 @@ arch=('any')
 url='https://github.com/charliemartin0/otter'
 license=('custom')
 # bash and jq are the implementation; systemd owns the socket and the loop;
-# coreutils gives `timeout`, which is how a node earns "unreachable".
-depends=('bash' 'jq' 'systemd' 'coreutils')
+# coreutils gives `timeout`, which is how a node earns "unreachable"; curl is
+# the one HTTP client (the sessions count, in phase 2), and it is given the API
+# key on stdin so the key is never in its argv.
+depends=('bash' 'jq' 'systemd' 'coreutils' 'curl')
 # tailscale is what the inventory is read from and what carries the transport to
 # each node; otter-status is the contract every node answers; otter-tailnet owns
 # the five tailnet states the header carries. All three are on the image and are

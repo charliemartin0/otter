@@ -49,6 +49,16 @@ Enable both halves; the socket starts the handler, the service fills the cache:
    answered). `$.unavailable` says why the inventory or the tailnet state is
    missing.
 
+6. **Sessions**, from Capy's own API. A node cannot count them (`sessions: null`
+   with its reason, in every node's contract), so the collector asks Capy and
+   labels the number as its own: `$.sessions` is `{configured, source:
+   "capy-api", scope: "fleet", project, as_of, threads, working, waiting, idle,
+   failed, approvals_waiting, needs_you, stale, error, age_seconds}`. It is
+   **fleet-wide**: the API lists threads with a status but no machine, so this
+   count is never printed against a node. Cached like a node report — a failed
+   read keeps the last count and ages it. No key, or no project id, is
+   `configured: false` with the reason, never an error and never a zero.
+
 The snapshot is written to `/run/otter/panel/snapshot.json` and served by the
 socket handler. If the collector has not completed a pass yet, the socket answers
 `503` with a reason rather than an empty panel.
@@ -84,6 +94,21 @@ comments for `OTTER_PANEL_TAGS`, `OTTER_PANEL_INTERVAL`, `OTTER_PANEL_TIMEOUT`,
 `OTTER_PANEL_SSH_USER`. `OTTER_PANEL_TRANSPORT` is a test seam: it replaces
 `tailscale ssh` with a command, which is how the tests run without a tailnet.
 
+For the sessions count: `OTTER_PANEL_CAPY_API` (default
+`https://api.capy.ai`), `OTTER_PANEL_CAPY_KEY_FILE` (default
+`/etc/otter/panel-capy.key`, mode 0600) and `OTTER_PANEL_CAPY_PROJECT` (the
+project the threads belong to). The key is read at request time and written to
+curl on **stdin** (`curl -K -`), so it never appears in a command line, a log, a
+contract or the window.
+
+## The key is not in argv
+
+    sudo install -o root -g root -m 0600 /dev/stdin /etc/otter/panel-capy.key
+
+then paste the key (`capy_…`, minted under **Settings → API**) and Ctrl-D. A
+`ps` on the collector shows the URL and the project, never the key: the header
+travels on curl's config pipe.
+
 ## Not reached over a network
 
 The collector is unix-socket only. It opens no TCP port, listens on none, and
@@ -103,6 +128,9 @@ fan-out with a per-node timeout, the projection (a superset answer loses its
 journal text), the cache (a failed node keeps its last report and its age, and
 clears on recovery), a node speaking a newer contract schema, an unreadable
 netmap (the cache is the list, not a blank panel), the five tailnet states, the
-HTTP handler's four answers, and the units' directives.
+sessions count (fleet scope, archived threads excluded, the key absent from the
+request line and present as a bearer header, a 401 falling back to the aged
+cache, a non-page answer, and no cache at all still serving nodes), the HTTP
+handler's four answers, and the units' directives.
 
     cd pkg/otter-panel && bash tests/run.sh

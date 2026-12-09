@@ -47,6 +47,21 @@ case ${STUB_TAILNET_STATE:-running} in
 esac
 exit 0
 EOF
+cat >"$stub/capy-api" <<'EOF'
+#!/usr/bin/env bash
+# The Capy API, canned. argv is the request path, stdin is the Authorization
+# header: logging both is how a test proves the key travels as a header and
+# never in argv.
+path=$1
+mkdir -p "${FAKE_API_DIR:?}"
+cat >"$FAKE_API_DIR/.auth"
+printf '%s\n' "$path" >>"$FAKE_API_DIR/.paths"
+case ${STUB_API_STATE:-ok} in
+    ok) cat "$FAKE_API_DIR/threads.json" ;;
+    fail) printf '%s\n' '{"_tag":"capy/Unauthorized"}'; exit 22 ;;
+    notpage) printf 'not a thread page\n' ;;
+esac
+EOF
 cat >"$stub/transport" <<'EOF'
 #!/usr/bin/env bash
 # A node, canned: NAME FQDN IP SELF. One line per ask in the log, so a test can
@@ -79,6 +94,13 @@ export STUB_TAILSCALE_FAIL=0
 export STUB_TAILNET_STATE=running
 export FAKE_DIR=$state/responses
 export FAKE_LOG=$state/log/calls
+export FAKE_API_DIR=$state/api
+export STUB_API_STATE=ok
+export OTTER_PANEL_CAPY_PROJECT=proj_test
+export OTTER_PANEL_CAPY_KEY_FILE=$state/capy.key
+export OTTER_PANEL_CAPY_TRANSPORT=$stub/capy-api
+mkdir -p "$FAKE_API_DIR"
+cp -- "$here/api-threads.json" "$FAKE_API_DIR/threads.json"
 
 ok() {
     pass=$((pass + 1))
@@ -113,7 +135,7 @@ expect_eq "snapshot: the report is served from the same object" \
     "$(printf '%s' "$view" | jq -cS .)" "$(jq -cS . "$state/run/snapshot.json")"
 expect_eq "snapshot: schema 1" 1 "$(jq -r .schema <<<"$view")"
 expect_eq "snapshot: the members are the documented ones" \
-    "collector,counts,generated_at,nodes,schema,tailnet,unavailable" \
+    "collector,counts,generated_at,nodes,schema,sessions,tailnet,unavailable" \
     "$(jq -r 'keys | join(",")' <<<"$view")"
 expect_eq "snapshot: generated_at is RFC 3339 UTC" true \
     "$(jq -r '.generated_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")' <<<"$view")"
@@ -289,6 +311,70 @@ for unit in otter-panel.socket otter-panel.service 'otter-panel@.service'; do
         no "unit: systemd rejects $unit: $(head -n1 "$state/log/verify")"
     fi
 done
+
+# --- sessions, from Capy's API -------------------------------------------
+# The node contract still says `sessions: null` - a node cannot know. The
+# collector can, so the aggregate carries a fleet-wide count with its source,
+# its time, and a first-class "not configured" state.
+view=$("$panel" snapshot 2>/dev/null)
+expect_eq "sessions: no key is not configured, with the file named" "false" \
+    "$(jq -r '.sessions.configured' <<<"$view")"
+expect_in "sessions: the reason names the setting" "no Capy API key configured" \
+    "$(jq -r '.sessions.reason' <<<"$view")"
+expect_eq "sessions: and no total is invented" "null null" \
+    "$(jq -r '"\(.counts.sessions_total) \(.sessions.scope // "null")"' <<<"$view")"
+expect_eq "sessions: the node's own contract still says null" "null" \
+    "$(jq -r '.nodes[0].report.sessions' <<<"$view")"
+
+printf 'test-key-not-real\n' >"$state/capy.key"
+view=$(OTTER_PANEL_CAPY_PROJECT= "$panel" snapshot 2>/dev/null)
+expect_eq "sessions: a key without a project is not configured either" "false" \
+    "$(jq -r '.sessions.configured' <<<"$view")"
+expect_in "sessions: and names the setting" "OTTER_PANEL_CAPY_PROJECT" \
+    "$(jq -r '.sessions.reason' <<<"$view")"
+
+: >"$FAKE_API_DIR/.paths"
+: >"$FAKE_API_DIR/.auth"
+view=$("$panel" snapshot 2>/dev/null)
+expect_eq "sessions: a configured collector reports the fleet's counts" \
+    "5 1 1 2 1 1 2" \
+    "$(jq -r '.sessions | "\(.threads) \(.working) \(.waiting) \(.idle) \(.failed) \(.approvals_waiting) \(.needs_you)"' <<<"$view")"
+expect_eq "sessions: the source and scope are in the object" "capy-api fleet" \
+    "$(jq -r '.sessions | "\(.source) \(.scope)"' <<<"$view")"
+expect_eq "sessions: archived threads are not sessions" true \
+    "$(jq -r '.sessions.threads == 5' <<<"$view")"
+expect_eq "sessions: the total is in the counts" 5 "$(jq -r '.counts.sessions_total' <<<"$view")"
+expect_eq "sessions: the count is fresh, not stale" "false null" \
+    "$(jq -r '.sessions | "\(.stale) \(.error)"' <<<"$view")"
+expect_eq "sessions: age is measured from the API's answer" true \
+    "$(jq -r '.sessions.age_seconds >= 0' <<<"$view")"
+expect_eq "sessions: the request names the project and one page" "proj_test" \
+    "$(grep -o 'projectId=[^&]*' "$FAKE_API_DIR/.paths" | head -1 | cut -d= -f2)"
+expect_missing "sessions: the key never appears in the request line" "test-key-not-real" \
+    "$(cat "$FAKE_API_DIR/.paths")"
+expect_in "sessions: it travels as a bearer header instead" "Bearer test-key-not-real" \
+    "$(cat "$FAKE_API_DIR/.auth")"
+
+# A failed read after a good one keeps the count and ages it.
+view=$(STUB_API_STATE=fail "$panel" snapshot 2>/dev/null)
+expect_eq "sessions: a failed read keeps the last count" "5 true" \
+    "$(jq -r '.sessions | "\(.threads) \(.stale)"' <<<"$view")"
+expect_in "sessions: and names the failure in Capy's own words" "capy/Unauthorized" \
+    "$(jq -r '.sessions.error' <<<"$view")"
+
+# A node-blaming answer is not a thread page.
+view=$(STUB_API_STATE=notpage "$panel" snapshot 2>/dev/null)
+expect_in "sessions: an answer that is not a thread page says so" "not a thread page" \
+    "$(jq -r '.sessions.error' <<<"$view")"
+
+# With no cache at all, the failure is unavailable - still not an error banner
+# about the machine, and still not a zero.
+rm -f -- "$state/var/sessions.json"
+view=$(STUB_API_STATE=fail "$panel" snapshot 2>/dev/null)
+expect_eq "sessions: no cache and no answer is unavailable, not zero" "true null" \
+    "$(jq -r '.sessions | "\(.unavailable) \(.threads // "null")"' <<<"$view")"
+expect_eq "sessions: and the rest of the view is unaffected" 4 "$(jq '.nodes | length' <<<"$view")"
+printf 'test-key-not-real\n' >"$state/capy.key"
 
 # --- the command's own surface --------------------------------------------
 expect_eq "otter-panel --version" "otter-panel 0.1.0" "$("$panel" --version)"
