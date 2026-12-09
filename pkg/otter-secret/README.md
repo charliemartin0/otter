@@ -11,9 +11,10 @@ this file is what the package owns.
 | `/usr/bin/otter-secret` | the commands below |
 | `/usr/share/doc/otter-secret/README.md` | this file |
 
-It owns no credential. The kit's GitHub token belongs to `otter-holt`, the
-raft's OAuth client and pool key to `otter-raft`; both are reached through their
-own commands, so there is one storage path per class and no second copy. A
+It owns no credential. The kit's GitHub token and its AWS CLI config belong to
+`otter-holt`, the raft's OAuth client and pool key to `otter-raft`; both are
+reached through their own commands, so there is one storage path per class and
+no second copy. A
 credential of your own lives at `/etc/otter/secrets/<name>`, which this package
 creates on demand and never ships.
 
@@ -21,6 +22,7 @@ creates on demand and never ships.
 
     sudo otter-secret list                          # names, classes, times, consumers, never a value
     sudo otter-secret set github-token < token.txt  # checked against github.com first
+    sudo otter-secret set aws-config < ~/.aws/config  # profiles only, never an SSO cache
     sudo otter-secret rotate github-token           # restarts holt and proves it
     sudo otter-secret set tailscale-oauth           # client-id:client-secret, hidden
     sudo otter-secret set my-api-key --consumer backup.timer

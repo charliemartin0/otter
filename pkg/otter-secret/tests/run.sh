@@ -36,6 +36,42 @@ printf '%s\n' "$*" >>"$STUB/argv.log"
 env >>"$STUB/env.log"
 f=$STUB/holt-token
 case ${1:-} in
+    aws-config)
+        a=$STUB/holt-aws-config
+        case ${2:-} in
+            --state)
+                stored=absent
+                [[ -f $a ]] && stored=present
+                [[ -n ${STUB_HOLT_AWS_STORED:-} ]] && stored=$STUB_HOLT_AWS_STORED
+                container=${STUB_HOLT_CONTAINER:-stopped}
+                loaded=no-container
+                if [[ -f $a && $container == running ]]; then
+                    if [[ -f $STUB/restarted ]]; then loaded=yes; else loaded=${STUB_HOLT_AWS_LOADED_BEFORE:-stale}; fi
+                elif [[ ! -f $a ]]; then
+                    loaded=absent
+                fi
+                [[ -n ${STUB_HOLT_AWS_LOADED:-} ]] && loaded=$STUB_HOLT_AWS_LOADED
+                printf 'path=%s\n' "$a"
+                printf 'stored=%s\n' "$stored"
+                printf 'mode=%s\n' "${STUB_HOLT_MODE:-600}"
+                printf 'owner=%s\n' "${STUB_HOLT_OWNER:-1000}"
+                printf 'agent_uid=1000\n'
+                printf 'kit=kit-1\n'
+                printf 'unit=%s\n' "${STUB_UNIT:-active}"
+                printf 'container=%s\n' "$container"
+                printf 'loaded=%s\n' "$loaded"
+                ;;
+            --remove)
+                rm -f -- "$a" "$STUB/restarted"
+                printf 'holt: removed %s\n' "$a" >&2
+                ;;
+            *)
+                cat >"$a"
+                rm -f -- "$STUB/restarted"
+                printf 'holt: stored %s (0600 1000:1000)\n' "$a" >&2
+                ;;
+        esac
+        ;;
     token)
         case ${2:-} in
             --state)
@@ -496,6 +532,76 @@ rc=$?
 cat "$work/out" "$work/err" >"$work/all"
 is "$rc" 0 "rm of a kit token nothing holds needs no --force"
 has 'nothing had to be restarted' 'and says so'
+
+# --- the kit's AWS config: otter-holt stores it, otter-secret rotates it ---
+# Fake profile text, and no network: a config is not verified because there is
+# nothing to verify it against. It carries profiles, and an SSO profile still
+# needs `aws sso login` on the machine that uses it.
+
+AWSOLD='[default]
+region = eu-west-1
+
+[profile demo]
+sso_session = example
+sso_account_id = 000000000000
+sso_role_name = ReadOnly'
+AWSNEW='[sso-session example]
+sso_start_url = https://example.invalid/start
+sso_region = eu-west-1
+
+[profile demo]
+sso_session = example
+sso_account_id = 000000000000
+sso_role_name = ReadOnly
+region = eu-west-1'
+
+runfail 'aws-config is reserved, so user/ cannot shadow it' 2 "$cli" set user/aws-config
+
+printf '%s\n' "$AWSOLD" >"$st/holt-aws-config"
+: >"$st/restarted"
+printf '%s\n' "$AWSNEW" | "$cli" set aws-config >"$work/out" 2>"$work/err"
+rc=$?
+cat "$work/out" "$work/err" >"$work/all"
+is "$rc" 0 "set aws-config exits 0"
+is "$(cat "$st/holt-aws-config")" "$AWSNEW" 'holt stored the config'
+has 'restarting holt.service' 'the tool says it restarts the unit'
+grep -q 'systemctl restart holt.service' "$st/argv.log" && ok 'it really asked systemd to restart' || notok 'it really asked systemd to restart'
+has 'verified: the running kit' 'the tool waits for the kit to show the new copy'
+hasnt 'example.invalid' 'set never prints the start URL'
+hasnt '000000000000' 'set never prints an account id'
+hasnt 'example.invalid' 'the config is not in any child argv' "$st/argv.log"
+hasnt 'example.invalid' 'the config is not in any child environment' "$st/env.log"
+
+"$cli" list >"$work/out" 2>"$work/err"
+rc=$?
+cat "$work/out" "$work/err" >"$work/all"
+is "$rc" 0 "list exits 0 with a stored AWS config"
+has 'aws-config' 'list shows the AWS config'
+has 'holt.service (kit kit-1)' 'list names the kit as its consumer'
+has 'yes' 'list says the running kit holds it'
+hasnt 'example.invalid' 'list never prints the start URL'
+hasnt '000000000000' 'list never prints an account id'
+
+rm -f "$st/holt-aws-config"
+runfail 'rotate of aws-config that does not exist' 1 "$cli" rotate aws-config
+has 'nothing to rotate' 'rotate says to store it first'
+
+# --- rm of the kit's AWS config: guarded while the kit runs ---------------
+
+printf '%s\n' "$AWSNEW" >"$st/holt-aws-config"
+rm -f "$st/restarted"
+runfail 'rm of aws-config while the kit runs, no --force' 1 "$cli" rm aws-config
+has 'aws inside it uses these profiles' 'the refusal names what stops working'
+has '--force' 'the refusal asks for --force'
+[[ -f $st/holt-aws-config ]] && ok 'the refused rm left the config alone' || notok 'the refused rm left the config alone'
+
+"$cli" rm aws-config --force >"$work/out" 2>"$work/err"
+rc=$?
+cat "$work/out" "$work/err" >"$work/all"
+is "$rc" 0 "rm --force removes the AWS config"
+[[ -f $st/holt-aws-config ]] && notok 'the config file is gone' || ok 'the config file is gone'
+has 'removed: aws-config' 'it says what the machine looks like now'
+runfail 'a second rm of aws-config' 1 "$cli" rm aws-config --force
 
 # --- the raft's credentials -----------------------------------------------
 

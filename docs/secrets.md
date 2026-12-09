@@ -2,9 +2,10 @@
 
 Three kinds of credential live on an Otter machine: the GitHub token each kit
 uses, the Tailscale OAuth client the server's raft mints join keys with, and
-whatever you add yourself. They used to be set by three different commands with
-three different habits, and rotating one meant knowing which unit to restart.
-`otter-secret` is the surface over all of them:
+whatever you add yourself. The kit's AWS CLI config travels the same path as
+the token, though it is profile text rather than a secret value. They used to be
+set by different commands with different habits, and rotating one meant knowing
+which unit to restart. `otter-secret` is the surface over all of them:
 
 ```sh
 sudo otter-secret set <name>       # store a value, read from stdin
@@ -55,6 +56,7 @@ certainly not `list`.
 | Name | What it is | Where it lives | Consumed by | If it is lost |
 | --- | --- | --- | --- | --- |
 | `github-token` | The per-server GitHub fine-grained token (`contents: read` on the one repository the agent works in) | `/var/lib/otter/kits/<kit>/credentials/github-token`, `0600` `otter-agent`, in a `0700` directory; mounted read-only into the kit at `/run/secrets/otter/` | `gh` and `git push` inside the kit. `otter-credentials sync` copies it into gh's own `hosts.yml` at container start - the mounted file stays the only durable copy | the kit runs; `gh` and `git push` to GitHub fail and say so. Store it again: `sudo otter-secret set github-token` |
+| `aws-config` | The AWS CLI config the kit's shell reads: `sso-session` and `profile` blocks. Profile text, not a credential - the SSO token cache is machine-local, expires, and is **not** part of this | `/var/lib/otter/kits/<kit>/credentials/aws-config`, `0600` `otter-agent`, in a `0700` directory; mounted read-only into the kit at `/run/secrets/otter/` | `aws` inside the kit. `otter-credentials sync` writes it to `~/.aws/config` (`0600`, in a `0700` `~/.aws`) at container start - the mounted file stays the only durable copy | the kit runs; `aws` has no profiles. Store it again: `sudo otter-secret set aws-config < ~/.aws/config`. An SSO profile still needs `aws sso login` on the machine that uses it |
 | `tailscale-oauth` | The scoped Tailscale OAuth client, `client-id:client-secret`, that mints and revokes join keys (`auth_keys` + `devices:core`, tagged `tag:raft-client`) | `/etc/otter/raft/credentials`, `0600` root, parsed (never sourced) | `otter-raft add-client`, `clients` and `revoke` | no new client can join and `clients`/`revoke` stop working. Mint a new client in the Tailscale console and `sudo otter-secret rotate tailscale-oauth`; docs/raft.md has the console steps |
 | `tailscale-pool` | The fallback to the OAuth client: one long-lived `tag:raft-client` key, used when `raft.conf` says `credential pool` | `/etc/otter/raft/pool.key`, `0600` root | `otter-raft add-client` in pool mode. `clients`/`revoke` still use the OAuth client | pool mode has nothing to hand out. `add-client` says so; store a key again with `sudo otter-secret rotate tailscale-pool`, or `sudo otter-raft credential oauth` |
 | `<your-name>` | Anything else: an API key for a script, a password for a backup job | `/etc/otter/secrets/<name>`, `0600` root, directory `0700`; a `.<name>.consumer` neighbour records who reads it | whatever you name with `--consumer`, or nothing | only that consumer. Nothing else on the machine reads it |
@@ -85,6 +87,13 @@ both verify before they replace:
   repository is public (it would clone without a credential) or invisible to
   the token. The repository is `--repo OWNER/REPO`, `OTTER_HOLT_PROBE_REPO` in
   `/etc/otter/holt.conf`, or the first private one the token can see.
+- **`aws-config`**: shape only: INI text with at least one `[section]` header,
+  no larger than 64 KiB. Nothing checks your account, role or region - `aws`
+  decides whether a profile works - and nothing can log an SSO session in for
+  you. The config is written to `~/.aws/config` in every kit that mounts it, but
+  an SSO profile still needs `aws sso login` **on the machine that uses it**,
+  because the SSO token cache is machine-local and expires. The cache is not
+  synced by this seam and should not be.
 - **`tailscale-oauth`**: `otter-raft` exchanges the new client for an access
   token with exactly the scopes and tag it will use, and refuses to replace the
   stored client if that fails.
@@ -94,10 +103,11 @@ both verify before they replace:
 
 ### Rotation takes effect live, or it fails loudly
 
-The kit only rewrites its gh copy at container start, so `set`/`rotate` of
-`github-token` **restarts `holt.service`**, says so (in-flight kit work ends),
-waits for the running kit to show the new copy, and makes the kit's own `gh`
-authenticate. Any of those failing exits non-zero:
+The kit only rewrites its gh copy and `~/.aws/config` at container start, so
+`set`/`rotate` of `github-token` or `aws-config` **restarts `holt.service`**,
+says so (in-flight kit work ends), and waits for the running kit to show the new
+copy - `gh` is made to authenticate with a token, and an AWS config must match
+the file the kit wrote. Any of those failing exits non-zero:
 
 ```text
 otter-secret: the value is stored and holt.service was restarted, but after 120s
@@ -183,12 +193,14 @@ rotation real, the guard on removal, and one list.
 | --- | --- | --- |
 | `github.com rejected this value (401)` | the token is expired, revoked or mistyped | mint a fresh fine-grained token and rotate again; the stored one is untouched |
 | `could not reach github.com to check the value` | no route from the host | the value is stored; the kit's own check decides, and the rotation says whether it worked |
-| `STALE (restart)` in `list` | the kit is running with the gh copy it made at start | `sudo otter-secret rotate github-token`, which restarts the kit and checks |
+| `STALE (restart)` in `list` | the kit is running with the gh copy or `~/.aws/config` it made at start | `sudo otter-secret rotate github-token` or `rotate aws-config`, which restarts the kit and checks |
 | `loaded=no-container` | no kit container is running (unpaired, stopped, or crashed) | `sudo otter-holt doctor`, `sudo otter-pair` |
 | `prove=denied` from `otter-holt token --prove` | the token is valid but cannot clone the repository it was proved against | mint a fine-grained token with `contents: read` on the repositories the agents work in, then `sudo otter-secret rotate github-token` |
 | `prove=public` | the repository named for the proof is public, so cloning it needs no credential | prove against a private one: `sudo otter-holt token --prove --repo OWNER/REPO`, or pin `OTTER_HOLT_PROBE_REPO` |
 | `prove=no-container` | the kit is not running, so there is nothing to prove the token inside | pair first (`sudo otter-pair`), then `sudo otter-holt token --prove` |
 | `the kit image predates the credentials seam` | the image was built before the token path existed | `sudo otter-holt rebuild && sudo systemctl restart holt` |
+| `aws-config` is present but `aws` has no profiles | the data is there but the profile names are wrong for that account, or `AWS_PROFILE` names one that is not in the file | inside the kit: `aws configure list-profiles`; a profile that lists but still fails wants `aws sso login` on that machine |
+| `aws sso login` works on the server but not in a thread | the SSO token cache lives in the machine that ran the login, and this seam does not sync it | run `aws sso login` in the kit's shell (or on the client that needs it); the profile config itself is already synced |
 | `refusing to remove it silently` | a running service needs it | re-run with `--force` if that is what you want |
 | `a consumer is recorded for …` | your own credential has a recorded consumer | remove with `--force`, or leave it |
 

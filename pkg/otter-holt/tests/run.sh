@@ -435,5 +435,121 @@ got=$(printf '%s' '[{"full_name":"b/Public","private":false},{"full_name":"a/Pub
 rc=$?
 [[ $rc == 2 ]] && ok "a --repo without OWNER/REPO is a usage error" || notok "a --repo without OWNER/REPO is a usage error (exit $rc)"
 
+# --- the kit's AWS config: stored, reported, never printed ----------------
+# Fake profile text only. A test that needed the real ~/.aws/config could not
+# run in CI, and the shape is what is under test: 0600 in the kit's 0700
+# directory, the value never printed, and a missing file survived.
+
+AWS_CONFIG='[sso-session example]
+sso_start_url = https://example.invalid/start
+sso_region = eu-west-1
+
+[profile demo]
+sso_session = example
+sso_account_id = 000000000000
+sso_role_name = ReadOnly
+region = eu-west-1'
+printf '%s\n' "$AWS_CONFIG" >"$work/aws-config.txt"
+
+rm -f "$creds/aws-config"
+"$holt" aws-config <"$work/aws-config.txt" >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "aws-config stores from stdin" || notok "aws-config stores from stdin (exit $rc: $(tail -n1 "$work/err"))"
+[[ -f $creds/aws-config ]] && ok "the config is in the kit's credentials directory" || notok "the config is in the kit's credentials directory"
+is "$(stat -c %a "$creds/aws-config" 2>/dev/null)" 600 "the stored config is 0600"
+cmp -s "$work/aws-config.txt" "$creds/aws-config" && ok "the stored config is exact" || notok "the stored config is exact"
+cat "$work/out" "$work/err" >"$work/all"
+has 'stored' "it says what it stored" "$work/all"
+hasnt 'example.invalid' "it never prints the start URL" "$work/all"
+hasnt '000000000000' "it never prints an account id" "$work/all"
+
+STUB_CONTAINER= "$holt" aws-config --state >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "aws-config --state exits 0" || notok "aws-config --state exits 0"
+has 'stored=present' "aws-config --state reports it stored"
+has 'mode=600' "aws-config --state reports the mode"
+has 'loaded=no-container' "aws-config --state says no kit is running"
+hasnt 'example.invalid' "aws-config --state never prints the start URL"
+hasnt '000000000000' "aws-config --state never prints an account id"
+hasnt 'bytes' "aws-config --state never prints a length"
+
+chmod 0644 "$creds/aws-config"
+"$holt" aws-config --state >"$work/out" 2>"$work/err"
+has 'mode=644' "aws-config --state reports a file any user can read"
+chmod 0600 "$creds/aws-config"
+
+"$holt" aws-config --state extra >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 2 ]] && ok "aws-config --state refuses further arguments" || notok "aws-config --state refuses further arguments (exit $rc)"
+
+printf '[not a section\n' | "$holt" aws-config >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 2 ]] && ok "a file with no [section] header is refused" || notok "a file with no [section] header is refused (exit $rc)"
+cat "$work/out" "$work/err" >"$work/all"
+has 'not an AWS config' "it says why" "$work/all"
+rm -f "$creds/aws-config"
+
+"$holt" aws-config >"$work/out" 2>"$work/err"
+rc=$?
+is "$rc" 2 "an empty config is refused"
+cat "$work/out" "$work/err" >"$work/all"
+has 'no config on stdin' "it says nothing was written" "$work/all"
+[[ -e $creds/aws-config ]] && notok "nothing was written for the empty value" || ok "nothing was written for the empty value"
+
+"$holt" aws-config <"$work/aws-config.txt" >/dev/null 2>&1
+"$holt" aws-config --remove >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "aws-config --remove exits 0" || notok "aws-config --remove exits 0"
+[[ -e $creds/aws-config ]] && notok "the config is gone" || ok "the config is gone"
+
+"$holt" --help >"$work/out" 2>"$work/err"
+has 'aws-config' "--help names the AWS config verb"
+
+# --- otter-credentials: the kit writes ~/.aws/config at start ------------
+# The script that runs inside the container, against a fixture HOME: this is
+# the only place the file mode and the warning on a missing config are real.
+
+creds_script=$here/../image/otter-credentials
+khome=$work/kit-home
+ksecrets=$work/kit-secrets
+mkdir -p "$khome" "$ksecrets"
+chmod 0700 "$ksecrets"
+printf '%s\n' "$AWS_CONFIG" >"$ksecrets/aws-config"
+chmod 0600 "$ksecrets/aws-config"
+
+HOME=$khome OTTER_SECRETS_DIR=$ksecrets bash "$creds_script" sync >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "sync exits 0 with an AWS config" || notok "sync exits 0 with an AWS config (exit $rc: $(tail -n1 "$work/err"))"
+cat "$work/out" "$work/err" >"$work/all"
+is "$(stat -c %a "$khome/.aws" 2>/dev/null)" 700 "the kit's ~/.aws is 0700"
+is "$(stat -c %a "$khome/.aws/config" 2>/dev/null)" 600 "the kit's ~/.aws/config is 0600"
+cmp -s "$ksecrets/aws-config" "$khome/.aws/config" && ok "the kit's copy is the stored config" || notok "the kit's copy is the stored config"
+hasnt 'example.invalid' "sync never prints the start URL" "$work/all"
+hasnt '000000000000' "sync never prints an account id" "$work/all"
+
+HOME=$khome OTTER_SECRETS_DIR=$ksecrets bash "$creds_script" status >"$work/out" 2>"$work/err"
+cat "$work/out" "$work/err" >"$work/all"
+has 'aws-config' "status names the AWS config" "$work/all"
+has "$khome/.aws/config" "status names where it wrote it" "$work/all"
+hasnt 'example.invalid' "status never prints the start URL" "$work/all"
+hasnt '000000000000' "status never prints an account id" "$work/all"
+
+rm -f "$ksecrets/aws-config"
+HOME=$khome OTTER_SECRETS_DIR=$ksecrets bash "$creds_script" sync >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "a missing AWS config does not fail sync" || notok "a missing AWS config does not fail sync (exit $rc)"
+cat "$work/out" "$work/err" >"$work/all"
+has 'no AWS config' "it warns that there is no config" "$work/all"
+has 'aws sso login' "it says an SSO profile still needs a login" "$work/all"
+[[ -e $khome/.aws/config ]] && notok "the old copy is gone" || ok "the old copy is gone"
+
+printf '[not a section\n' >"$ksecrets/aws-config"
+HOME=$khome OTTER_SECRETS_DIR=$ksecrets bash "$creds_script" sync >"$work/out" 2>"$work/err"
+rc=$?
+[[ $rc == 0 ]] && ok "a malformed AWS config does not fail sync" || notok "a malformed AWS config does not fail sync (exit $rc)"
+cat "$work/out" "$work/err" >"$work/all"
+has 'not an AWS config' "sync says the stored file is not a config" "$work/all"
+[[ -e $khome/.aws/config ]] && notok "nothing was written from it" || ok "nothing was written from it"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

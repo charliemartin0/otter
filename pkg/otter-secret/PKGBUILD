@@ -2,7 +2,7 @@
 
 pkgname=otter-secret
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Otter secret: set, rotate, remove and list the credentials a machine keeps'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
