@@ -181,6 +181,60 @@ expect_eq "server firmware: a client-only GPU family stays off the server" "" \
 expect_eq "server firmware: the server's base list carries no firmware either" "" \
     "$(for fw in uefi bios; do base_packages "$fw"; done | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
 
+# --- firmware follows the hardware, not the role ---------------------------
+# #74 gave every server the Wi-Fi families, a machine with a cable included, and
+# no test could catch it: the list is chosen by role before any hardware is
+# looked at. The decision is has_wireless_hardware, checked against a fake sysfs
+# so the suite does not depend on the machine running it.
+sysfs=$tmp/sysfs
+mkdir -p "$sysfs"/class/net/ens3 "$sysfs"/bus/pci/devices/0000:00:02.0 \
+    "$sysfs"/bus/usb/devices
+printf '0x020000\n' >"$sysfs/bus/pci/devices/0000:00:02.0/class"
+
+OTTER_SYSFS=$sysfs has_wireless_hardware
+expect_rc "firmware: a wired machine has no wireless hardware" 1 $?
+
+# An Intel card whose firmware is missing is exactly the machine this list
+# exists for, and it has no interface: iwlwifi registers one only after the blob
+# loads. The bus is what has to be read.
+mkdir -p "$sysfs/bus/pci/devices/0000:00:14.3"
+printf '0x028000\n' >"$sysfs/bus/pci/devices/0000:00:14.3/class"
+OTTER_SYSFS=$sysfs has_wireless_hardware
+expect_rc "firmware: a wireless controller with no driver is still a radio" 0 $?
+rm -rf "$sysfs/bus/pci/devices/0000:00:14.3"
+
+# A bound radio, and a USB dongle (class e0 subclass 01), are the other two
+# shapes a wireless device takes.
+mkdir -p "$sysfs/class/net/wlan0/wireless" "$sysfs/bus/usb/devices/1-2"
+OTTER_SYSFS=$sysfs has_wireless_hardware
+expect_rc "firmware: a bound wireless interface is a radio" 0 $?
+rm -rf "$sysfs/class/net/wlan0/wireless"
+mkdir -p "$sysfs/class/net/wlan0/phy80211"
+OTTER_SYSFS=$sysfs has_wireless_hardware
+expect_rc "firmware: an 802.11 phy is a radio without a wireless directory" 0 $?
+rm -rf "$sysfs/class/net/wlan0"
+printf 'e0\n' >"$sysfs/bus/usb/devices/1-2/bDeviceClass"
+printf '01\n' >"$sysfs/bus/usb/devices/1-2/bDeviceSubClass"
+OTTER_SYSFS=$sysfs has_wireless_hardware
+expect_rc "firmware: a USB wireless controller is a radio" 0 $?
+printf 'e0\n' >"$sysfs/bus/usb/devices/1-2/bDeviceClass"
+printf '02\n' >"$sysfs/bus/usb/devices/1-2/bDeviceSubClass"
+OTTER_SYSFS=$sysfs has_wireless_hardware
+expect_rc "firmware: a USB Bluetooth controller is not a Wi-Fi radio" 1 $?
+rm -rf "$sysfs/bus/usb/devices/1-2"
+OTTER_SYSFS=$sysfs has_wireless_hardware
+expect_rc "firmware: the wired machine again, with every radio gone" 1 $?
+
+# And the decision has to be the one the install makes: the server path asks
+# the hardware, and its assertion says so in the direction that matters.
+grep -q 'if ! has_wireless_hardware; then' "$here/../lib/firmware.sh"
+expect_rc "firmware: a server with no radio skips the Wi-Fi half" 0 $?
+expect_in "firmware: and says why on the console" "no wireless hardware on this machine" \
+    "$(grep -F 'no wireless hardware on this machine' "$here/../lib/firmware.sh")"
+expect_in "firmware: a radio-less server must not carry the Wi-Fi families" \
+    "firmware that follows the hardware, not the role" \
+    "$(sed -n '/^assert_server_firmware()/,/^}/p' "$here/../lib/firmware.sh")"
+
 # --- the live network gate --------------------------------------------------
 # #135: the gate asked `otter-wifi status --quiet`, which needs a radio and
 # rejected the flag, so every install took the "no link" path and a wired-only
