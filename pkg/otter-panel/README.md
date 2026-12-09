@@ -35,10 +35,14 @@ Enable both halves; the socket starts the handler, the service fills the cache:
 2. **Fan-out.** Every node is asked one question, in parallel, with a per-node
    timeout: `otter-status --json --contract` over `tailscale ssh` as `root` (the
    raft's documented path). The collector's own node is asked locally.
-3. **Projection.** The answer is reduced to the contract's eleven members and
+3. **Projection.** The answer is reduced to the contract's twelve members and
    stored. A node that answers with its whole `--json` (checks, hints, journal
    lines) has those dropped here: nothing a node did not choose to publish
-   reaches the aggregate.
+   reaches the aggregate. `power` — the profile, the AC reading, the battery
+   percent and `otter-power`'s reason — is carried with the rest and never
+   re-derived here; a node whose `otter-status` predates it sends no such key, so
+   its `power` is `null` (unknown), which is not the same as a machine with no
+   battery.
 4. **Cache.** One file per node under `/var/lib/otter/panel/nodes/`, holding the
    last good report, `last_seen` and the current error. The cache is what makes a
    dropped node render as "last seen 4m ago" instead of disappearing.

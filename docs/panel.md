@@ -27,11 +27,19 @@ snapshot file.
 
 **D1 — The contract is the only thing on the wire.** A node is asked one
 question, `otter-status --json --contract`, and the answer is projected down to
-the contract's eleven members before it is stored. A node that answers with its
+the contract's twelve members before it is stored. A node that answers with its
 whole `--json` (journal lines, hints, details) loses those at the collector, so
 the aggregate cannot be coarser than any node chose to be. `tests/run.sh` proves
 it with a canned superset answer carrying a session marker and a repository path
 that must not appear in the view.
+
+**D1a — Power is carried, not re-derived.** `otter-power` owns the profile and
+its reason (#124); the node's contract projects six of its facts and the
+collector passes them through untouched, so the window can draw "performance,
+no battery" for a server without a second copy of the rule. A node running an
+older `otter-status` has no `power` key at all: the view says `null` and the
+window says unknown, because an absent answer and a battery-less machine are
+different states.
 
 **D2 — The tailnet's *state* has one owner, and it is not this program.** The
 header is `otter-tailnet status --json`'s five states, carried as they come

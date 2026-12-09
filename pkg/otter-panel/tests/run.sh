@@ -160,11 +160,23 @@ expect_eq "report: the node's own document is stored as it came" \
     "$(jq -cS . "$here/node-otter-1.json")" \
     "$(jq -cS --arg n otter-1 '.nodes[] | select(.name == $n).report' <<<"$view")"
 expect_eq "report: its members are the contract's" \
-    "generated_at,hostname,kit,os,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
+    "generated_at,hostname,kit,os,power,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
     "$(jq -r --arg n otter-1 '.nodes[] | select(.name == $n).report | keys | join(",")' <<<"$view")"
 # otter-2's canned answer is the whole --json, journal text and all.
 expect_eq "report: a superset is projected down to the contract" null \
     "$(jq --arg n otter-2 '.nodes[] | select(.name == $n) | .report.checks // null' <<<"$view")"
+# The power state is the node's own answer, carried not re-derived, and a server
+# reads no battery: null is a state, not a missing field.
+expect_eq "report: a server's power profile, with no battery to read" "performance null null" \
+    "$(jq -r --arg n otter-1 '.nodes[] | select(.name == $n).report.power | "\(.profile) \(.ac) \(.battery)"' <<<"$view")"
+expect_eq "report: a client on AC carries its battery percent" "balanced true 82" \
+    "$(jq -r --arg n otter-client-b '.nodes[] | select(.name == $n).report.power | "\(.profile) \(.ac) \(.battery)"' <<<"$view")"
+expect_in "report: and otter-power's reason comes through" "the client rule wants balanced" \
+    "$(jq -r --arg n otter-client-b '.nodes[] | select(.name == $n).report.power.reason' <<<"$view")"
+expect_eq "report: a node with an older otter-status is unknown, not battery-less" null \
+    "$(jq --arg n otter-2 '.nodes[] | select(.name == $n) | .report.power // null' <<<"$view")"
+expect_eq "report: and that node is still counted reachable" "online" \
+    "$(jq -r --arg n otter-2 '.nodes[] | select(.name == $n) | if .error == null then "online" else "error" end' <<<"$view")"
 expect_missing "report: and no message text reaches the aggregate" "SESS-TEXT" "$view"
 expect_missing "report: and no repository path" "/home/" "$view"
 
@@ -194,7 +206,7 @@ expect_eq "unreachable: reachable is false" false \
 expect_in "unreachable: and the reason is the transport's line" "Connection refused" \
     "$(jq -r --arg n raft-client '.nodes[] | select(.name == $n).error' <<<"$view")"
 expect_eq "unreachable: the last good report is kept" \
-    "$(jq -cS . "$here/node-raft-client.json")" \
+    "$(jq -cS '. + {power: null}' <<<"$(cat -- "$here/node-raft-client.json")")" \
     "$(jq -cS --arg n raft-client '.nodes[] | select(.name == $n).report' <<<"$view")"
 expect_eq "unreachable: last_seen is not moved by a failure" "$last_seen_before" \
     "$(jq -r --arg n raft-client '.nodes[] | select(.name == $n).last_seen' <<<"$view")"
@@ -222,7 +234,7 @@ expect_eq "timeout: and the other nodes are unaffected" "true" \
 expect_eq "timeout: two slow nodes are asked in parallel" true \
     "$([[ $elapsed -lt 4 ]] && echo true || echo "false ($elapsed s)")"
 expect_eq "timeout: a slow node keeps its last good report" \
-    "$(jq -cS . "$here/node-otter-2.json" | jq -cS 'del(.version, .exit, .healthy, .checks, .server)')" \
+    "$(jq -cS 'del(.version, .exit, .healthy, .checks, .server) | . + {power: null}' <<<"$(cat -- "$here/node-otter-2.json")")" \
     "$(jq -cS --arg n otter-2 '.nodes[] | select(.name == $n).report' <<<"$view")"
 rm -f -- "$FAKE_DIR/otter-2.sleep" "$FAKE_DIR/otter-client-b.sleep"
 

@@ -199,9 +199,11 @@ panel_fetch() {
 # A node's report, projected down to the contract. A node that sends its whole
 # `--json` (checks, hints, journal lines) as the panel's business is not the
 # panel's business: only the contract's members are kept, so nothing the node
-# did not choose to publish can reach the aggregate.
+# did not choose to publish can reach the aggregate. A node that runs an older
+# `otter-status` has no `power` key and jq makes it null, which the window
+# renders as unknown rather than as a machine with no battery.
 panel_project() {
-    jq -c '{schema, role, hostname, os, tailscale, kit, sessions, storage,
+    jq -c '{schema, role, hostname, os, tailscale, kit, power, sessions, storage,
             uptime_seconds, generated_at, unavailable}' 2>/dev/null
 }
 
