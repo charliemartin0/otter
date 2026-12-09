@@ -18,11 +18,13 @@ the boot chain (`systemd-boot` on UEFI, `grub` on a legacy BIOS) and the ESP
 candidates. The install itself is that program with flags:
 
 ```
-otter-installer --auto --disk <dev> --role <role> --hostname <host> \
-                --no-reboot --progress-fd 3
+otter-installer --auto --disk <disk> --role <role> --hostname <name> \
+                --no-reboot --progress-fd 3 --keep-esp --encrypt
 ```
 
-`--progress-fd 3` is how the phase list is the installer's own phase machine
+`--keep-esp` and `--encrypt` are the disk's takeover and the root's encryption,
+both read from the document; the passphrase is not in this line at all (see
+below). `--progress-fd 3` is how the phase list is the installer's own phase machine
 rather than a parse of prose, and `--no-reboot` keeps the finish screen in the
 window instead of on a console nobody is looking at.
 
