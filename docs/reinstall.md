@@ -56,6 +56,18 @@ bootloader) and ends on a screen that says what the machine does next.
   --auto              install without a console, taking the same defaults on
                       the same code path (the first disk, role server, host
                       name otter). Combine with --disk/--role/--hostname.
+  --describe [--json] print this machine as one JSON document - disks, their
+                      partitions, the firmware mode and the loader it installs,
+                      every refusal the installer would make, the ESP candidates
+                      and the otter roots on the machine - and exit. It reads,
+                      never writes, and needs no console: a graphical front end
+                      renders this instead of asking. --json is accepted beside
+                      it as part of the family's habit (otter-status --json); the
+                      document is JSON either way.
+  --progress-fd N     write one JSON line per phase start, finish and failure
+                      to file descriptor N, so a front end can follow an
+                      install it started. Without it the console output is
+                      exactly what it was.
   --resume            continue an interrupted install found on a disk instead
                       of wiping it. Re-running the ISO against the same disk
                       does this by itself; a finished install is reported, not
@@ -144,15 +156,15 @@ Measured on this machine when this page was written:
 
 | what | where | size | why it is not on the other side |
 | --- | --- | --- | --- |
-| `Projects/otter` | `/home/otter/Projects/otter` | 47M | the main checkout: unpushed branches and stashes live only here |
-| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 2.1G | one worktree per crew thread: uncommitted work is not in any remote |
-| `.capy/drive` | `/home/otter/.capy/drive` | 104M | the crew drive: every report, plan and handoff the crew has written |
-| `.ssh` | `/home/otter/.ssh` | 24K | this machine keys; a key that is not backed up is a key to revoke |
+| `Projects/otter` | `/home/otter/Projects/otter` | 53M | the main checkout: unpushed branches and stashes live only here |
+| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 6.6G | one worktree per crew thread: uncommitted work is not in any remote |
+| `.capy/drive` | `/home/otter/.capy/drive` | 107M | the crew drive: every report, plan and handoff the crew has written |
+| `.ssh` | `/home/otter/.ssh` | 28K | this machine keys; a key that is not backed up is a key to revoke |
 | `.config/gh` | `/home/otter/.config/gh` | 12K | gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token |
-| `.config/Capy` | `/home/otter/.config/Capy` | 68M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
+| `.config/Capy` | `/home/otter/.config/Capy` | 84M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
 | `.config/chromium` | `/home/otter/.config/chromium` | 169M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `.config/mozilla` | `/home/otter/.config/mozilla` | 81M | browser profile: bookmarks, sessions, passwords if you let it save them |
-| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 380M | browser profile: bookmarks, sessions, passwords if you let it save them |
+| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 704M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `lvp.png` | `/home/otter/lvp.png` | 108K | a file in the home directory: nothing regenerates it |
 | `otter-target.png` | `/home/otter/otter-target.png` | 112K | a file in the home directory: nothing regenerates it |
 | `settings.stripped` | `/home/otter/settings.stripped` | 45M | a file in the home directory: nothing regenerates it |
