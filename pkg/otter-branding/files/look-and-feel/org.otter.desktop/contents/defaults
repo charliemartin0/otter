@@ -35,3 +35,11 @@ ButtonsOnRight=IAX
 
 [ksplashrc][KSplash]
 Theme=org.otter.desktop
+
+# PopupPosition is the KConfigXT enum index from notificationmanager/settings.h
+# (Plasma 6.8.4): CloseToWidget=0, TopLeft=1, TopCenter=2, TopRight=3.
+# The generated settings class reads an int; the choice name "TopRight" does not.
+# Critical notifications already stay until dismissed: the daemon forces timeout 0.
+[plasmanotifyrc][Notifications]
+PopupPosition=3
+PopupTimeout=5000

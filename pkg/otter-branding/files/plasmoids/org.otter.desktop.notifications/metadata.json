@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Id": "org.otter.desktop.notifications",
+        "Name": "Otter notification style",
+        "Description": "Restyles Plasma notification popups. Draws nothing of its own.",
+        "Category": "System Information",
+        "EnabledByDefault": true,
+        "License": "CC0-1.0",
+        "Version": "0.1.0",
+        "Website": "https://github.com/charliemartin0/otter"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

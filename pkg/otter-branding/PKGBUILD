@@ -2,7 +2,7 @@
 
 pkgname=otter-branding
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Otter desktop identity: graphite palette, copper accent, rotating public-domain art'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -106,6 +106,13 @@ package() {
     rm -f "$startdir/.version"
     install -Dm0644 "$_pkgroot/xdg/autostart/otter-branding.desktop" \
         "$pkgdir/etc/xdg/autostart/otter-branding.desktop"
+
+    # Notification popup look. The QML lives in the global theme; this passive
+    # applet is only how plasmashell loads it. It draws nothing.
+    install -d -m0755 "$pkgdir/usr/share/plasma/plasmoids/org.otter.desktop.notifications"
+    cp -a "$_pkgroot/plasmoids/org.otter.desktop.notifications/." \
+        "$pkgdir/usr/share/plasma/plasmoids/org.otter.desktop.notifications/"
+    chmod -R a+rX "$pkgdir/usr/share/plasma/plasmoids/org.otter.desktop.notifications"
 
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-branding/README.md"
 

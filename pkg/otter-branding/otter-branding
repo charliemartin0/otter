@@ -59,7 +59,65 @@ in_plasma_session() {
 # installed, so the theme is also a normal Global Theme in System Settings.
 apply_keys() {
     local cfg=$1 group=$2 key=$3 value=$4
-    kwriteconfig6 --file "$cfg" --group "$group" --key "$key" "$value"
+    # --notify is what a running shell watches. Without it the file changes and
+    # the session keeps the value it read at startup.
+    kwriteconfig6 --notify --file "$cfg" --group "$group" --key "$key" "$value"
+}
+
+# Position and timeout are config. Written even when the theme stamp already
+# exists, and only when the key is absent, so a later package does not move a
+# popup the person has placed themselves.
+ensure_notification_config() {
+    command -v kwriteconfig6 >/dev/null || return 0
+    command -v kreadconfig6 >/dev/null || return 0
+    local pos timeout
+    pos=$(kreadconfig6 --file plasmanotifyrc --group Notifications --key PopupPosition || true)
+    if [[ -z $pos ]]; then
+        apply_keys plasmanotifyrc Notifications PopupPosition 3
+        say "notification popup position: top-right"
+    fi
+    timeout=$(kreadconfig6 --file plasmanotifyrc --group Notifications --key PopupTimeout || true)
+    if [[ -z $timeout ]]; then
+        apply_keys plasmanotifyrc Notifications PopupTimeout 5000
+        say "notification popup timeout: 5s"
+    fi
+}
+
+# The popup look cannot be a file override on Plasma 6.8: the QML is compiled
+# into the applet and that qrc wins. A passive applet loads the component that
+# restyles the live popups. It is not a panel item; a missing one is added to
+# the desktop, off the wallpaper. A package upgrade runs this even when the
+# theme stamp says the rest was already applied.
+ensure_notification_style() {
+    in_plasma_session || return 0
+    command -v busctl >/dev/null || return 0
+    local result
+    result=$(busctl --user call org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell \
+        evaluateScript s '
+var id = "org.otter.desktop.notifications";
+function present(containment) {
+    if (!containment || !containment.widgets) return false;
+    var widgets = containment.widgets();
+    for (var i = 0; i < widgets.length; i++) {
+        if (widgets[i].type === id) return true;
+    }
+    return false;
+}
+var found = false;
+var panelsList = panels();
+for (var p = 0; p < panelsList.length && !found; p++) found = present(panelsList[p]);
+var desks = desktopsForActivity(currentActivity());
+for (var d = 0; d < desks.length && !found; d++) found = present(desks[d]);
+if (!found && desks.length) {
+    var w = desks[0].addWidget(id);
+    if (w && w.geometry) {
+        w.geometry = {x: -8, y: -8, width: 1, height: 1};
+    }
+    found = !!w;
+}
+found ? "present" : "missing";
+') || true
+    say "notification style: ${result:-unavailable}"
 }
 
 # [file][Group] sections in the look-and-feel defaults, one key per line.
@@ -122,6 +180,12 @@ cmd_apply() {
     done
 
     also_installed || die "the $look_and_feel theme is not installed (reinstall otter-branding)"
+
+    # Notification position is independent of the theme stamp: a package upgrade
+    # must not need --force, and --force must not be the only way a new user
+    # gets the popup, because --force rebuilds the panel.
+    ensure_notification_config
+    ensure_notification_style
 
     local applied
     if (( ! force )) && applied=$(stamped_version); then
