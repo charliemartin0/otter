@@ -15,7 +15,7 @@ socket every two seconds.
 | --- | --- |
 | header | the tailnet's five states and their reason (`not on a tailnet`, `logged out`, `key expired`…), the node counts, `last known view` when the collector's inventory is its cache, the fleet's session count labelled `capy-api`, and the `read-only` badge |
 | node list | name, role, a status dot plus `offline`/`stale`, tailnet IP, kit version, per-node sessions |
-| detail | the selected node's contract: hostname, os and build, tailnet state, kit version and image with its systemd service states, storage, uptime, last seen and age; an `Unreachable` banner with the transport's sentence; and `Not reported by this node, with its reasons` for every field it could not produce |
+| detail | the selected node's contract: hostname, os and build, tailnet state, power (`balanced - on AC, 82% - on AC: the client rule wants balanced`, or `performance - no battery` on a server, carried from `otter-power` and never re-derived here), kit version and image with its systemd service states, storage, uptime, last seen and age; an `Unreachable` banner with the transport's sentence; and `Not reported by this node, with its reasons` for every field it could not produce |
 | footer | the collector's version, host and interval, the socket, and the decision in words: `read-only: this window cannot change a node` |
 
 Two failure states are part of the design, not fallbacks:
@@ -60,19 +60,27 @@ Built and rendered on `otter-client` (CachyOS, no display server, no GPU flags)
 against the pinned Rune revision:
 
     cargo build -p otter-panel-gui
-    cargo test  -p otter-panel-gui     # 6 passed
+    cargo test  -p otter-panel-gui     # 7 passed
     OTTER_PANEL_SOCKET=<fixture socket> otter-panel-gui --snap panel.png
+    # --scene stale  selects the first unreachable node   (stale.png)
+    # --scene client selects the first client, which has a battery (client-power.png)
 
 The four fixtures are **collector output**, produced by running the real
 collector against a canned netmap, a fake transport and a fake Capy page — not
 hand-written JSON, so the window is tested against the shape it will actually
-receive. Renders: `renders/AGEN-58/pool.png`, `stale.png`, `no-tailnet.png`,
-`unconfigured.png`, `collector-down.png`.
+receive. Renders: `renders/AGEN-58/pool.png`, `stale.png`, `client-power.png`,
+`no-tailnet.png`, `unconfigured.png`, `collector-down.png`.
+
+Power has three states in the pane and all three are rendered and asserted: a
+server's `performance - no battery` (null AC and battery are a state, not a gap),
+a client's `balanced - on AC, 82%`, and a node whose `otter-status` predates the
+block reading `not reported - this node runs an otter-status without the power
+block` — unknown, which is not the same as battery-less.
 
 The unit tests cover the parsing and the honest-rendering rules: a full view, an
 unreachable node keeping its report/error/age, a machine off the tailnet with a
 cached list, no API key as `not configured` with no zero, the formatters, and a
-node with no sessions reading `not reported`.
+node with no sessions reading `not reported`, and the three power states.
 
 **Not proven**: a live two-node tailnet, and the real Capy API (this machine has
 no key). The window has only ever read the collector's own output through a

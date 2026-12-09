@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-09T07:25:03Z",
+  "generated_at": "2026-12-09T07:45:06Z",
   "collector": {
     "hostname": "otter-client",
     "version": "0.1.0",
@@ -39,8 +39,8 @@
       "self": true,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:25:03Z",
-      "last_seen": "2026-12-09T07:25:03Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:06Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -66,6 +66,14 @@
             "holt": "active"
           }
         },
+        "power": {
+          "driver": "power-profiles-daemon",
+          "profile": "performance",
+          "wanted": "performance",
+          "ac": null,
+          "battery": null,
+          "reason": "server: the rule wants performance on AC or battery"
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 41,
@@ -87,8 +95,8 @@
       "self": false,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:25:03Z",
-      "last_seen": "2026-12-09T07:25:03Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:06Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -114,6 +122,14 @@
             "holt": "active"
           }
         },
+        "power": {
+          "driver": "power-profiles-daemon",
+          "profile": "performance",
+          "wanted": "performance",
+          "ac": null,
+          "battery": null,
+          "reason": "server: the rule wants performance on AC or battery"
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 12,
@@ -135,8 +151,8 @@
       "self": false,
       "online": false,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:25:03Z",
-      "last_seen": "2026-12-09T07:25:03Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:06Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -160,6 +176,14 @@
           "version": null,
           "services": {}
         },
+        "power": {
+          "driver": "power-profiles-daemon",
+          "profile": "balanced",
+          "wanted": "balanced",
+          "ac": true,
+          "battery": 82,
+          "reason": "on AC: the client rule wants balanced"
+        },
         "sessions": null,
         "storage": null,
         "uptime_seconds": null,
@@ -180,8 +204,8 @@
       "self": false,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:25:03Z",
-      "last_seen": "2026-12-09T07:25:03Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:06Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -205,6 +229,7 @@
           "version": null,
           "services": {}
         },
+        "power": null,
         "sessions": null,
         "storage": {
           "root_used_pct": 63,

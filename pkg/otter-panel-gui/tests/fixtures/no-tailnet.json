@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-08T23:39:18Z",
+  "generated_at": "2026-12-09T07:45:06Z",
   "collector": {
     "hostname": "otter-client",
     "version": "0.1.0",
@@ -16,6 +16,24 @@
     "tailnet": null,
     "dns_name": "otter-1.tailnet-abc.ts.net"
   },
+  "sessions": {
+    "configured": true,
+    "source": "capy-api",
+    "scope": "fleet",
+    "project": "proj_01M9DEMO",
+    "as_of": "2026-12-09T07:45:06Z",
+    "stale": false,
+    "error": null,
+    "threads": 5,
+    "working": 1,
+    "waiting": 1,
+    "idle": 2,
+    "failed": 1,
+    "approvals_waiting": 1,
+    "needs_you": 2,
+    "truncated": false,
+    "age_seconds": 0
+  },
   "unavailable": {
     "inventory": "tailscale status --json gave no document: this machine is probably not on a tailnet"
   },
@@ -24,7 +42,8 @@
     "online": 3,
     "reachable": 3,
     "stale": 1,
-    "sessions_known": 0
+    "sessions_known": 0,
+    "sessions_total": 5
   },
   "nodes": [
     {
@@ -35,8 +54,8 @@
       "self": true,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-08T23:38:58Z",
-      "last_seen": "2026-12-08T23:38:58Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:06Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -62,6 +81,14 @@
             "holt": "active"
           }
         },
+        "power": {
+          "driver": "power-profiles-daemon",
+          "profile": "performance",
+          "wanted": "performance",
+          "ac": null,
+          "battery": null,
+          "reason": "server: the rule wants performance on AC or battery"
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 41,
@@ -73,7 +100,7 @@
           "sessions": "sessions are Capy cloud state; this machine keeps no local session record"
         }
       },
-      "age_seconds": 20
+      "age_seconds": 0
     },
     {
       "key": "otter-2",
@@ -83,8 +110,8 @@
       "self": false,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-08T23:38:58Z",
-      "last_seen": "2026-12-08T23:38:58Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:06Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -110,6 +137,14 @@
             "holt": "active"
           }
         },
+        "power": {
+          "driver": "power-profiles-daemon",
+          "profile": "performance",
+          "wanted": "performance",
+          "ac": null,
+          "battery": null,
+          "reason": "server: the rule wants performance on AC or battery"
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 12,
@@ -121,7 +156,7 @@
           "sessions": "sessions are Capy cloud state; this machine keeps no local session record"
         }
       },
-      "age_seconds": 20
+      "age_seconds": 0
     },
     {
       "key": "otter-client-b",
@@ -131,8 +166,8 @@
       "self": false,
       "online": false,
       "reachable": true,
-      "fetched_at": "2026-12-08T23:38:58Z",
-      "last_seen": "2026-12-08T23:38:58Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:06Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -156,6 +191,14 @@
           "version": null,
           "services": {}
         },
+        "power": {
+          "driver": "power-profiles-daemon",
+          "profile": "balanced",
+          "wanted": "balanced",
+          "ac": true,
+          "battery": 82,
+          "reason": "on AC: the client rule wants balanced"
+        },
         "sessions": null,
         "storage": null,
         "uptime_seconds": null,
@@ -166,7 +209,7 @@
           "uptime_seconds": "/proc/uptime is not readable"
         }
       },
-      "age_seconds": 20
+      "age_seconds": 0
     },
     {
       "key": "raft-client",
@@ -176,8 +219,8 @@
       "self": false,
       "online": true,
       "reachable": false,
-      "fetched_at": "2026-12-08T23:38:58Z",
-      "last_seen": "2026-12-08T23:38:56Z",
+      "fetched_at": "2026-12-09T07:45:06Z",
+      "last_seen": "2026-12-09T07:45:05Z",
       "error": "ssh: connect to host raft-client.tailnet-abc.ts.net port 22: Connection timed out",
       "report": {
         "schema": 1,
@@ -201,6 +244,7 @@
           "version": null,
           "services": {}
         },
+        "power": null,
         "sessions": null,
         "storage": {
           "root_used_pct": 63,
@@ -213,7 +257,7 @@
           "tailscale": "otter-tailnet is not installed: this machine cannot report its tailnet state"
         }
       },
-      "age_seconds": 22
+      "age_seconds": 1
     }
   ]
 }

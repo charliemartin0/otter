@@ -173,6 +173,8 @@ struct Report {
     #[serde(default)]
     kit: Kit,
     #[serde(default)]
+    power: Option<Power>,
+    #[serde(default)]
     sessions: Option<Sessions>,
     #[serde(default)]
     storage: Option<Storage>,
@@ -200,6 +202,26 @@ struct Kit {
     version: Option<String>,
     #[serde(default)]
     services: std::collections::BTreeMap<String, String>,
+}
+
+/// `otter-power status --json`'s answer, projected by `otter-status` (#124):
+/// the profile and the reason are otter-power's, and this window only shows
+/// them. `ac` and `battery` are null on a machine that reads no power supply -
+/// a server - which is a state to draw, not a gap to fill in.
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Power {
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    wanted: Option<String>,
+    #[serde(default)]
+    ac: Option<bool>,
+    #[serde(default)]
+    battery: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -398,6 +420,35 @@ fn sessions_text(sessions: &Sessions) -> String {
 }
 
 // --- the view -------------------------------------------------------------
+
+/// One line for the detail pane. A server has a profile and no battery, so it
+/// reads "performance - no battery"; a machine whose otter-status predates the
+/// block says so instead of pretending to have no battery.
+fn power_text(power: &Option<Power>, report: &Report) -> String {
+    let Some(p) = power else {
+        return format!(
+            "not reported - {}",
+            report
+                .unavailable
+                .get("power")
+                .cloned()
+                .unwrap_or_else(|| "this node runs an otter-status without the power block".into())
+        );
+    };
+    let profile = p.profile.clone().unwrap_or_else(|| "no profile".into());
+    let supply = match (p.ac, p.battery) {
+        (Some(true), Some(pct)) => format!("on AC, {pct}%"),
+        (Some(false), Some(pct)) => format!("on battery, {pct}%"),
+        (None, Some(pct)) => format!("{pct}%"),
+        (Some(true), None) => "on AC".into(),
+        (Some(false), None) => "on battery".into(),
+        (None, None) => "no battery".into(),
+    };
+    match &p.reason {
+        Some(reason) => format!("{profile} - {supply} - {reason}"),
+        None => format!("{profile} - {supply}"),
+    }
+}
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
@@ -709,6 +760,7 @@ fn detail_pane(node: &Node, dark: bool, t: tok::Theme) -> El {
             .unwrap_or_else(|| "not reported".into()),
     };
     pane = pane.child(kv("tailnet", tailnet, t));
+    pane = pane.child(kv("power", power_text(&report.power, report), t));
 
     pane = pane.child(rune::hairline(t.separator));
     if report.kit.present {
@@ -839,13 +891,30 @@ fn main() {
     let spec = AppSpec::<State> {
         // `--scene stale` selects the first node the collector could not reach,
         // so a headless render shows what a person would click to see.
-        scenes: &[("stale", |s: &mut State| {
-            s.selected = s
-                .view
-                .as_ref()
-                .and_then(|v| v.nodes.iter().find(|n| !n.reachable))
-                .map(|n| n.key.clone());
-        })],
+        scenes: &[
+            // `--scene stale` selects the first node the collector could not
+            // reach, so a headless render shows what a person would click to see.
+            ("stale", |s: &mut State| {
+                s.selected = s
+                    .view
+                    .as_ref()
+                    .and_then(|v| v.nodes.iter().find(|n| !n.reachable))
+                    .map(|n| n.key.clone());
+            }),
+            // `--scene client` selects the first client, which is the machine
+            // that has a battery to show (a server reads none).
+            ("client", |s: &mut State| {
+                s.selected = s
+                    .view
+                    .as_ref()
+                    .and_then(|v| {
+                        v.nodes.iter().find(|n| {
+                            n.report.as_ref().map(|r| r.role == "client").unwrap_or(false)
+                        })
+                    })
+                    .map(|n| n.key.clone());
+            }),
+        ],
         ..AppSpec::new("Otter panel", (1100.0, 680.0), || unreachable!(), view)
     };
     let app = App::new(spec);
@@ -884,6 +953,28 @@ mod tests {
             .as_ref()
             .map(|r| r.sessions.is_none())
             .unwrap_or(true)));
+    }
+
+    #[test]
+    fn a_server_reads_as_a_profile_with_no_battery_and_an_old_node_as_unknown() {
+        let v = view_of(include_str!("../tests/fixtures/pool.json"));
+        let server = v.nodes.iter().find(|n| n.name == "otter-1").unwrap();
+        let report = server.report.as_ref().expect("the fixture has a report");
+        assert_eq!(
+            power_text(&report.power, report),
+            "performance - no battery - server: the rule wants performance on AC or battery"
+        );
+        let client = v.nodes.iter().find(|n| n.name == "otter-client-b").unwrap();
+        let report = client.report.as_ref().expect("the fixture has a report");
+        assert_eq!(
+            power_text(&report.power, report),
+            "balanced - on AC, 82% - on AC: the client rule wants balanced"
+        );
+        // raft-client's otter-status predates the block: unknown, not battery-less.
+        let old = v.nodes.iter().find(|n| n.name == "raft-client").unwrap();
+        let report = old.report.as_ref().expect("the fixture has a report");
+        assert!(report.power.is_none());
+        assert!(power_text(&report.power, report).starts_with("not reported - "));
     }
 
     #[test]
