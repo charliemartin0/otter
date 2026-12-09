@@ -168,7 +168,7 @@ esac
 STUB
     stub "$stubs" lsblk <<'STUB'
 case $* in
-    *"NAME,LABEL,FSTYPE,PARTUUID"*)
+    *"LABEL"*"PARTUUID"*)
         printf 'NAME="nvme0n1p1" LABEL="OTTER-ESP" FSTYPE="vfat" PARTUUID="11111111-2222-3333-4444-555555555555"\n'
         printf 'NAME="nvme0n1p2" LABEL="" FSTYPE="crypto_LUKS" PARTUUID="22222222-3333-4444-5555-666666666666"\n'
         printf 'NAME="nvme0n1p3" LABEL="OTTERISO" FSTYPE="vfat" PARTUUID="33333333-4444-5555-6666-777777777777"\n'
@@ -207,9 +207,16 @@ STUB
     # otter-power's schema 1 object (#124/AGEN-59). A server has no battery
     # object at all, which is its "no battery logic" promise.
     stub "$stubs" otter-power <<'STUB'
-printf '{"schema":1,"role":"%s","driver":"%s","installed":true,"profile":"%s","wanted":"%s","dbus_profile":"%s","available":["balanced","power-saver","performance"],"auto":true,"manual":null,"reason":"%s","power_supply":%s}\n' \
+# otter-power's schema 1 object (#124/AGEN-59). `wanted` is what the rule asks
+# for, `manual` a deliberate choice, `auto` whether the AC rule is on at all.
+wanted=${POWER_WANTED-${POWER_PROFILE:-balanced}}
+[[ $wanted == null ]] && wanted_json=null || wanted_json="\"$wanted\""
+manual=${POWER_MANUAL:-null}
+[[ $manual == null ]] && manual_json=null || manual_json="\"$manual\""
+printf '{"schema":1,"role":"%s","driver":"%s","installed":true,"profile":"%s","wanted":%s,"dbus_profile":"%s","available":["balanced","power-saver","performance"],"auto":%s,"manual":%s,"reason":"%s","power_supply":%s}\n' \
     "${POWER_ROLE:-client}" "${POWER_DRIVER:-power-profiles-daemon}" "${POWER_PROFILE:-balanced}" \
-    "${POWER_WANTED:-${POWER_PROFILE:-balanced}}" "${POWER_DBUS:-${POWER_PROFILE:-balanced}}" \
+    "$wanted_json" "${POWER_DBUS:-${POWER_PROFILE:-balanced}}" \
+    "${POWER_AUTO:-true}" "$manual_json" \
     "${POWER_REASON:-the rule is in force}" "${POWER_SUPPLY:-{\"ac\":true,\"battery\":false}}"
 exit "${POWER_RC:-0}"
 STUB
@@ -227,7 +234,7 @@ expect_rc "client: a machine that meets every claim exits 0" 0 "$rc"
 expect_in "client: the role line names the package" "PASS role        client on otter-client, otter-client 0.1.0-5" "$out"
 expect_in "client: the release files agree" "PASS identity" "$out"
 expect_in "client: a LUKS2 root is PASS" "PASS encryption  root is LUKS2 on /dev/nvme0n1p2" "$out"
-expect_in "client: the entry's kernel and initramfs are on the ESP" "PASS esp" "$out"
+expect_in "client: one entry, its files on the ESP, no stale loader, the ISO bootable" "PASS bootchain" "$out"
 expect_in "client: one keyboard layout in all three places" "PASS keymap" "$out"
 expect_in "client: the locale is generated" "PASS locale" "$out"
 expect_in "client: a client has no serial console" "PASS serial" "$out"
@@ -236,8 +243,7 @@ expect_in "client: pairing is the server's, so SKIP" "SKIP pairing" "$out"
 expect_in "client: the kit is the server's, so SKIP" "SKIP kit" "$out"
 expect_in "client: every default item is installed" "PASS apps" "$out"
 expect_in "client: the power profile matches the role" "PASS power" "$out"
-expect_in "client: the disk carries its own installer" "PASS iso" "$out"
-expect_in "client: the summary counts all of them" "11 passed, 0 failed, 2 skipped" "$out"
+expect_in "client: the summary counts all of them" "10 passed, 0 failed, 2 skipped" "$out"
 
 # --- the machine as it is today: the truth is not all green ----------------
 #
@@ -267,7 +273,7 @@ esac
 STUB
 stub "$stubs" lsblk <<'STUB'
 case $* in
-    *"NAME,LABEL,FSTYPE,PARTUUID"*)
+    *"LABEL"*"PARTUUID"*)
         printf 'NAME="nvme0n1p3" LABEL="OTTERISO" FSTYPE="vfat" PARTUUID="33333333-4444-5555-6666-777777777777"\n'
         ;;
     *"/dev/nvme0n1p4"*) printf 'NAME="nvme0n1p4" TYPE="part" FSTYPE="ext4" LABEL="otter-root" PKNAME="nvme0n1"\n' ;;
@@ -281,6 +287,10 @@ printf 'usr/lib/modules/7.3.7-2-cachyos/vmlinuz\n'
 STUB
 dotfile=$root/boot/loader/entries/otter-d1fb1f0d.conf
 mv "$root/boot/loader/entries/otter.conf" "$dotfile"
+# Today's ESP still carries the hand-built rescue kernel and Limine.
+one_file "$root" /boot/limine.conf <<<'/Omarchy'
+one_file "$root" /boot/EFI/otter-prep/shrink.sh <<<'#!/bin/bash'
+one_file "$root" /boot/EFI/limine/limine_x64.efi <<<'efi'
 out=$(verify "$root" "$stubs")
 rc=$?
 expect_rc "today: a machine that misses five claims exits 1" 1 "$rc"
@@ -290,8 +300,8 @@ expect_in "today: an unencrypted client root FAILs" "root /dev/nvme0n1p4 is not 
 expect_in "today: the desktop keyboard is unset" "the desktop layout is unset" "$out"
 expect_in "today: the client's serial console FAILs" "still carries console=ttyS0" "$out"
 expect_in "today: no tailnet FAILs" "this node is not on a tailnet" "$out"
-expect_not_in "today: the ESP entry is still resolved" "FAIL esp" "$out"
-expect_in "today: the failures are summarised" "6 passed, 5 failed, 2 skipped" "$out"
+expect_in "today: the leftover Limine is named" "the ESP still carries" "$out"
+expect_in "today: the failures are summarised" "4 passed, 6 failed, 2 skipped" "$out"
 
 # --- a LUKS1 root is not this milestone's encryption -----------------------
 root=$tmp/luks1
@@ -331,11 +341,33 @@ expect_in "power: and names it" "driven by 'tlp'" "$out"
 
 out=$(POWER_RC=1 POWER_REASON="the rule has not been applied yet" verify "$root" "$stubs" --check power)
 expect_rc "power: a degraded command whose fields agree is a PASS" 0 $?
-expect_in "power: carrying otter-power's own reason" "reports degraded until the rule settles: the rule has not been applied yet" "$out"
+expect_in "power: carrying otter-power's own reason" "reports degraded until it settles: the rule has not been applied yet" "$out"
 
 out=$(POWER_PROFILE=null POWER_WANTED=balanced verify "$root" "$stubs" --check power)
 expect_rc "power: no active profile exits 1" 1 $?
 expect_in "power: and names the missing piece" "powerprofilesctl cannot see it" "$out"
+
+# A chosen profile is not a broken one: a manual override and a rule turned off
+# on purpose both pass, and each says which it was.
+out=$(POWER_PROFILE=performance POWER_WANTED=performance POWER_MANUAL=performance POWER_AUTO=false verify "$root" "$stubs" --check power)
+expect_rc "power: a manual override passes" 0 $?
+expect_in "power: and is named as a choice" "set by hand (otter-power set)" "$out"
+
+out=$(POWER_AUTO=false POWER_WANTED=null verify "$root" "$stubs" --check power)
+expect_rc "power: the rule turned off on purpose passes" 0 $?
+expect_in "power: and says so" "the AC rule is off on purpose" "$out"
+
+out=$(POWER_AUTO=true POWER_WANTED=null verify "$root" "$stubs" --check power)
+expect_rc "power: a rule that wants nothing explains nothing, so it fails" 1 $?
+expect_in "power: and names the gap" "neither a role default nor a choice explains the profile" "$out"
+
+out=$(POWER_PROFILE=performance POWER_WANTED=balanced verify "$root" "$stubs" --check power)
+expect_rc "power: a rule that has not taken exits 1" 1 $?
+expect_in "power: and names both sides" "the rule asks for 'balanced' and the daemon shows 'performance'" "$out"
+
+out=$(POWER_ROLE=server POWER_PROFILE=power-saver POWER_WANTED=power-saver POWER_MANUAL=power-saver POWER_AUTO=false POWER_SUPPLY=null verify "$root" "$stubs" --check power)
+expect_rc "server: a manual override on a server passes" 0 $?
+expect_in "server: and is named" "set by hand" "$out"
 
 # --- a server is graded on its own claims --------------------------------
 #
@@ -388,7 +420,7 @@ expect_in "server: the server's default profile is performance" "PASS power" "$o
 # A client's default profile on a server is a FAIL: one role, one default.
 out=$(POWER_ROLE=server POWER_PROFILE=balanced POWER_WANTED=balanced POWER_SUPPLY=null verify "$root" "$stubs" --check power)
 expect_rc "server: a client profile rule on a server exits 1" 1 $?
-expect_in "server: and names the default it expects" "this role's default is performance" "$out"
+expect_in "server: and names the default it expects" "this server's default is performance" "$out"
 
 out=$(POWER_ROLE=server POWER_PROFILE=performance POWER_SUPPLY='{"battery":true}' verify "$root" "$stubs" --check power)
 expect_rc "server: a battery on a server exits 1" 1 $?
@@ -407,9 +439,9 @@ expect_in "server: and names the service state" "holt.service is failed, not act
 
 # --- the way in is one command, and its interface is stable ---------------
 out=$(bash "$prog" --list 2>&1)
-expect_in "interface: --list names every check" "iso" "$out"
+expect_in "interface: --list names every check" "bootchain" "$out"
 expect_eq "interface: --list is the check order" \
-    "role identity encryption esp keymap locale serial tailnet pairing kit apps power iso" \
+    "role identity encryption bootchain keymap locale serial tailnet pairing kit apps power" \
     "$(printf '%s ' $out | sed 's/ $//')"
 out=$(verify "$tmp/client" "$tmp/client-stubs" --check nope)
 expect_rc "interface: an unknown check is a usage error" 2 $?

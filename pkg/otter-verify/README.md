@@ -21,7 +21,7 @@ a check that failed.
 | `role` | `/etc/otter/host.conf` names one role, and that role's own package is installed |
 | `identity` | `/etc/os-release` is Otter, not the live medium, and agrees with `/usr/lib/otter/version` |
 | `encryption` | a client's root is a LUKS2 container; a server's is deliberately not (SKIP) |
-| `esp` | the boot entry names a kernel and an initramfs, and both are on the ESP |
+| `bootchain` | exactly one Otter entry under `loader/entries` whose kernel and initramfs are on the ESP, no `EFI/limine`/`limine.conf` or rescue kernel left over, and an entry that names the `OTTERISO` partition by PARTUUID |
 | `keymap` | one keyboard layout in the console, the desktop and the initramfs |
 | `locale` | `LANG` is set, generated in `locale.gen`, and the time zone exists |
 | `serial` | a server boots with `console=ttyS0`; a client does not |
@@ -29,8 +29,7 @@ a check that failed.
 | `pairing` | a server's kit is paired with Capy (SKIP on a client) |
 | `kit` | `holt.service` is active and its image is in the store (SKIP on a client) |
 | `apps` | every default item in the app catalog is installed (SKIP on a server) |
-| `power` | the role's power profile is in force, through `power-profiles-daemon` |
-| `iso` | the disk carries its own installer: a partition labelled `OTTERISO` and an entry that names its PARTUUID |
+| `power` | the role's profile is in force through `power-profiles-daemon` — or a deliberate choice (`manual`, or the AC rule off) explains it |
 
 It is read-only: it mounts nothing and writes nothing. A check that cannot see
 the evidence says so in its own sentence rather than guessing — an unreadable

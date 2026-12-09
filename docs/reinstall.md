@@ -22,6 +22,7 @@ machine looks like.
 Every question has a default that Enter accepts. This is the list the
 installer prints on the console, in order:
 
+- `Install again with these answers?`
 - `Try Wi-Fi again (y), or stop here (n)`
 - `Disk (number, or /dev/...; Enter for 1)`
 - `EFI system partition (number, or /dev/...; Enter for 1)`
@@ -80,7 +81,9 @@ says what the machine does next.
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
   --force             install again from scratch, even when the disk already
-                      carries a finished otter install.
+                      carries a finished otter install. It prints the answers
+                      that install recorded and asks before using them: Enter
+                      keeps them, anything else asks every question again.
   --no-reboot         stay in the live shell when the install finishes.
   --takeover          take over from an installer already running on another
                       console (refused once that one has started writing).
@@ -109,12 +112,12 @@ Measured on this machine when this page was written:
 
 | what | where | size | why it is not on the other side |
 | --- | --- | --- | --- |
-| `Projects/otter` | `/home/otter/Projects/otter` | 50M | the main checkout: unpushed branches and stashes live only here |
-| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 974M | one worktree per crew thread: uncommitted work is not in any remote |
+| `Projects/otter` | `/home/otter/Projects/otter` | 54M | the main checkout: unpushed branches and stashes live only here |
+| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 1.1G | one worktree per crew thread: uncommitted work is not in any remote |
 | `.capy/drive` | `/home/otter/.capy/drive` | 32M | the crew drive: every report, plan and handoff the crew has written |
 | `.ssh` | `/home/otter/.ssh` | 16K | this machine keys; a key that is not backed up is a key to revoke |
 | `.config/gh` | `/home/otter/.config/gh` | 12K | gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token |
-| `.config/Capy` | `/home/otter/.config/Capy` | 41M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
+| `.config/Capy` | `/home/otter/.config/Capy` | 44M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
 | `.config/chromium` | `/home/otter/.config/chromium` | 169M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `.config/mozilla` | `/home/otter/.config/mozilla` | 81M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 211M | browser profile: bookmarks, sessions, passwords if you let it save them |
@@ -163,13 +166,19 @@ The encrypted root and the trailing ISO partition are `otter#121` and
 `otter#130`; this page is regenerated when they land, and the partition numbers
 come from that code, not from this table.
 
+The ESP boots through **systemd-boot, and only systemd-boot** (Charlie,
+2026-12-09). An entry is a file: `/loader/entries/otter.conf` names the kernel
+and the initramfs on the ESP, and an install rewrites that one file rather than
+adding a second. There is no hand-edited menu to get wrong, and `otter-verify`
+fails a machine that still carries a second loader or a rescue kernel.
+
 ## Boot the installer
 
 Two ways in, and the first one is the milestone's:
 
-**The disk's own ISO (no USB).** Reboot and pick the installer entry in the
-firmware's boot menu — `Otter installer (ISO on this disk)`, or the `Otter`
-entry whose media is the FAT32 partition. It boots with `copytoram=y`, so the
+**The disk's own ISO (no USB).** Reboot and pick the ISO entry in the
+firmware's boot menu (the one whose media is the FAT32 partition, not the
+installed root's entry). It boots with `copytoram=y`, so the
 whole live session is in RAM before the installer starts. That is what makes it
 safe to erase the disk the ISO is on: the installer refuses a whole-disk install
 from a medium it is still reading from, and the refusal names `copytoram=y`.
@@ -200,6 +209,13 @@ section above; the three things worth thinking about:
   and typed again at every boot. It is not recoverable: no key file, no
   recovery key in this milestone. Write it down before the install, not after.
 
+On a disk that already carries an Otter install, `--force` is not a silent
+"same again": it prints the answers the last install recorded (role, host name,
+admin, target) and asks. Enter takes them; anything else discards the record and
+asks every question, so a changed keyboard layout or host name is an answer
+this run gets, not one it inherits. `--auto` is the only path that keeps the
+record without asking, because it has nobody to ask.
+
 The plan screen waits ten seconds before it touches the disk; Ctrl-C there stops
 with everything unchanged.
 
@@ -212,28 +228,63 @@ The machine reboots into itself; the ISO is not needed again.
 
 ## When it does not come back
 
-The ESP is rewritten, so there is no old bootloader to fall back to. In order:
+The ESP is rewritten by the install, so there is no old bootloader to fall
+back to. Work through these in order; each one is a command, not a guess.
 
-1. **The firmware's boot menu still lists more than one entry.** Pick `Otter`
-   (the ESP's systemd-boot). If it is missing, the ESP was not written: boot the
-   ISO again and run `otter-installer --resume`.
-2. **Nothing boots, and the disk's ISO partition survived.** Boot it: its entry
-   is in the ESP, and if the ESP is gone, a USB stick is the way in.
-3. **No entry at all.** From any live medium, with the ESP mounted at `/boot`:
+**1. The machine is at the firmware's boot menu.** Pick `Otter`. If the menu
+does not list it, the firmware's NVRAM entry is gone (a firmware update or a
+CMOS reset loses it) - boot the ISO instead and go to step 3.
 
-   ```
-   efibootmgr -v                                     # is there an Otter entry?
-   efibootmgr -c -d /dev/nvme0n1 -p 1 -L Otter -l '\EFI\systemd\systemd-bootx64.efi'
-   bootctl --esp-path=/boot install                  # only if the loader is missing too
-   ```
+**2. The machine boots, but the Otter entry leads nowhere (a blank screen, a
+kernel panic, "not a valid kernel image").** The entry is a file, and the
+files it names are the claim:
 
-4. **It boots but the passphrase is rejected.** The keyboard layout inside the
-   initramfs is the one the passphrase is typed in; check it from the live
-   medium with `otter-verify` on the installed root, which grades the three
-   places (`vconsole.conf`, the desktop and the initramfs) against each other.
+```
+mount /dev/nvme0n1p1 /boot            # the ESP
+ls /boot/loader/entries/              # otter.conf should be there, once
+cat /boot/loader/entries/otter.conf   # linux/initrd lines, paths on the ESP
+ls -l /boot/vmlinuz-* /boot/initramfs-*.img
+```
 
-A machine that needed a rescue shell for this is a defect in this page, not in
-the person following it: file it against `charliemartin0/otter`.
+If the kernel or the initramfs is missing, the install was interrupted between
+building them and writing the entry. Boot the ISO and re-run that one phase:
+
+```
+otter-installer --phase bootloader
+```
+
+**3. Nothing boots at all, and the disk's own ISO entry is gone too.** Boot a
+USB stick with the same ISO (the recovery path), then either continue the
+interrupted install or rebuild the boot chain:
+
+```
+otter-installer --resume          # continues the recorded plan
+otter-installer --phase bootloader  # rebuilds kernel, initramfs and the entry
+bootctl --esp-path=/boot install    # only if systemd-boot itself is missing
+efibootmgr -c -d /dev/nvme0n1 -p 1 -L Otter \
+    -l '\EFI\systemd\systemd-bootx64.efi'   # only if the firmware entry is gone
+```
+
+A systemd-boot install also writes `/boot/EFI/BOOT/BOOTX64.EFI`, the
+removable-media path: a machine whose NVRAM entry was lost still boots the
+disk through that file, so firmware that offers "removable device" is a way in.
+
+**4. It boots to the passphrase prompt and the passphrase is rejected.** The
+initramfs types in its own keyboard layout, not the desktop's. Boot the ISO,
+mount the installed root at `/mnt`, and ask which of the three places disagrees:
+
+```
+mount /dev/mapper/root /mnt          # the LUKS root, opened with cryptsetup
+OTTER_VERIFY_ROOT=/mnt otter-verify --check keymap
+```
+
+Then re-run the install (which writes one layout to all three places), or, once
+the layout files are right, `otter-installer --phase bootloader` rebuilds the
+initramfs that carries it.
+
+A machine that needed a rescue shell to get through any of this is a defect in
+this page, not in the person following it: file it against
+`charliemartin0/otter`.
 
 ## After the reboot: what a finished machine looks like
 
@@ -246,10 +297,11 @@ the person following it: file it against `charliemartin0/otter`.
 sudo otter-verify
 ```
 
-The thirteen checks it makes: role, release identity, encryption, the ESP's
-kernel and initramfs, the keyboard in three places, locale, the serial console,
-the tailnet, pairing, the kit, the default apps, the power profile, and the
-disk's own installer. `SKIP` means the check does not apply to this role;
+The twelve checks it makes: role, release identity, encryption, the boot chain
+(one Otter entry whose kernel and initramfs are on the ESP, no stale second
+loader and no rescue kernel, the ISO partition bootable by PARTUUID), the keyboard in three
+places, locale, the serial console, the tailnet, pairing, the kit, the default
+apps, and the power profile. `SKIP` means the check does not apply to this role;
 `FAIL` exits non-zero and names what to do.
 
 Then join the tailnet, with the key the server prints:

@@ -651,6 +651,73 @@ state_save
 expect_in "state: a whole-disk install records its root partition" "target=/dev/vdb2" "$(cat "$TARGET/$STATE_FILE_NAME")"
 ROOT_PART=$root_part_copy
 
+# --- a reinstall offers the recorded answers, it does not take them ---------
+#
+# The failure this prevents: he changes the keyboard layout, the machine keeps
+# yesterday's answer, and the encrypted root comes up with a passphrase typed on
+# the wrong layout. The record is a default to offer, never an answer to take.
+ROLE=client HOSTNAME=desk ADMIN_USER=desk TARGET_MODE=partition ROOT_PART=/dev/vda3 DISK=/dev/vda AUTO=0
+out=$(printf 'n\n' | confirm_recorded_plan 2>&1)
+expect_rc "reinstall: answering 'no' means the questions are asked again" 1 $?
+expect_in "reinstall: the record is shown before the question" "role: client" "$out"
+expect_in "reinstall: with the target it recorded" "/dev/vda3" "$out"
+expect_in "reinstall: and says the record is discarded" "the record above is discarded" "$out"
+
+out=$(printf '\n' | confirm_recorded_plan 2>&1)
+expect_rc "reinstall: Enter takes the recorded answers" 0 $?
+expect_in "reinstall: the question offers the record as its default" "[Y/n]" "$out"
+
+out=$(AUTO=1 confirm_recorded_plan 2>&1 </dev/null)
+expect_rc "reinstall: --auto has nobody to ask and keeps the record" 0 $?
+expect_not_in "reinstall: --auto asks nothing" "Install again" "$out"
+
+DISK=/dev/vda ROLE=server HOSTNAME=otter ADMIN_USER=server-admin TARGET_MODE=disk
+out=$(describe_recorded_plan)
+expect_in "reinstall: a whole-disk install says so" "the whole disk" "$out"
+TARGET_MODE=partition ROOT_PART=/dev/vda5
+expect_in "reinstall: a partition install names the partition" "/dev/vda5" "$(describe_recorded_plan)"
+AUTO=0
+
+# --- the keyboard has to be in the initramfs as well (boot-blocking) -------
+#
+# The installer writes one layout to the console and the desktop, and the
+# mkinitcpio hooks have to carry it into the initramfs: that is where the
+# encrypted root's passphrase is typed.
+pkgdir=$here/..
+grep -qF 'block keyboard keymap filesystems)' "$pkgdir/files/mkinitcpio.conf"
+expect_rc "keymap: the initramfs hooks carry keyboard and keymap" 0 $?
+grep -qF 'KEYMAP=%s' "$pkgdir/lib/target.sh" && grep -qF '"$KEYBOARD_LAYOUT"' "$pkgdir/lib/target.sh"
+expect_rc "keymap: vconsole.conf is written from the one layout variable" 0 $?
+grep -q 'LayoutList=%s' "$pkgdir/lib/desktop.sh"
+expect_rc "keymap: the desktop layout is written from the same variable" 0 $?
+grep -q '^KEYBOARD_LAYOUT=\$' "$pkgdir/lib/common.sh"
+expect_rc "keymap: the variable is defined once" 0 $?
+grep -q 'assert_initramfs_keymap' "$pkgdir/otter-installer"
+expect_rc "keymap: the bootloader phase asserts the initramfs carries it" 0 $?
+grep -q 'LayoutList=us' "$pkgdir/lib/desktop.sh"
+expect_rc "keymap: the desktop's own assertion exists too" 0 $?
+
+km=$tmp/keymap-bin
+mkdir -p "$km"
+cat >"$km/lsinitcpio" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "${KEYMAP_LISTING:-}"
+STUB
+chmod +x "$km/lsinitcpio"
+img=$tmp/initramfs.img
+printf 'not a real initramfs\n' >"$img"
+PATH=$km:$PATH
+export KEYMAP_LISTING='usr/share/kbd/keymaps/i386/qwerty/us.map.gz'
+initramfs_has_keymap "$img"
+expect_rc "keymap: a listing with the keymaps passes" 0 $?
+export KEYMAP_LISTING='usr/lib/modules/7.3.7-2-cachyos/vmlinuz'
+( initramfs_has_keymap "$img" ) >/dev/null 2>&1
+expect_rc "keymap: a listing without them fails" 1 $?
+initramfs_has_keymap "$tmp/nonexistent.img"
+expect_rc "keymap: an initramfs that is not there is not a pass" 1 $?
+PATH=${PATH#"$km:"}
+unset KEYMAP_LISTING
+
 # --- the network the install needs (lib/network.sh) -------------------------
 #
 # everything that does not need a console: a machine with a link is asked

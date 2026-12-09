@@ -117,7 +117,7 @@ skip() {
     row SKIP "$1" "$2"
 }
 
-CK_NAMES=(role identity encryption esp keymap locale serial tailnet pairing kit apps power iso)
+CK_NAMES=(role identity encryption bootchain keymap locale serial tailnet pairing kit apps power)
 
 # --- checks -----------------------------------------------------------------
 
@@ -306,26 +306,87 @@ find_boot_entry() {
     return 1
 }
 
-check_esp() {
-    local espmount
-    if ! find_boot_entry; then
-        espmount=$(vrun findmnt -no SOURCE /boot 2>/dev/null | head -n1)
-        if [[ -z $espmount ]]; then
-            fail esp "the ESP is not mounted: /boot is on the root filesystem, so this check cannot see what the firmware starts"
-        else
-            fail esp "/boot is $espmount, but it holds neither a systemd-boot entry nor a kernel: the firmware would find nothing to start"
-        fi
+# The boot chain, end to end: exactly one Otter entry under loader/entries
+# pointing at a kernel and an initramfs that are on the ESP, no second loader
+# left over, no rescue kernel from an earlier install, and the disk's own
+# installer still bootable by PARTUUID. Charlie's decision (2026-12-09) is
+# systemd-boot only: entries are files, so an install replaces its entry and
+# never adds a second one.
+check_bootchain() {
+    local entry entries=() kernel initrd find_src partuuid='' otter_iso='' stale=() rescue=() iso_boot=0
+    if [[ ! -d $ESP_DIR && -n $ROOT ]]; then
+        find_boot_entry >/dev/null 2>&1 || true
+    fi
+    if find_src=$(vrun findmnt -no SOURCE /boot 2>/dev/null | head -n1) && [[ -z $find_src ]]; then
+        fail bootchain "the ESP is not mounted at /boot: the firmware's menu and what this check can see would be two different things"
         return
     fi
-    if [[ ! -r $KERNEL ]]; then
-        fail esp "the boot entry ${BOOT_ENTRY:-at the ESP root} names a kernel that is not on the ESP (${KERNEL#"$ROOT"}): the machine would not boot"
+    ESP_DIR=${ESP_DIR:-$ROOT/boot}
+
+    # Our entries: an otter*.conf, or any entry that names a root= device and
+    # does not loop-mount an ISO (that one is the disk's own installer).
+    shopt -s nullglob
+    for entry in "$ESP_DIR"/loader/entries/*.conf; do
+        [[ -r $entry ]] || continue
+        grep -qE '^[[:space:]]*options[[:space:]].*root=' "$entry" || continue
+        grep -qE '^[[:space:]]*options[[:space:]].*(img_loop=|archisobasedir=)' "$entry" && continue
+        entries+=("$entry")
+    done
+    shopt -u nullglob
+
+    for entry in "$ESP_DIR"/EFI/limine "$ESP_DIR"/limine.conf "$ESP_DIR"/limine.conf.*; do
+        [[ -e $entry ]] && stale+=("${entry#"$ESP_DIR"}")
+    done
+    for entry in "$ESP_DIR"/EFI/otter-prep; do
+        [[ -d $entry ]] && rescue+=("${entry#"$ESP_DIR"}")
+    done
+
+    if ((${#stale[@]} || ${#rescue[@]})); then
+        fail bootchain "the ESP still carries ${stale[*]:-}${stale[*]:+ }${rescue[*]:-}: leftovers from an earlier install (a second boot menu, a rescue kernel, or both) on a disk this install is meant to be the only Otter on; a fresh install wipes them"
         return
     fi
-    if [[ ! -r $INITRAMFS ]]; then
-        fail esp "the boot entry names an initramfs that is not on the ESP (${INITRAMFS#"$ROOT"}): the machine would not reach its root"
+    if ((${#entries[@]} == 0)); then
+        fail bootchain "no Otter entry under /loader/entries: the firmware's Otter entry would find a menu with nothing in it (otter-installer --phase bootloader rebuilds it)"
         return
     fi
-    pass esp "${BOOT_ENTRY:-the ESP root} names a kernel and an initramfs, and both are on the ESP"
+    if ((${#entries[@]} > 1)); then
+        fail bootchain "${#entries[@]} Otter entries under /loader/entries (${entries[*]##*/}): an install replaces its entry, it does not add a second one"
+        return
+    fi
+    entry=${entries[0]}
+    kernel=$(sed -n 's/^[[:space:]]*linux[[:space:]]\+//p' "$entry" | head -n1)
+    initrd=$(sed -n 's/^[[:space:]]*initrd[[:space:]]\+//p' "$entry" | head -n1)
+    if [[ -z $kernel || -z $initrd || ! -r $ESP_DIR/${kernel#/} || ! -r $ESP_DIR/${initrd#/} ]]; then
+        fail bootchain "${entry#"$ESP_DIR"} names a kernel or initramfs that is not on the ESP (${kernel:-none}, ${initrd:-none}): the machine would not boot"
+        return
+    fi
+
+    # The disk's own installer: a partition labelled OTTERISO, and an entry that
+    # names it by PARTUUID so it survives the partition being re-created.
+    while IFS= read -r line; do
+        eval "$line"
+        [[ ${LABEL:-} == OTTERISO ]] || continue
+        otter_iso=/dev/${NAME:-}
+        partuuid=${PARTUUID:-}
+        break
+    done < <(vrun lsblk -P -no NAME,LABEL,PARTUUID 2>/dev/null)
+    if [[ -z $otter_iso ]]; then
+        fail bootchain "one Otter entry is intact (${entry#"$ESP_DIR"}), but no partition is labelled OTTERISO: the next reinstall needs a USB stick (otter#130)"
+        return
+    fi
+    if [[ -z $partuuid ]]; then
+        fail bootchain "$otter_iso is labelled OTTERISO but has no PARTUUID: no entry can name it after a reformat"
+        return
+    fi
+    for entry in "$ESP_DIR"/loader/entries/*.conf; do
+        [[ -r $entry ]] || continue
+        grep -qF "$partuuid" "$entry" && iso_boot=1
+    done
+    if ((iso_boot == 0)); then
+        fail bootchain "$otter_iso is labelled OTTERISO, but no entry under /loader/entries names its PARTUUID: the next reinstall would have to guess where the ISO is"
+        return
+    fi
+    pass bootchain "one Otter entry (${entry##*/}) whose kernel and initramfs are on the ESP, no stale loader or rescue kernel, and the OTTERISO entry names its PARTUUID"
 }
 
 # The keyboard has to be the same in the console, in the desktop and in the
@@ -547,11 +608,16 @@ check_apps() {
 
 # #124's verb is the only source: schema 1, one object, with the fields that say
 # whether the role's default is in force and whether the panel agrees with the
-# console. otter-power's own exit 0/1/2 is not the verdict here - a first boot
-# legitimately reports 1 while the rule settles - so the fields are asserted and
-# a degraded command's `reason` is carried into the sentence.
+# console. `chosen` and `broken` are different answers: a person who turned the
+# AC rule off (`auto: false`) or set a profile by hand (`manual`) has a machine
+# that does what it was told, and this check says so instead of failing it. It
+# fails only when neither the role default nor a choice explains the profile.
+#
+# otter-power's own exit 0/1/2 is not the verdict: a first boot legitimately
+# reports 1 while the rule settles, so the fields are asserted and a degraded
+# command's `reason` is carried into the sentence.
 check_power() {
-    local out rc schema driver installed profile wanted dbus supply expected reason
+    local out rc schema driver installed profile wanted dbus supply auto manual expected reason
     read_role
     if ! have otter-power; then
         skip power "otter-power is not installed yet (#124 owns the role defaults): powerprofilesctl is the only source today"
@@ -569,6 +635,8 @@ check_power() {
     profile=$(jq -r '.profile // "null"' <<<"$out" 2>/dev/null || true)
     wanted=$(jq -r '.wanted // "null"' <<<"$out" 2>/dev/null || true)
     dbus=$(jq -r '.dbus_profile // "null"' <<<"$out" 2>/dev/null || true)
+    auto=$(jq -r '.auto // false' <<<"$out" 2>/dev/null || true)
+    manual=$(jq -r '.manual // "null"' <<<"$out" 2>/dev/null || true)
     supply=$(jq -r 'if .power_supply == null then "null" else "battery" end' <<<"$out" 2>/dev/null || true)
     reason=$(jq -r '.reason // empty' <<<"$out" 2>/dev/null || true)
 
@@ -580,71 +648,62 @@ check_power() {
         fail power "power profiles are driven by '${driver}' (installed: $installed), not by power-profiles-daemon: #124 allows one driver only"
         return
     fi
-    case $ROLE in
-        server)
-            expected=performance
-            if [[ $supply != null ]]; then
-                fail power "this server reports a battery: a mains-powered box has no battery logic to run (#124)"
-                return
-            fi
-            ;;
-        *)
-            expected=balanced
-            ;;
-    esac
-    if [[ $wanted != "$expected" && $wanted != power-saver ]]; then
-        fail power "the profile rule asks for '$wanted' on a $ROLE, and this role's default is $expected${reason:+ ($reason)}"
+    if ((rc == 2)); then
+        fail power "otter-power is broken: ${reason:-no reason given}"
+        return
+    fi
+    if [[ $ROLE == server && $supply != null ]]; then
+        fail power "this server reports a battery: a mains-powered box has no battery logic to run (#124)"
         return
     fi
     if [[ $profile == null ]]; then
-        fail power "the rule asks for $wanted, but the daemon reports no active profile: powerprofilesctl cannot see it (python-gobject missing?)"
+        fail power "the daemon reports no active profile: powerprofilesctl cannot see it (python-gobject missing?)${reason:+ ($reason)}"
         return
     fi
     if [[ $dbus != "$profile" ]]; then
         fail power "the console reports '$profile' and the desktop applet shows '$dbus': one machine, two answers"
         return
     fi
-    if ((rc == 2)); then
-        fail power "otter-power is broken: ${reason:-no reason given}"
-        return
-    fi
-    if ((rc == 1)); then
-        pass power "power-profiles-daemon drives '$profile' ($wanted for this $ROLE), and otter-power reports degraded until the rule settles: ${reason:-no reason given}"
-        return
-    fi
-    pass power "power-profiles-daemon drives '$profile', which is this $ROLE's default, and the applet shows the same"
-}
 
-# The disk carries its own installer (#130): a FAT32 partition labelled
-# OTTERISO, and a boot entry that names it by PARTUUID so it survives a
-# re-created filesystem.
-check_iso() {
-    local line name label fstype partuuid='' found='' entry
-    while IFS= read -r line; do
-        eval "$line"
-        [[ ${LABEL:-} == OTTERISO ]] || continue
-        partuuid=${PARTUUID:-}
-        found=${NAME:-}
-        fstype=${FSTYPE:-}
-        break
-    done < <(vrun lsblk -P -no NAME,LABEL,FSTYPE,PARTUUID 2>/dev/null)
-
-    if [[ -z $found ]]; then
-        fail iso "no partition is labelled OTTERISO: this disk does not carry its own installer, so the next reinstall needs a USB stick (otter#130)"
-        return
-    fi
-    if [[ -z $partuuid ]]; then
-        fail iso "/dev/$found is labelled OTTERISO but has no PARTUUID: a boot entry cannot name it after a reformat"
-        return
-    fi
-    for entry in "$ROOT"/boot/loader/entries/*.conf "$ROOT"/boot/limine.conf; do
-        [[ -r $entry ]] || continue
-        if grep -qF "$partuuid" "$entry"; then
-            pass iso "/dev/$found ($fstype, OTTERISO) carries the installer and ${entry#"$ROOT"} boots it by PARTUUID"
+    if [[ $manual != null ]]; then
+        # A deliberate override: any of the three profiles is a choice a person
+        # made, and the check's job is to name it, not to overrule it.
+        if [[ $profile != "$manual" ]]; then
+            fail power "the manual choice is '$manual' and the daemon shows '$profile': the override did not take"
             return
         fi
-    done
-    fail iso "/dev/$found is labelled OTTERISO, but no boot entry names its PARTUUID: the next reinstall would have to guess where the ISO is"
+        pass power "power-profiles-daemon drives '$profile', set by hand (otter-power set), over the $ROLE default"
+        return
+    fi
+
+    if [[ $auto == true ]]; then
+        case $ROLE in
+            server) expected=performance ;;
+            *) expected=balanced ;;
+        esac
+        if [[ $wanted == null ]]; then
+            fail power "the AC rule is on, but neither a role default nor a choice explains the profile: nothing is wanted for this $ROLE"
+            return
+        fi
+        if [[ $wanted != "$expected" && $wanted != power-saver ]]; then
+            fail power "the rule asks for '$wanted', and this $ROLE's default is $expected${reason:+ ($reason)}"
+            return
+        fi
+        if [[ $profile != "$wanted" ]]; then
+            fail power "the rule asks for '$wanted' and the daemon shows '$profile': the rule has not taken${reason:+ ($reason)}"
+            return
+        fi
+        if ((rc == 1)); then
+            pass power "power-profiles-daemon drives '$profile', this $ROLE's default, and otter-power reports degraded until it settles: ${reason:-no reason given}"
+            return
+        fi
+        pass power "power-profiles-daemon drives '$profile', which is this $ROLE's default, and the applet shows the same"
+        return
+    fi
+
+    # auto off, no manual choice: a person turned the rule off and left the
+    # profile where it was. That is a machine doing what it was told.
+    pass power "the AC rule is off on purpose (otter-power auto off) and the profile stays '$profile'${reason:+ ($reason)}"
 }
 
 # --- main -------------------------------------------------------------------

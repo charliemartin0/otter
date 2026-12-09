@@ -1061,7 +1061,7 @@ EOF
     ln -sfn /run/systemd/resolve/stub-resolv.conf "$TARGET/etc/resolv.conf"
 
     printf 'LANG=en_US.UTF-8\n' >"$TARGET/etc/locale.conf"
-    printf 'KEYMAP=us\n' >"$TARGET/etc/vconsole.conf"
+    printf 'KEYMAP=%s\n' "$KEYBOARD_LAYOUT" >"$TARGET/etc/vconsole.conf"
     ln -sfn /usr/share/zoneinfo/UTC "$TARGET/etc/localtime"
 
     in_target <<'EOF'
@@ -1161,6 +1161,26 @@ done
 EOF
 )
     [[ -n $KERNEL ]] || die "no kernel package installed in the target: nothing to boot"
+}
+
+# Does that initramfs carry the keyboard map? An encrypted root's passphrase is
+# typed before the root exists, so the keymap has to be inside the initramfs;
+# without it a passphrase is typed on whatever layout the boot loader defaulted
+# to and the disk cannot be opened. mkinitcpio's keymap hook copies the maps and
+# /etc/vconsole.conf in, and the configure phase wrote vconsole.conf before the
+# initramfs was built.
+initramfs_has_keymap() {
+    local file=$1
+    [[ -r $file ]] || return 1
+    command -v lsinitcpio >/dev/null 2>&1 || return 1
+    lsinitcpio -l "$file" 2>/dev/null | grep -qE 'kbd/keymaps|vconsole\.conf'
+}
+
+assert_initramfs_keymap() {
+    local file=$TARGET/$KERNEL_DIR/initramfs-$KERNEL.img
+    initramfs_has_keymap "$file" ||
+        die "the initramfs in /$KERNEL_DIR carries no keyboard map: an encrypted root's passphrase would be typed in the boot loader's default layout. The mkinitcpio configuration needs the keyboard and keymap hooks (files/mkinitcpio.conf)."
+    info "initramfs: carries the $KEYBOARD_LAYOUT keyboard map"
 }
 
 # The systemd-boot entry: its root is the ESP, so the paths are relative to the

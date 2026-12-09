@@ -130,7 +130,9 @@ says what the machine does next.
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
   --force             install again from scratch, even when the disk already
-                      carries a finished otter install.
+                      carries a finished otter install. It prints the answers
+                      that install recorded and asks before using them: Enter
+                      keeps them, anything else asks every question again.
   --no-reboot         stay in the live shell when the install finishes.
   --takeover          take over from an installer already running on another
                       console (refused once that one has started writing).
@@ -751,6 +753,7 @@ phase_bootloader() {
 
     assert_esp_room
     install_kernel
+    assert_initramfs_keymap
     if [[ $FW == uefi ]]; then
         install_boot_uefi "$uuid" "$DISK"
     else
@@ -1124,10 +1127,25 @@ main() {
         fi
 
         if (( FORCE )); then
-            if alongside; then
-                say "  --force: the install in $ROOT_PART is dropped and that partition is formatted again."
+            if confirm_recorded_plan; then
+                if alongside; then
+                    say "  --force: the install in $ROOT_PART is dropped and that partition is formatted again."
+                else
+                    say "  --force: the install on $DISK is dropped and the disk is wiped again."
+                fi
             else
-                say "  --force: the install on $DISK is dropped and the disk is wiped again."
+                # Answering again means the record is forgotten and every
+                # question asked: a reinstall that quietly kept the previous
+                # keyboard layout or host name is the bug this exists for.
+                say "  answering again: the recorded plan is forgotten and every question is asked."
+                DISK=
+                ROLE=
+                HOSTNAME=
+                ROOT_PART=
+                ESP_PART=
+                TARGET_MODE=disk
+                ADMIN_USER=${ADMIN_USER_ARG:-${OTTER_ADMIN_USER:-otter}}
+                FW=$CURRENT_FW
             fi
             state_drop
             umount -R -- "$TARGET" 2>/dev/null || true
