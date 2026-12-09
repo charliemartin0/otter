@@ -868,6 +868,23 @@ expect_rc "keymap: an initramfs that is not there is not a pass" 1 $?
 PATH=${PATH#"$km:"}
 unset KEYMAP_LISTING
 
+# --- the package ships what the installer sources ---------------------------
+#
+# The installer sources lib/*.sh by name at startup. A file that is in the tree
+# but not in the package is every install from that ISO dead on the first line,
+# before a disk is touched, which is what power.sh was on 2026-12-09.
+pkgdir=$here/..
+grep -qF '"$startdir"/lib/*.sh' "$pkgdir/PKGBUILD" &&
+    grep -qF 'usr/lib/otter-installer/${helper##*/}' "$pkgdir/PKGBUILD" &&
+    grep -qF 'usr/lib/otter-installer/*.sh' "$pkgdir/PKGBUILD"
+expect_rc "package: every lib/*.sh is installed and syntax-checked, by glob not by list" 0 $?
+missing=
+for sourced in $(sed -n 's/^\. "\$libdir\/\([^"]*\)"$/\1/p' "$pkgdir/otter-installer"); do
+    [[ -f $pkgdir/lib/$sourced ]] || missing="$missing $sourced"
+done
+[[ -z $missing ]]
+expect_rc "package: every lib the installer sources is in lib/${missing:+ (missing:$missing)}" 0 $?
+
 # --- the network the install needs (lib/network.sh) -------------------------
 #
 # everything that does not need a console: a machine with a link is asked
