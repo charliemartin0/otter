@@ -7,8 +7,8 @@ name: ISO build
 # uploaded.
 #
 # Only a push to main and a manual dispatch keep the ISO. Pull request and
-# scheduled runs exist to prove the build and catch drift, and an ISO is 451 MB
-# of real storage on a private repo, so they upload nothing.
+# scheduled runs exist to prove the build and catch drift, so they upload
+# nothing: an ISO is 830 MiB, and a proof that wants one builds it by dispatch.
 #
 # Why a container: mkarchiso is an Arch tool and does not exist on
 # ubuntu-latest, so the job runs Arch's own image and calls the unchanged
@@ -188,7 +188,7 @@ jobs:
           size_mib=$(( size / 1024 / 1024 ))
           echo "ISO: $iso, ${size_mib} MiB"
           if (( size < floor_bytes )); then
-            echo "::error title=ISO too small::${iso} is ${size_mib} MiB, under the 400 MiB floor (a good image is about 452 MiB); not uploading it"
+            echo "::error title=ISO too small::${iso} is ${size_mib} MiB, under the 400 MiB floor (a good image is about 830 MiB); not uploading it"
             exit 1
           fi
           # A partial or bootless image is not worth uploading: require the El
@@ -218,19 +218,26 @@ jobs:
           # Every ISO this workflow has uploaded, including the ones named after
           # the distro's earlier name.
           ARTIFACT_PREFIX: '(otter|agentos)-iso'
+          # An ISO this workflow built stays downloadable this long. A build
+          # takes a few minutes and an 830 MiB download takes longer than that,
+          # so a six-hour window lets every proof in flight take the ISO it just
+          # built: one slot deleted a sibling thread's artifact mid-download.
+          KEEP_HOURS: '6'
         run: |
           set -euo pipefail
           api="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts"
-          # The account keeps one ISO. Every artifact this workflow uploaded
-          # before this run goes now, and the upload below replaces it, so at
-          # rest there is exactly one 451 MB artifact instead of a stack. The
-          # name pattern is the artifact naming this workflow uses, so nothing
-          # another workflow uploaded is touched.
+          # Delete only this workflow's own artifacts, only once they are older
+          # than KEEP_HOURS. A young ISO belongs to a run that may still be
+          # downloading it, so it is never another build's to delete. The name
+          # pattern is the naming this workflow uses, so nothing another
+          # workflow uploaded is touched, and two days of retention is the
+          # backstop for a run that is abandoned.
+          cutoff=$(date -u -d "-${KEEP_HOURS} hours" +%Y-%m-%dT%H:%M:%SZ)
           ids=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
                    -H 'Accept: application/vnd.github+json' \
                    "$api?per_page=100" \
-                 | jq -r --arg pattern "${ARTIFACT_PREFIX}-[0-9a-f]{7,40}$" \
-                     '.artifacts[] | select(.name | test($pattern)) | .id')
+                 | jq -r --arg pattern "${ARTIFACT_PREFIX}-[0-9a-f]{7,40}$" --arg cutoff "$cutoff" \
+                     '.artifacts[] | select(.name | test($pattern)) | select(.created_at < $cutoff) | .id')
           for id in $ids; do
             curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
               -H 'Accept: application/vnd.github+json' \
@@ -238,7 +245,7 @@ jobs:
               -o /dev/null
             echo "pruned artifact $id"
           done
-          echo "pruned $(wc -w <<<"${ids:-}") artifact(s)"
+          echo "pruned $(wc -w <<<"${ids:-}") artifact(s) older than ${KEEP_HOURS}h"
 
       - name: Upload the ISO
         id: upload
@@ -252,8 +259,9 @@ jobs:
             out/SHA256SUMS
             out/BUILD-INFO.txt
           if-no-files-found: error
-          # One ISO is kept at rest by the prune step; two days is only the
-          # backstop for a run that is abandoned.
+          # Six hours of ISOs are kept by the prune step, so concurrent proofs
+          # can each download theirs; two days is the backstop for a run that
+          # is abandoned.
           retention-days: 2
           # The ISO is already compressed; store it instead of re-deflating it.
           compression-level: 0
