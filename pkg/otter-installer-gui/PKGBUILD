@@ -23,20 +23,22 @@ options=('!lto')
 
 # The crate is built in $srcdir/crate and the binary kept at $srcdir/otter-installer-gui;
 # the two names must not collide, or package() installs the crate directory over
-# itself ("omitting directory").
-_crate="$srcdir/crate"
-
+# itself ("omitting directory"). `$srcdir` is only bound inside the build
+# environment, so the path is built in each function, never at the top level - a
+# top-level `$srcdir/crate` expands to "/crate" and CI fails with
+# "cannot create directory '/crate'".
 build() {
-    install -d "$_crate"
-    cp -r "$startdir/Cargo.toml" "$startdir/Cargo.lock" "$startdir/app" "$startdir/tests" "$_crate/"
-    cd "$_crate"
+    local crate="$srcdir/crate"
+    install -d "$crate"
+    cp -r "$startdir/Cargo.toml" "$startdir/Cargo.lock" "$startdir/app" "$startdir/tests" "$crate/"
+    cd "$crate"
     export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
     cargo build --release --locked
     install -Dm0755 target/release/otter-installer-gui "$srcdir/otter-installer-gui"
 }
 
 check() {
-    cd "$_crate"
+    cd "$srcdir/crate"
     export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
     cargo test --release --locked
 }
