@@ -700,6 +700,47 @@ contract_tailscale() {
     fi
 }
 
+# This machine's power state, carried from `otter-power status --json` (#124).
+#
+# Same rule as the tailnet: one owner. `otter-power` decides the profile, reads
+# the battery and says *why*; this file projects its answer down to the six
+# facts a panel shows - driver, profile, wanted, ac, battery percent, reason -
+# and never re-derives one. A server has no battery at all: its `ac` and
+# `battery` are null while `profile` still says `performance`, which is the
+# state the window has to render rather than going blank.
+#
+# `status --json` exits 1 when the daemon and the console disagree and 2 when a
+# foreign daemon owns the profile; both still print the document, so a non-zero
+# exit is an answer here too.
+CONTRACT_POWER=null
+contract_power() {
+    local doc
+    if ! command -v otter-power >/dev/null 2>&1; then
+        contract_gap power "otter-power is not installed: this machine cannot report its power state"
+        CONTRACT_POWER=null
+        return 0
+    fi
+    doc=$(otter-power status --json 2>/dev/null) || true
+    if [[ -z $doc ]]; then
+        contract_gap power "otter-power status --json produced no document"
+        CONTRACT_POWER=null
+        return 0
+    fi
+    CONTRACT_POWER=$(printf '%s' "$doc" | jq -c '
+        if (.schema // 0) != 1 then empty
+        else {driver: (.driver // null),
+              profile: (.profile // null),
+              wanted: (.wanted // null),
+              ac: (.power_supply.ac // null),
+              battery: (.power_supply.percent // null),
+              reason: (.reason // "otter-power gave no reason")}
+        end')
+    if [[ -z $CONTRACT_POWER ]]; then
+        contract_gap power "otter-power speaks a schema this command does not know"
+        CONTRACT_POWER=null
+    fi
+}
+
 # The kit is the package and the unit; `kit.version` is the otter-holt release
 # this machine ships, which is the kit implementation's version. The Dock
 # version baked into the image stays in the `image` check: reading it costs a
@@ -824,6 +865,7 @@ contract_json() {
     contract_os
     contract_tailscale
     contract_kit
+    contract_power
     contract_sessions
     contract_storage
     contract_network
@@ -835,6 +877,7 @@ contract_json() {
         --argjson os "$CONTRACT_OS" \
         --argjson tailscale "$CONTRACT_TAILSCALE" \
         --argjson kit "$CONTRACT_KIT" \
+        --argjson power "$CONTRACT_POWER" \
         --argjson sessions "$CONTRACT_SESSIONS" \
         --argjson storage "$CONTRACT_STORAGE" \
         --argjson network "$CONTRACT_NETWORK" \
@@ -842,7 +885,7 @@ contract_json() {
         --arg generated "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
         --argjson unavailable "$(contract_unavailable)" '
         {schema: $schema, role: $role, hostname: $hostname, os: $os,
-         tailscale: $tailscale, kit: $kit, sessions: $sessions,
+         tailscale: $tailscale, kit: $kit, power: $power, sessions: $sessions,
          storage: $storage, network: $network, uptime_seconds: $uptime,
          generated_at: $generated, unavailable: $unavailable}')
 }
