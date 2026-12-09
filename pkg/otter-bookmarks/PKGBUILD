@@ -1,0 +1,45 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-bookmarks
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter bookmarks: the server holds one copy of a client browser bookmarks document'
+arch=('any')
+url='https://github.com/charliemartin0/otter'
+license=('custom')
+# bash is the implementation, jq reads and validates the document, and coreutils
+# is install/stat/mktemp/sha256sum/wc/mv/cp/chmod/date. None of the three is a
+# guess: the commands in the script are exactly these.
+#
+# otter-client is an optdepend because only the client half dials the server,
+# and the server role does not install otter-client. The command refuses by name
+# when it is missing. procps-ng is an optdepend for the same reason: without
+# pgrep the pull cannot tell whether Helium is running, and docs/bookmarks.md
+# says what that means rather than pretending the browser is closed.
+depends=('bash' 'jq' 'coreutils')
+optdepends=('otter-client: push, pull and status reach the server through it'
+            'procps-ng: pgrep, so a pull refuses while Helium is running')
+
+# No backup=(): this package owns nothing in /etc and no file in a home
+# directory. The server's copy is created at runtime under
+# /var/lib/otter/bookmarks (0600 in a 0700 directory), which is the store this
+# command owns, and a client's pull writes into the browser profile the account
+# already owns.
+
+# makepkg runs check() on every build, and scripts/build-repo.sh - which CI's ISO
+# build calls - is a makepkg per package. The tests use a fixed fake document in
+# a temporary directory, an otter-client stub and a pgrep stub: no real profile,
+# no network, no root, and no URL of anybody's.
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    install -Dm0755 "$startdir/otter-bookmarks" "$pkgdir/usr/bin/otter-bookmarks"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-bookmarks/README.md"
+
+    # The one class of bug a machine about to be erased cannot survive: a syntax
+    # error in the command that would have pulled the bookmarks back.
+    bash -n "$pkgdir/usr/bin/otter-bookmarks"
+}

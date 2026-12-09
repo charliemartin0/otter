@@ -263,7 +263,8 @@ why() {
         */.ssh) printf 'this machine keys; a key that is not backed up is a key to revoke' ;;
         */.config/gh) printf 'gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token' ;;
         */.config/Capy) printf 'the Capy app config and its cache; the AppImage itself is at /opt/capy' ;;
-        */.config/chromium | */.config/mozilla | */.config/net.imput.helium) printf 'browser profile: bookmarks, sessions, passwords if you let it save them' ;;
+        */.config/net.imput.helium) printf 'browser profile: sessions and passwords if you let it save them; bookmarks have a server copy (otter-bookmarks)' ;;
+        */.config/chromium | */.config/mozilla) printf 'browser profile: bookmarks, sessions, passwords if you let it save them' ;;
         *) printf '' ;;
     esac
 }
@@ -312,6 +313,15 @@ Measured on this machine when this page was written:
 EOF
     local_only
     cat <<'EOF'
+
+**Bookmarks are the one exception in that table.** Helium's bookmarks have a
+copy on the server, so a reinstall can get them back: once the new machine is
+on the tailnet, `otter-bookmarks pull` writes the server's copy into
+`~/.config/net.imput.helium/Default/Bookmarks` before Helium has ever started.
+Sessions, cookies, saved passwords and the Chromium and Firefox profiles are
+still only here, and a pull never touches them. Push first
+(`otter-bookmarks push`) if this machine's bookmarks are ahead of the server's
+copy; `docs/bookmarks.md` has the commands, the store and the refusals.
 
 The two that are easy to miss:
 

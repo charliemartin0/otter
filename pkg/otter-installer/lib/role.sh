@@ -269,11 +269,17 @@ join_if_scripted() {
 # same reason: a kit working a ticket needs `twg`. It is our package only
 # because the release is a binary this tree installs unchanged; nothing here
 # writes a token, and `twg login` stays the person's own first run.
+#
+# otter-bookmarks is on both role lists because the two halves of it are on
+# different machines: the server runs `put`, `get` and `stored`, and a client
+# runs `push`, `pull` and `status` against them (docs/bookmarks.md). A server
+# without it could not hold a client's bookmarks; a client without it could not
+# give the runbook the two commands that survive a reinstall.
 server_role_packages() {
     printf '%s\n' \
         git ripgrep fd \
-        otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update \
-        otter-panel github-cli aws-cli-v2 otter-twg
+        otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-bookmarks \
+        otter-update otter-panel github-cli aws-cli-v2 otter-twg
 }
 
 server_install_holt() {
@@ -308,6 +314,8 @@ EOF
         die "otter-pair is not executable in the target: the machine would boot with no way to pair it"
     [[ -x $TARGET/usr/bin/otter-update ]] ||
         die "otter-update is not executable in the target: the machine could not check for or apply updates"
+    [[ -x $TARGET/usr/bin/otter-bookmarks ]] ||
+        die "otter-bookmarks is not executable in the target: the server could not hold a client's bookmarks"
     [[ -x $TARGET/usr/bin/gh ]] ||
         die "gh is not executable in the target: a machine at this console could not push or open a pull request"
     [[ -x $TARGET/usr/bin/aws ]] ||
@@ -492,7 +500,8 @@ cleanup_live_mounts() {
 # an ISO.
 client_role_packages() {
     printf '%s\n' git ripgrep fd \
-        otter-client otter-apps otter-update otter-wifi github-cli aws-cli-v2 otter-twg \
+        otter-client otter-apps otter-bookmarks \
+        otter-update otter-wifi github-cli aws-cli-v2 otter-twg \
         qemu-desktop edk2-ovmf
 }
 
@@ -525,6 +534,8 @@ client_assert_install() {
         die "otter-apps is not executable in the target: the machine would have no app picker"
     in_target_sh 'test -x /usr/bin/otter-update' ||
         die "otter-update is not executable in the target: the machine could not check for or apply updates"
+    in_target_sh 'test -x /usr/bin/otter-bookmarks' ||
+        die "otter-bookmarks is not executable in the target: this machine could not push or pull its bookmarks"
     in_target_sh 'test -x /usr/bin/otter-wifi' ||
         die "otter-wifi is not executable in the target: this machine could not join a wireless network"
     in_target_sh 'test -x /usr/bin/gh' ||

@@ -164,10 +164,19 @@ Measured on this machine when this page was written:
 | `.config/Capy` | `/home/otter/.config/Capy` | 84M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
 | `.config/chromium` | `/home/otter/.config/chromium` | 169M | browser profile: bookmarks, sessions, passwords if you let it save them |
 | `.config/mozilla` | `/home/otter/.config/mozilla` | 81M | browser profile: bookmarks, sessions, passwords if you let it save them |
-| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 704M | browser profile: bookmarks, sessions, passwords if you let it save them |
+| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 704M | browser profile: sessions and passwords if you let it save them; bookmarks have a server copy (otter-bookmarks) |
 | `lvp.png` | `/home/otter/lvp.png` | 108K | a file in the home directory: nothing regenerates it |
 | `otter-target.png` | `/home/otter/otter-target.png` | 112K | a file in the home directory: nothing regenerates it |
 | `settings.stripped` | `/home/otter/settings.stripped` | 45M | a file in the home directory: nothing regenerates it |
+
+**Bookmarks are the one exception in that table.** Helium's bookmarks have a
+copy on the server, so a reinstall can get them back: once the new machine is
+on the tailnet, `otter-bookmarks pull` writes the server's copy into
+`~/.config/net.imput.helium/Default/Bookmarks` before Helium has ever started.
+Sessions, cookies, saved passwords and the Chromium and Firefox profiles are
+still only here, and a pull never touches them. Push first
+(`otter-bookmarks push`) if this machine's bookmarks are ahead of the server's
+copy; `docs/bookmarks.md` has the commands, the store and the refusals.
 
 The two that are easy to miss:
 
