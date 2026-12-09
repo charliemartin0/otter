@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-09T07:45:06Z",
+  "generated_at": "2026-12-09T08:29:19Z",
   "collector": {
     "hostname": "otter-client",
     "version": "0.1.0",
@@ -21,7 +21,7 @@
     "source": "capy-api",
     "scope": "fleet",
     "project": "proj_01M9DEMO",
-    "as_of": "2026-12-09T07:45:06Z",
+    "as_of": "2026-12-09T08:29:19Z",
     "stale": false,
     "error": null,
     "threads": 5,
@@ -54,8 +54,8 @@
       "self": true,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:06Z",
+      "fetched_at": "2026-12-09T08:29:18Z",
+      "last_seen": "2026-12-09T08:29:18Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -89,6 +89,9 @@
           "battery": null,
           "reason": "server: the rule wants performance on AC or battery"
         },
+        "network": {
+          "wireless": false
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 41,
@@ -100,7 +103,7 @@
           "sessions": "sessions are Capy cloud state; this machine keeps no local session record"
         }
       },
-      "age_seconds": 0
+      "age_seconds": 1
     },
     {
       "key": "otter-2",
@@ -110,8 +113,8 @@
       "self": false,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:06Z",
+      "fetched_at": "2026-12-09T08:29:18Z",
+      "last_seen": "2026-12-09T08:29:18Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -145,6 +148,9 @@
           "battery": null,
           "reason": "server: the rule wants performance on AC or battery"
         },
+        "network": {
+          "wireless": false
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 12,
@@ -156,7 +162,7 @@
           "sessions": "sessions are Capy cloud state; this machine keeps no local session record"
         }
       },
-      "age_seconds": 0
+      "age_seconds": 1
     },
     {
       "key": "otter-client-b",
@@ -166,8 +172,8 @@
       "self": false,
       "online": false,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:06Z",
+      "fetched_at": "2026-12-09T08:29:18Z",
+      "last_seen": "2026-12-09T08:29:18Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -199,6 +205,9 @@
           "battery": 82,
           "reason": "on AC: the client rule wants balanced"
         },
+        "network": {
+          "wireless": true
+        },
         "sessions": null,
         "storage": null,
         "uptime_seconds": null,
@@ -209,7 +218,7 @@
           "uptime_seconds": "/proc/uptime is not readable"
         }
       },
-      "age_seconds": 0
+      "age_seconds": 1
     },
     {
       "key": "raft-client",
@@ -219,8 +228,8 @@
       "self": false,
       "online": true,
       "reachable": false,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:05Z",
+      "fetched_at": "2026-12-09T08:29:18Z",
+      "last_seen": "2026-12-09T08:29:16Z",
       "error": "ssh: connect to host raft-client.tailnet-abc.ts.net port 22: Connection timed out",
       "report": {
         "schema": 1,
@@ -245,6 +254,7 @@
           "services": {}
         },
         "power": null,
+        "network": null,
         "sessions": null,
         "storage": {
           "root_used_pct": 63,
@@ -257,7 +267,7 @@
           "tailscale": "otter-tailnet is not installed: this machine cannot report its tailnet state"
         }
       },
-      "age_seconds": 1
+      "age_seconds": 3
     }
   ]
 }

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-09T07:45:06Z",
+  "generated_at": "2026-12-09T08:29:19Z",
   "collector": {
     "hostname": "otter-client",
     "version": "0.1.0",
@@ -39,8 +39,8 @@
       "self": true,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:06Z",
+      "fetched_at": "2026-12-09T08:29:19Z",
+      "last_seen": "2026-12-09T08:29:19Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -74,6 +74,9 @@
           "battery": null,
           "reason": "server: the rule wants performance on AC or battery"
         },
+        "network": {
+          "wireless": false
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 41,
@@ -95,8 +98,8 @@
       "self": false,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:06Z",
+      "fetched_at": "2026-12-09T08:29:19Z",
+      "last_seen": "2026-12-09T08:29:19Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -130,6 +133,9 @@
           "battery": null,
           "reason": "server: the rule wants performance on AC or battery"
         },
+        "network": {
+          "wireless": false
+        },
         "sessions": null,
         "storage": {
           "root_used_pct": 12,
@@ -151,8 +157,8 @@
       "self": false,
       "online": false,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:06Z",
+      "fetched_at": "2026-12-09T08:29:19Z",
+      "last_seen": "2026-12-09T08:29:19Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -184,6 +190,9 @@
           "battery": 82,
           "reason": "on AC: the client rule wants balanced"
         },
+        "network": {
+          "wireless": true
+        },
         "sessions": null,
         "storage": null,
         "uptime_seconds": null,
@@ -204,8 +213,8 @@
       "self": false,
       "online": true,
       "reachable": true,
-      "fetched_at": "2026-12-09T07:45:06Z",
-      "last_seen": "2026-12-09T07:45:06Z",
+      "fetched_at": "2026-12-09T08:29:19Z",
+      "last_seen": "2026-12-09T08:29:19Z",
       "error": null,
       "report": {
         "schema": 1,
@@ -230,6 +239,7 @@
           "services": {}
         },
         "power": null,
+        "network": null,
         "sessions": null,
         "storage": {
           "root_used_pct": 63,

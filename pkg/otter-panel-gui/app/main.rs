@@ -175,6 +175,8 @@ struct Report {
     #[serde(default)]
     power: Option<Power>,
     #[serde(default)]
+    network: Option<Network>,
+    #[serde(default)]
     sessions: Option<Sessions>,
     #[serde(default)]
     storage: Option<Storage>,
@@ -222,6 +224,17 @@ struct Power {
     battery: Option<u64>,
     #[serde(default)]
     reason: Option<String>,
+}
+
+/// Whether the machine has a radio at all (otter#151), from the contract's own
+/// `network` member: the bus is read, not the interface list, so a card whose
+/// firmware never loaded still counts as wireless. `false` is a machine with a
+/// cable, and it is what tells "its link is down" from "it has no way onto the
+/// network".
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Network {
+    #[serde(default)]
+    wireless: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -447,6 +460,23 @@ fn power_text(power: &Option<Power>, report: &Report) -> String {
     match &p.reason {
         Some(reason) => format!("{profile} - {supply} - {reason}"),
         None => format!("{profile} - {supply}"),
+    }
+}
+
+/// One word, because that is the whole answer: a radio or a cable. Unknown when
+/// the node predates the member or could not read its bus, with its reason.
+fn network_text(network: &Option<Network>, report: &Report) -> String {
+    match network.as_ref().and_then(|n| n.wireless) {
+        Some(true) => "wireless".into(),
+        Some(false) => "wired".into(),
+        None => format!(
+            "not reported - {}",
+            report
+                .unavailable
+                .get("network")
+                .cloned()
+                .unwrap_or_else(|| "this node runs an otter-status without the network member".into())
+        ),
     }
 }
 
@@ -761,6 +791,7 @@ fn detail_pane(node: &Node, dark: bool, t: tok::Theme) -> El {
     };
     pane = pane.child(kv("tailnet", tailnet, t));
     pane = pane.child(kv("power", power_text(&report.power, report), t));
+    pane = pane.child(kv("network", network_text(&report.network, report), t));
 
     pane = pane.child(rune::hairline(t.separator));
     if report.kit.present {
@@ -961,11 +992,17 @@ mod tests {
         let server = v.nodes.iter().find(|n| n.name == "otter-1").unwrap();
         let report = server.report.as_ref().expect("the fixture has a report");
         assert_eq!(
+            network_text(&report.network, report),
+            "wired",
+            "a server with a cable says so in one word"
+        );
+        assert_eq!(
             power_text(&report.power, report),
             "performance - no battery - server: the rule wants performance on AC or battery"
         );
         let client = v.nodes.iter().find(|n| n.name == "otter-client-b").unwrap();
         let report = client.report.as_ref().expect("the fixture has a report");
+        assert_eq!(network_text(&report.network, report), "wireless");
         assert_eq!(
             power_text(&report.power, report),
             "balanced - on AC, 82% - on AC: the client rule wants balanced"
@@ -975,6 +1012,7 @@ mod tests {
         let report = old.report.as_ref().expect("the fixture has a report");
         assert!(report.power.is_none());
         assert!(power_text(&report.power, report).starts_with("not reported - "));
+        assert_eq!(network_text(&report.network, report), "not reported - this node runs an otter-status without the network member");
     }
 
     #[test]

@@ -15,7 +15,7 @@ socket every two seconds.
 | --- | --- |
 | header | the tailnet's five states and their reason (`not on a tailnet`, `logged out`, `key expired`…), the node counts, `last known view` when the collector's inventory is its cache, the fleet's session count labelled `capy-api`, and the `read-only` badge |
 | node list | name, role, a status dot plus `offline`/`stale`, tailnet IP, kit version, per-node sessions |
-| detail | the selected node's contract: hostname, os and build, tailnet state, power (`balanced - on AC, 82% - on AC: the client rule wants balanced`, or `performance - no battery` on a server, carried from `otter-power` and never re-derived here), kit version and image with its systemd service states, storage, uptime, last seen and age; an `Unreachable` banner with the transport's sentence; and `Not reported by this node, with its reasons` for every field it could not produce |
+| detail | the selected node's contract: hostname, os and build, tailnet state, power (`balanced - on AC, 82% - on AC: the client rule wants balanced`, or `performance - no battery` on a server, carried from `otter-power` and never re-derived here), network in one word (`wireless` or `wired`, from `network.wireless` — the contract reads the bus, not the interface list, so a card with no firmware still counts as a radio, and `wired` is what tells "its link is down" from "it has no way onto the network"), kit version and image with its systemd service states, storage, uptime, last seen and age; an `Unreachable` banner with the transport's sentence; and `Not reported by this node, with its reasons` for every field it could not produce |
 | footer | the collector's version, host and interval, the socket, and the decision in words: `read-only: this window cannot change a node` |
 
 Two failure states are part of the design, not fallbacks:
@@ -80,7 +80,8 @@ block` — unknown, which is not the same as battery-less.
 The unit tests cover the parsing and the honest-rendering rules: a full view, an
 unreachable node keeping its report/error/age, a machine off the tailnet with a
 cached list, no API key as `not configured` with no zero, the formatters, and a
-node with no sessions reading `not reported`, the three power states, and an
+node with no sessions reading `not reported`, the three power states, `wireless`/`wired`/unknown for
+the radio, and an
 unknown member from a newer collector or node being ignored rather than costing
 the view a node (otter#148's rule: additive inside a known schema).
 

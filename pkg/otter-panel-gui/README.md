@@ -54,7 +54,8 @@ UI thread, and re-renders from it:
   per-node sessions — which read `-` because a node cannot count its own
   (its contract says `null` with the reason, and the detail pane shows that
   reason).
-- **Detail**: the node's contract — os and build, tailnet state, kit image and
+- **Detail**: the node's contract — os and build, tailnet state, power and whether
+  it has a radio (`wireless`/`wired`), kit image and
   service states, storage, uptime, last seen and age — plus an `Unreachable`
   banner carrying the transport's own sentence when the node stopped answering,
   and every field the node could not report with its reason.
