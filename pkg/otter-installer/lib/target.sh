@@ -695,6 +695,21 @@ firmware_mode() {
     firmware_mode_for "$([[ -d /sys/firmware/efi ]] && echo yes || echo no)"
 }
 
+# Which loader an install writes, from the same firmware mode the bootloader
+# phase forks on: the ESP gets systemd-boot, a legacy BIOS gets GRUB. A front end
+# renders this fact instead of offering a choice the console never asks about.
+boot_loader_for() {
+    case $1 in
+        uefi) printf 'systemd-boot' ;;
+        bios) printf 'grub' ;;
+        *) die "internal: firmware mode '$1' is neither uefi nor bios" ;;
+    esac
+}
+
+boot_loader() {
+    boot_loader_for "$(firmware_mode)"
+}
+
 # One line a person at the console can read back.
 firmware_summary() {
     if (( ${ENCRYPT:-0} )); then

@@ -373,6 +373,7 @@ person has answered anything) and no root beyond what reading the disks takes.
 {
   "schema": 1,
   "firmware": "uefi",                     # the mode the install would use
+  "bootloader": "systemd-boot",            # what that mode installs: "grub" on legacy BIOS
   "live_medium": "/dev/sdb" | null,        # the medium we booted from, if visible
   "disks": [                               # exactly list_target_disks
     {"dev": "/dev/vda", "size": "30G", "model": "QEMU HARDDISK",
@@ -388,6 +389,11 @@ person has answered anything) and no root beyond what reading the disks takes.
   "otter_roots": ["/dev/vda2"]             # partitions labelled otter-root
 }
 ```
+
+`bootloader` is the loader that firmware mode installs - `systemd-boot` on UEFI,
+`grub` on a legacy BIOS - so a window names the boot chain instead of asking
+about it, and `--describe` on a machine that booted the ISO through CSM says
+`grub` while the same machine in UEFI mode says `systemd-boot`.
 
 The guarantee that matters: **every refusal in this document is the sentence
 `lib/target.sh` would print**, not a re-wording. A front end that paraphrases a

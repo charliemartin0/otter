@@ -960,12 +960,13 @@ phase_bootloader() {
     ((KEEP_ESP)) && clean_esp_for_takeover "$TARGET/boot"
     install_kernel
     assert_initramfs_keymap
-    if [[ $FW == uefi ]]; then
-        install_boot_uefi "$uuid" "$DISK"
-        install_iso_boot_entry
-    else
-        install_boot_bios "$uuid" "$DISK"
-    fi
+    case $(boot_loader_for "$FW") in
+        systemd-boot)
+            install_boot_uefi "$uuid" "$DISK"
+            install_iso_boot_entry
+            ;;
+        grub) install_boot_bios "$uuid" "$DISK" ;;
+    esac
     assert_boot "$FW"
 }
 

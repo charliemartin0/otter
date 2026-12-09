@@ -3,11 +3,12 @@
 #
 # A front end (the graphical installer, a harness, a fleet script) shows the
 # same facts the console prints, and it must never decide any of them itself.
-# So this file serialises; it does not judge. Every string a person can act on
-# comes from lib/target.sh: a disk's or partition's refusal is target_problem's
-# sentence verbatim, an ESP's is esp_problem's / esp_room_problem's, and the
-# disk list is list_target_disks. If a rule changes there, a window that renders
-# this document changes with it.
+# So this file serialises; it does not judge. Every fact it prints comes from
+# lib/target.sh - the firmware mode, the loader the install writes (boot_loader),
+# the disk list (list_target_disks) - and every string a person can act on is
+# target_problem's sentence verbatim, an ESP's is esp_problem's /
+# esp_room_problem's. If a rule changes there, a window that renders this
+# document changes with it.
 #
 # jq is required, and the live image carries it (packages.x86_64) for
 # tailscale's own JSON; require_tools names it when it is missing.
@@ -89,8 +90,9 @@ _describe_esps() {
 # describe_json -> the whole document on stdout, formatted for a person to read
 # in a terminal and still a single JSON value for a program to parse.
 describe_json() {
-    local firmware live disks esps roots
+    local firmware loader live disks esps roots
     firmware=$(firmware_mode)
+    loader=$(boot_loader)
     live=$(live_medium_disk || true)
     disks=$(_describe_disks | jq -s -c '.')
     esps=$(_describe_esps | jq -s -c '.')
@@ -98,12 +100,14 @@ describe_json() {
     jq -n \
         --argjson schema "$DESCRIBE_SCHEMA" \
         --arg firmware "$firmware" \
+        --arg bootloader "$loader" \
         --arg live "$live" \
         --argjson disks "$disks" \
         --argjson esps "$esps" \
         --argjson roots "$roots" \
         '{schema: $schema,
           firmware: $firmware,
+          bootloader: $bootloader,
           live_medium: (if $live == "" then null else $live end),
           disks: $disks,
           esp_candidates: $esps,

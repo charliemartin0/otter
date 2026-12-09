@@ -96,6 +96,14 @@ expect_eq "firmware: no EFI evidence is BIOS" bios "$(firmware_mode_for no)"
 ( firmware_mode_for maybe ) >/dev/null 2>&1
 expect_rc "firmware: an unknown evidence value is refused" 1 $?
 
+# The loader is a fact a front end renders, so it is derived from the same
+# firmware mode the bootloader phase forks on, never assumed by the screen.
+expect_eq "firmware: a UEFI install writes systemd-boot" systemd-boot "$(boot_loader_for uefi)"
+expect_eq "firmware: a legacy BIOS install writes GRUB" grub "$(boot_loader_for bios)"
+
+( boot_loader_for maybe ) >/dev/null 2>&1
+expect_rc "firmware: an unknown mode has no loader" 1 $?
+
 expect_in "firmware: the UEFI summary names systemd-boot" "systemd-boot" "$(firmware_summary uefi)"
 expect_in "firmware: the BIOS summary names GRUB" "GRUB" "$(firmware_summary bios)"
 
@@ -1470,6 +1478,8 @@ json=$(describe_json)
 expect_eq "describe: the document parses" "ok" "$(jq -e . >/dev/null 2>&1 <<<"$json" && printf ok)"
 expect_eq "describe: it names its schema" "1" "$(jq -r '.schema' <<<"$json")"
 expect_eq "describe: the firmware mode the install would use" "uefi" "$(jq -r '.firmware' <<<"$json")"
+expect_eq "describe: the loader the install would write is boot_loader" \
+    "$(boot_loader)" "$(jq -r '.bootloader' <<<"$json")"
 expect_eq "describe: one whole disk" "1" "$(jq -r '.disks | length' <<<"$json")"
 expect_eq "describe: an untouched disk carries no refusal" "null" "$(jq -r '.disks[0].refusal' <<<"$json")"
 expect_eq "describe: the disk's free space in bytes" "536870912000" "$(jq -r '.disks[0].free_bytes' <<<"$json")"
