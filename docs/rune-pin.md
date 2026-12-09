@@ -12,9 +12,12 @@ one file: [`rune-pin.toml`](../rune-pin.toml) at the repo root.
 
 A crate that builds a window copies that block **verbatim** into its own
 `Cargo.toml`. Nothing else may name a revision:
-`scripts/check-rune-pin.sh` fails the build when a second one appears, and CI
-runs it as a preflight next to the package pins. Two Rune revisions in one
-distro means two window toolkits and two sets of bugs in the same image.
+`scripts/check-rune-pin.sh` fails the build when a second one appears, and
+`scripts/build-iso.sh` runs it as the first thing it does, before the package
+repo is built. It is deliberately **not** a workflow step: a release check that
+depends on a credential someone has to mint is a check that stops being run, and
+every ISO run already exercises it. Two Rune revisions in one distro means two
+window toolkits and two sets of bugs in the same image.
 
 ## Why a patch block at all
 
