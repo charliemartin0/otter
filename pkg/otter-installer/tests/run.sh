@@ -1546,6 +1546,41 @@ expect_eq "describe: the ESP candidates are esp_candidates'" "/dev/vda1" \
     "$(jq -r '.esp_candidates[0].dev' <<<"$json")"
 expect_eq "describe: and carry no refusal of their own" "null" \
     "$(jq -r '.esp_candidates[0].refusal' <<<"$json")"
+# A --keep-esp install is a takeover, and the confirm screen a person reads
+# before a disk is erased may only quote it: the sentence and the kept/deleted
+# partitions come from lib/target.sh, which is also what the console refuses on.
+expect_eq "describe: a takeover is available on this disk" "true" \
+    "$(jq -r '.disks[0].takeover.available' <<<"$json")"
+expect_eq "describe: and it keeps partition 1, the ESP" "/dev/vda1" \
+    "$(jq -r '.disks[0].takeover.keeps' <<<"$json")"
+expect_eq "describe: and names every partition it deletes" "/dev/vda2 /dev/vda3 /dev/vda4" \
+    "$(jq -r '.disks[0].takeover.deletes | join(" ")' <<<"$json")"
+expect_eq "describe: the confirm sentence is takeover_sentence's own" \
+    "$(takeover_sentence /dev/vda)" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json")"
+expect_eq "describe: the sentence opens with the partition it keeps" "true" \
+    "$(jq -r '.disks[0].takeover.sentence | startswith("/dev/vda1 (")' <<<"$json")"
+expect_in "describe: and says it is never formatted" "is kept and never formatted" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json")"
+expect_in "describe: and what replaces the disk" "systemd-boot with exactly one Otter entry" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json")"
+expect_eq "describe: an available takeover carries no refusal" "null" \
+    "$(jq -r '.disks[0].takeover.refusal' <<<"$json")"
+
+# The same disk with partition 1 not an ESP: the console would refuse
+# --keep-esp there, so the document has to as well, and with the same sentence.
+MACHINE[/dev/vda1]=$(part_line vda1 512M ext4 junk 0FC63DAF-8483-4772-8E79-3D69D8477DE4 '' vda 1)
+json_noesp=$(describe_json)
+refusal_noesp=$(takeover_refusal /dev/vda)
+MACHINE[/dev/vda1]=$(part_line vda1 512M vfat ESP "$ESP_TYPE" '' vda 1)
+expect_eq "describe: a disk whose partition 1 is not an ESP has no takeover" "false" \
+    "$(jq -r '.disks[0].takeover.available' <<<"$json_noesp")"
+expect_eq "describe: and carries the installer's refusal instead of a sentence" \
+    "$refusal_noesp" \
+    "$(jq -r '.disks[0].takeover.refusal' <<<"$json_noesp")"
+expect_eq "describe: with no sentence to quote" "null" \
+    "$(jq -r '.disks[0].takeover.sentence' <<<"$json_noesp")"
+
 # The encryption question is a capability plus the two role defaults, and neither
 # is a second copy of a rule: the refusal is encryption_refusal's sentence (the
 # one choose_encryption and prepare_encrypted_root die with) and the defaults

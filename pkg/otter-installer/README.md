@@ -385,6 +385,12 @@ the ISO. `--json` is accepted beside it for the family's habit
      "free": "20G", "free_bytes": 21474836480,
      "medium": false,                      # this disk carries the live session
      "refusal": null,                      # target_problem's sentence, or null
+     "takeover": {                         # the --keep-esp shape on this disk
+       "available": true,                  # takeover_refusal says nothing
+       "keeps": "/dev/vda1",               # partition 1, the ESP
+       "deletes": ["/dev/vda2", "/dev/vda3"],
+       "sentence": "…is kept and never formatted…",   # takeover_sentence
+       "refusal": null},
      "partitions": [                       # in table order
        {"dev": "/dev/vda1", "size": "1G", "fstype": "vfat", "label": "OTTER_ESP",
         "mountpoint": "", "parttype": "c12a7328-…", "is_esp": true,
@@ -405,6 +411,16 @@ the ISO. `--json` is accepted beside it for the family's habit
 about it, and `--describe` on a machine that booted the ISO through CSM says
 `grub` while the same machine in UEFI mode says `systemd-boot`.
 
+`takeover` is the confirm screen's paragraph before a disk is erased, and it is
+the installer's own: `available` is `takeover_refusal`'s verdict (UEFI, partition
+1 is an ESP, something else to replace), `keeps`/`deletes` name the partitions
+by the evidence in this same document, and `sentence` is `takeover_sentence`'s
+paragraph, which `show_plan` spells out as rows on the console. A window renders
+that sentence — it never assembles its own list of what goes — and does not start
+an install whose takeover this disk cannot take. The checks that need `sgdisk`,
+the live medium and a room measurement stay in `keeping_esp_problem`, which runs
+before the first write.
+
 `encryption` is the question a window may not ask twice: `supported` is whether
 this install can put its root in a LUKS2 container at all, `refusal` is the
 sentence the console dies with when it cannot (a BIOS boot, or a live image
@@ -419,8 +435,8 @@ The guarantee that matters: **every refusal in this document is the sentence
 the installer would print**, not a re-wording. A front end that paraphrases a
 refusal is a front end that lies about somebody's disk, so `tests/run.sh` asserts
 equality against the function itself - `target_problem`, `esp_problem`,
-`esp_room_problem`, `boot_loader`, `encryption_refusal`,
-`encryption_default_for_role`. The document is additive: a consumer may
+`esp_room_problem`, `boot_loader`, `takeover_refusal`, `takeover_sentence`,
+`encryption_refusal`, `encryption_default_for_role`. The document is additive: a consumer may
 ignore keys it does not know, and `schema` moves only when an existing key
 changes meaning.
 

@@ -41,6 +41,31 @@ _describe_partitions() {
     done < <(disk_partitions "$1")
 }
 
+# _describe_takeover <disk> -> the --keep-esp shape for that disk: what a
+# takeover keeps, what it deletes, and the installer's own sentence for a
+# confirm screen. `available` is the same rule the console refuses on
+# (takeover_refusal), and `sentence` is the paragraph show_plan spells out as
+# rows - a window renders it, never rewrites it.
+_describe_takeover() {
+    local disk=$1 refusal='' keeps='' sentence='' deletes
+    refusal=$(takeover_refusal "$disk" 2>/dev/null || true)
+    deletes=$(takeover_deletes "$disk" | cut -d'|' -f1 | jq -R -s -c 'split("\n") | map(select(. != ""))')
+    if [[ -z $refusal ]]; then
+        keeps=$(takeover_keeps "$disk")
+        sentence=$(takeover_sentence "$disk" 2>/dev/null || true)
+    fi
+    jq -nc \
+        --arg keeps "$keeps" \
+        --arg sentence "$sentence" \
+        --arg refusal "$refusal" \
+        --argjson deletes "$deletes" \
+        '{available: ($refusal == ""),
+          keeps: (if $keeps == "" then null else $keeps end),
+          deletes: $deletes,
+          sentence: (if $sentence == "" then null else $sentence end),
+          refusal: (if $refusal == "" then null else $refusal end)}'
+}
+
 # _describe_disks -> NDJSON, one object per whole disk the installer can see.
 #
 # list_target_disks' fifth field says whether the disk carries the live session.
@@ -48,12 +73,13 @@ _describe_partitions() {
 # comparing a device name: a stick is the medium, and a partition of a disk can
 # be too.
 _describe_disks() {
-    local dev size model free medium problem parts have
+    local dev size model free medium problem parts have takeover
     while IFS='|' read -r dev size model free medium; do
         [[ -n $dev ]] || continue
         problem=$(target_problem "$dev" 2>/dev/null || true)
         have=$(disk_free_bytes "$dev" 2>/dev/null || true)
         parts=$(_describe_partitions "$dev" | jq -s -c '.')
+        takeover=$(_describe_takeover "$dev")
         jq -nc \
             --arg dev "$dev" \
             --arg size "${size:-?}" \
@@ -63,12 +89,14 @@ _describe_disks() {
             --argjson free_bytes "${have:-0}" \
             --arg problem "$problem" \
             --argjson partitions "$parts" \
+            --argjson takeover "$takeover" \
             '{dev: $dev, size: $size,
               model: (if $model == "" or $model == "?" then null else $model end),
               free: $free,
               medium: ($medium == "yes"),
               free_bytes: $free_bytes,
               refusal: (if $problem == "" then null else $problem end),
+              takeover: $takeover,
               partitions: $partitions}'
     done < <(list_target_disks)
 }

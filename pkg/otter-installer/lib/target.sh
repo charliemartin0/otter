@@ -426,6 +426,71 @@ describe_partition() {
     printf '%s, %s' "$size" "$what"
 }
 
+# --- the takeover shape: --keep-esp, in the installer's own words -------------
+#
+# A --keep-esp install is a takeover: partition 1 (the ESP) survives, every
+# partition after it goes, and the space becomes one root plus the ISO partition
+# at the end. show_plan() prints that as labelled rows, --describe carries the
+# same facts and one sentence, and a window quotes the sentence instead of
+# paraphrasing the rule. These read only what --describe already reads - the
+# firmware mode and each partition's type GUID - so a front end can gate its
+# confirm screen on the same rule the console applies before anything is
+# written; keeping_esp_problem() adds the checks that need sgdisk, the live
+# medium and a measurement of free room on top.
+
+# takeover_refusal <disk> -> why --keep-esp cannot take over that disk, in the
+# installer's words, or nothing when it can.
+takeover_refusal() {
+    local disk=$1 first count=0 dev
+    if [[ ${FW:-$(firmware_mode)} != uefi ]]; then
+        printf 'a --keep-esp install needs UEFI: the ESP it keeps is an EFI system partition'
+        return 0
+    fi
+    first=$(part_path "$disk" 1)
+    if ! device_attrs "$first" 2>/dev/null || ! is_esp_type "${DEV_PARTTYPE:-}"; then
+        printf 'partition 1 of %s is not an EFI system partition' "$disk"
+        return 0
+    fi
+    while IFS= read -r dev; do
+        if [[ -n $dev ]]; then count=$((count + 1)); fi
+    done < <(disk_partitions "$disk")
+    if ((count <= 1)); then
+        printf '%s has no other partition to replace: install onto a blank disk instead' "$disk"
+    fi
+    return 0
+}
+
+# takeover_keeps <disk> -> the partition a takeover keeps: partition 1, the ESP.
+takeover_keeps() { part_path "$1" 1; }
+
+# takeover_deletes <disk> -> one "<dev>|<description>" line per partition a
+# takeover deletes, in table order: everything after the partition it keeps.
+takeover_deletes() {
+    local disk=$1 keeps dev
+    keeps=$(takeover_keeps "$disk")
+    while IFS= read -r dev; do
+        [[ -n $dev ]] || continue
+        [[ $dev == "$keeps" ]] && continue
+        printf '%s|%s\n' "$dev" "$(describe_partition "$dev")"
+    done < <(disk_partitions "$disk")
+}
+
+# takeover_sentence <disk> -> the whole takeover as one paragraph, for a confirm
+# screen that must not paraphrase it: what survives, what goes, and what
+# replaces them. show_plan() spells the same facts out as rows.
+takeover_sentence() {
+    local disk=$1 keeps goes='' dev desc root iso
+    keeps=$(takeover_keeps "$disk")
+    root=$(part_path "$disk" 2)
+    iso=$(part_path "$disk" 3)
+    while IFS='|' read -r dev desc; do
+        [[ -n $dev ]] || continue
+        goes+="${goes:+, }$dev ($desc)"
+    done < <(takeover_deletes "$disk")
+    printf '%s (%s) is kept and never formatted. Every other partition on %s is deleted, with everything on it: %s. That space becomes one Otter root at %s and a %s FAT32 OTTERISO partition at %s, at the end of the disk. The kept ESP'"'"'s previous loaders, UKIs and menus are removed, and systemd-boot with exactly one Otter entry is written.' \
+        "$keeps" "$(describe_partition "$keeps")" "$disk" "${goes:-nothing}" "$root" "$ISO_PART_SIZE" "$iso"
+}
+
 # ---------------------------------------------------------------------------
 # What a whole-disk install destroys. A person is about to lose every partition
 # on the disk, and "erased completely" is not the same sentence as "this disk
@@ -827,17 +892,14 @@ keep_esp_layout() {
 
 # keeping_esp_problem <disk> -> why this disk cannot take a --keep-esp install.
 keeping_esp_problem() {
-    local disk=$1 rows p1 fstype
-    [[ ${FW:-} == uefi ]] ||
-        { printf 'a --keep-esp install needs UEFI: the ESP it keeps is an EFI system partition\n'; return 1; }
+    local disk=$1 p1 problem
+    # The firmware, the kept partition and "there is something else to replace"
+    # are takeover_refusal's, so the document and the console refuse for the same
+    # reason; what is left needs a table, the live medium and a measurement.
+    problem=$(takeover_refusal "$disk")
+    [[ -z $problem ]] || { printf '%s\n' "$problem"; return 1; }
     device_attrs "$disk" || { printf '%s cannot be read\n' "$disk"; return 1; }
     [[ $DEV_TYPE == disk ]] || { printf '%s is not a whole disk\n' "$disk"; return 1; }
-    # By GUID, not by sgdisk's column: the tool prints the size in two fields
-    # ("512.0 MiB"), so a column number is a guess that a 1 GiB row breaks.
-    sgdisk -i 1 "$disk" 2>/dev/null | grep -qi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ||
-        { printf 'partition 1 of %s is not an EFI system partition\n' "$disk"; return 1; }
-    rows=$(partition_table_rows "$(gpt_table "$disk")" | wc -l)
-    ((rows > 1)) || { printf '%s has no other partition to replace: install onto a blank disk instead\n' "$disk"; return 1; }
     live_iso_kernel >/dev/null ||
         { printf 'the live medium carries no kernel to put on the ISO partition: boot an image that has one\n'; return 1; }
     esp_room_problem "$(part_path "$disk" 1)" >/dev/null ||
