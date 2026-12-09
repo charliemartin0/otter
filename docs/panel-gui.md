@@ -60,7 +60,7 @@ Built and rendered on `otter-client` (CachyOS, no display server, no GPU flags)
 against the pinned Rune revision:
 
     cargo build -p otter-panel-gui
-    cargo test  -p otter-panel-gui     # 7 passed
+    cargo test  -p otter-panel-gui     # 8 passed
     OTTER_PANEL_SOCKET=<fixture socket> otter-panel-gui --snap panel.png
     # --scene stale  selects the first unreachable node   (stale.png)
     # --scene client selects the first client, which has a battery (client-power.png)
@@ -80,7 +80,9 @@ block` — unknown, which is not the same as battery-less.
 The unit tests cover the parsing and the honest-rendering rules: a full view, an
 unreachable node keeping its report/error/age, a machine off the tailnet with a
 cached list, no API key as `not configured` with no zero, the formatters, and a
-node with no sessions reading `not reported`, and the three power states.
+node with no sessions reading `not reported`, the three power states, and an
+unknown member from a newer collector or node being ignored rather than costing
+the view a node (otter#148's rule: additive inside a known schema).
 
 **Not proven**: a live two-node tailnet, and the real Capy API (this machine has
 no key). The window has only ever read the collector's own output through a
