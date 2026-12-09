@@ -171,6 +171,12 @@ EOF
 chmod 0755 "$stub"/*
 
 export PATH=$stub:$PATH
+# The stubs are this machine's Otter commands for the run: the suite must not
+# read /usr/bin, where a device that runs Otter really has otter-client,
+# otter-holt and otter-update. The seam is the product's (resolve.sh), and it is
+# also how a test says "this machine has no otter-update" without racing the
+# host's copy.
+export OTTER_BIN_DIR=$stub
 export OTTER_HOLT_CONF=/nonexistent
 OTTER_AGENT_USER=$(id -un)
 export OTTER_AGENT_USER
@@ -350,10 +356,9 @@ expect_in "server: says what to do about it" "pacman -Sy" "$out"
 
 # --- a machine without otter-update cannot check, and says so -----------
 server_ok
-mv "$stub/otter-update" "$state/otter-update.hidden"
-out=$("$status" --check update 2>&1)
+mkdir -p "$state/no-bin"
+out=$(OTTER_BIN_DIR=$state/no-bin "$status" --check update 2>&1)
 rc=$?
-mv "$state/otter-update.hidden" "$stub/otter-update"
 expect_eq "server --check update: a missing otter-update is unknown, not healthy" 1 "$rc"
 expect_in "server --check update: names the missing package" "otter-update is not installed" "$out"
 expect_in "server --check update: names the fix" "pacman -S otter-update" "$out"
@@ -705,6 +710,8 @@ mutation "a kit that is absent" '.kit = {"present":false,"image":null,"version":
 
 # --- a machine with no role at all ---------------------------------------
 export OTTER_HOST_CONF=$here/.no-such-host-conf
+mkdir -p "$state/no-bin"
+export OTTER_BIN_DIR=$state/no-bin
 export OTTER_CLIENT_STATUS=$here/status-client.json
 out=$("$status" 2>&1)
 expect_eq "unknown role: exit 2" 2 $?
