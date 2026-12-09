@@ -1473,6 +1473,29 @@ LSBLK_OUT=$(printf '%s\n' \
 DISK_FREE=500G
 disk_free_bytes() { printf '%s' $((500 * 1024 * 1024 * 1024)); }
 
+# A command's interface is tested by running the real command (CREW: a stub that
+# accepts anything proves nothing), so build the installed layout the package
+# ships - bin/ plus lib/otter-installer/ - and run the plan's invocation in it.
+# This also pins that --describe needs no console, no root and none of the
+# install tools: it reads devices and prints, so it must work on a machine that
+# is not the live ISO.
+inst=$tmp/inst
+install -d "$inst/bin" "$inst/lib/otter-installer"
+install -m 0755 "$here/../otter-installer" "$inst/bin/otter-installer"
+install -m 0644 "$lib"/*.sh "$inst/lib/otter-installer/"
+
+"$inst/bin/otter-installer" --describe --json >"$tmp/describe.json" 2>"$tmp/describe.err"
+expect_rc "describe: the plan's invocation, --describe --json, exits 0" 0 $?
+expect_eq "describe: the real command prints the document" "1" \
+    "$(jq -r '.schema' "$tmp/describe.json" 2>/dev/null)"
+expect_eq "describe: and it names the loader the install would write" "$(boot_loader)" \
+    "$(jq -r '.bootloader' "$tmp/describe.json" 2>/dev/null)"
+
+"$inst/bin/otter-installer" --json >/dev/null 2>"$tmp/json.err"
+expect_rc "describe: --json on its own is refused, not ignored" 1 $?
+expect_in "describe: and the refusal says why" "--json is only meaningful with --describe" \
+    "$(cat "$tmp/json.err")"
+
 json=$(describe_json)
 
 expect_eq "describe: the document parses" "ok" "$(jq -e . >/dev/null 2>&1 <<<"$json" && printf ok)"

@@ -367,7 +367,12 @@ as flags. Two interfaces exist so it never has to decide anything itself.
 
 **`--describe`** prints this machine as one JSON document and exits. It reads
 block devices and writes nothing; it needs no console (a front end asks before a
-person has answered anything) and no root beyond what reading the disks takes.
+person has answered anything), no root beyond what reading the disks takes, and
+none of the live ISO's install tools - `sgdisk`, `pacstrap`, `arch-chroot`,
+`genfstab` - so it answers on an installed machine or a CI runner as well as on
+the ISO. `--json` is accepted beside it for the family's habit
+(`otter-status --json`); the document is JSON either way, and `--json` without
+`--describe` is refused rather than ignored.
 
 ```
 {

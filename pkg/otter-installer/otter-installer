@@ -58,6 +58,7 @@ PHASE_FILE=$RUN_DIR/installer.phase
 TAKEOVER=0
 AUTO=0
 DESCRIBE=0
+JSON=0
 PROGRESS_FD=
 RESUME=0
 FORCE=0
@@ -106,11 +107,14 @@ bootloader) and ends on a screen that says what the machine does next.
   --auto              install without a console, taking the same defaults on
                       the same code path (the first disk, role server, host
                       name otter). Combine with --disk/--role/--hostname.
-  --describe          print this machine as one JSON document - disks, their
-                      partitions, every refusal the installer would make, the
-                      ESP candidates and the otter roots on the machine - and
-                      exit. It reads, never writes, and needs no console: a
-                      graphical front end renders this instead of asking.
+  --describe [--json] print this machine as one JSON document - disks, their
+                      partitions, the firmware mode and the loader it installs,
+                      every refusal the installer would make, the ESP candidates
+                      and the otter roots on the machine - and exit. It reads,
+                      never writes, and needs no console: a graphical front end
+                      renders this instead of asking. --json is accepted beside
+                      it as part of the family's habit (otter-status --json); the
+                      document is JSON either way.
   --progress-fd N     write one JSON line per phase start, finish and failure
                       to file descriptor N, so a front end can follow an
                       install it started. Without it the console output is
@@ -201,6 +205,18 @@ require_tools() {
         command -v "$tool" >/dev/null 2>&1 ||
             warn "$tool is missing from the live environment: its install step will fail"
     done
+}
+
+# --describe reads block devices and prints JSON: it needs the commands that read
+# devices, not the ones that install a system, so it works on a machine that is
+# not the live ISO - a window on an installed box, a harness, CI.
+require_describe_tools() {
+    local tool missing=()
+    for tool in blkid lsblk findmnt jq; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    ((${#missing[@]} == 0)) ||
+        die "cannot describe this machine: ${missing[*]} is not installed"
 }
 
 acquire_lock() {
@@ -1221,6 +1237,7 @@ parse_args() {
         case $1 in
             --auto) AUTO=1 ;;
             --describe) DESCRIBE=1 ;;
+            --json) JSON=1 ;;
             --progress-fd)
                 shift
                 PROGRESS_FD=${1:-}
@@ -1293,15 +1310,24 @@ parse_args() {
     done
 }
 
+# --json is a modifier, not a mode: it means nothing to an install, so saying it
+# without --describe is a caller's mistake worth naming rather than ignoring.
+check_args() {
+    if ((JSON)) && (( ! DESCRIBE )); then
+        die "--json is only meaningful with --describe: the document is the JSON"
+    fi
+}
+
 main() {
     parse_args "$@"
+    check_args
 
     # --describe is the one mode that needs neither a console nor root: a front
     # end asks what the machine is before a person has answered anything. It
     # only reads block devices, so a caller without permission gets the refusal
     # strings ("cannot be read") rather than a crash.
     if ((DESCRIBE)); then
-        require_tools
+        require_describe_tools
         describe_json
         return 0
     fi
