@@ -177,27 +177,40 @@ otter-panel
 github-cli
 aws-cli-v2" "$(server_role_packages)"
 
-# --- the server's firmware (#74) -------------------------------------------
-# A server is headless, and until #74 the installer read that as "no firmware at
-# all" - which also meant no Wi-Fi, so a cupboard machine with no ethernet
-# socket could not join the network, pair, be reached or be installed. Its list
-# is the Wi-Fi half and the regulatory database, and nothing a headless machine
-# has no hardware for.
-expect_eq "server firmware: the Wi-Fi families and the regulatory database" \
+# --- the server's firmware (#74, #177) -------------------------------------
+# #74: a server is headless, and the installer read that as "no firmware at all"
+# - which also meant no Wi-Fi, so a cupboard machine with no ethernet socket
+# could not join the network, pair, be reached or be installed. That half is the
+# Wi-Fi families and the regulatory database, and it follows the radio.
+#
+# #177: the same role-shaped reasoning kept the GPU families off a server, and
+# the server was the machine whose only display was an RTX 3090: without
+# linux-firmware-nvidia nouveau cannot train its DisplayPort link and the
+# installed machine boots to a black screen. A role is not a statement about
+# hardware, so the GPU families are unconditional and the Wi-Fi half is not.
+expect_eq "server firmware: the GPU families, whatever the role is called" \
+    "linux-firmware-nvidia
+linux-firmware-amdgpu" "$(server_firmware_packages)"
+expect_eq "server firmware: the Wi-Fi half, chosen by the radio" \
     "linux-firmware-atheros
 linux-firmware-broadcom
 linux-firmware-intel
 linux-firmware-mediatek
 linux-firmware-realtek
-wireless-regdb" "$(server_firmware_packages)"
-expect_eq "server firmware: no GPU or Bluetooth package" "" \
-    "$(server_firmware_packages | grep -E '^(linux-firmware-(amdgpu|nvidia|other)|bluez)' || true)"
+wireless-regdb" "$(server_wifi_firmware_packages)"
+expect_eq "server firmware: no Bluetooth or leftover package in either list" "" \
+    "$(for list in server_firmware_packages server_wifi_firmware_packages; do "$list"; done | grep -E '^(bluez|linux-firmware-other)' || true)"
 expect_eq "server firmware: the linux-firmware meta is not pulled in" "" \
-    "$(server_firmware_packages | grep -x linux-firmware || true)"
-expect_eq "server firmware: a client-only GPU family stays off the server" "" \
-    "$(server_firmware_packages | grep -x linux-firmware-amdgpu || true)"
+    "$(for list in server_firmware_packages server_wifi_firmware_packages; do "$list"; done | grep -x linux-firmware || true)"
 expect_eq "server firmware: the server's base list carries no firmware either" "" \
     "$(for fw in uefi bios; do base_packages "$fw"; done | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
+# The live medium is the same failure one boot earlier: the console cannot be
+# drawn on the card the machine has, so the window has no device to take.
+live=$here/../../../profiles/otter/packages.x86_64
+expect_eq "live ISO: linux-firmware-nvidia is on the medium" \
+    "linux-firmware-nvidia" "$(grep -x linux-firmware-nvidia "$live" || true)"
+expect_eq "live ISO: linux-firmware-amdgpu is on the medium" \
+    "linux-firmware-amdgpu" "$(grep -x linux-firmware-amdgpu "$live" || true)"
 
 # --- firmware follows the hardware, not the role ---------------------------
 # #74 gave every server the Wi-Fi families, a machine with a cable included, and
@@ -245,8 +258,16 @@ expect_rc "firmware: the wired machine again, with every radio gone" 1 $?
 
 # And the decision has to be the one the install makes: the server path asks
 # the hardware, and its assertion says so in the direction that matters.
-grep -q 'if ! has_wireless_hardware; then' "$here/../lib/firmware.sh"
+grep -q 'if has_wireless_hardware; then' "$here/../lib/firmware.sh"
 expect_rc "firmware: a server with no radio skips the Wi-Fi half" 0 $?
+# ...and the GPU families are outside that decision: #177 is the server whose
+# only display was the card whose firmware the role had ruled out.
+expect_in "firmware: the GPU families are installed before the radio decides" \
+    "install_firmware server-firmware.packages" \
+    "$(sed -n '/^install_server_firmware()/,/if has_wireless_hardware/p' "$here/../lib/firmware.sh")"
+expect_in "firmware: the server's assertion checks the GPU families" \
+    'for dir in nvidia amdgpu; do' \
+    "$(sed -n '/^assert_server_firmware()/,/^}/p' "$here/../lib/firmware.sh")"
 expect_in "firmware: and says why on the console" "no wireless hardware on this machine" \
     "$(grep -F 'no wireless hardware on this machine' "$here/../lib/firmware.sh")"
 expect_in "firmware: a radio-less server must not carry the Wi-Fi families" \

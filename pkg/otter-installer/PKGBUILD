@@ -59,8 +59,11 @@ package() {
     install -Dm0644 "$startdir/files/desktop.packages" "$pkgdir/usr/share/otter/installer/desktop.packages"
     # The client role's firmware, likewise data: the same preflight resolves it.
     install -Dm0644 "$startdir/files/client-firmware.packages" "$pkgdir/usr/share/otter/installer/client-firmware.packages"
-    # And the server's, which is the Wi-Fi half (#74): the same preflight.
+    # And the server's two: the GPU families every server gets (otter#177), and
+    # the Wi-Fi half a machine with a radio needs (#74). Both go through the same
+    # preflight, because a name that left the repos fails after the disk is wiped.
     install -Dm0644 "$startdir/files/server-firmware.packages" "$pkgdir/usr/share/otter/installer/server-firmware.packages"
+    install -Dm0644 "$startdir/files/server-wifi-firmware.packages" "$pkgdir/usr/share/otter/installer/server-wifi-firmware.packages"
 
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-installer/README.md"
 

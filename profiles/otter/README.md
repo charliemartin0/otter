@@ -48,11 +48,22 @@ DNS to it (`airootfs/etc/NetworkManager/conf.d/10-otter.conf`), so the image
 resolves names the same way an installed machine does.
 
 The image carries the firmware the machine being installed needs - the five
-Wi-Fi families and `wireless-regdb` - because the machine that boots the ISO is
-the machine that will use them. It adds about 250 MiB of already-compressed
-blobs: the image is ~828 MB against 554 MB before. That is the measured price of
-a live environment that can associate, and the reason the default build does not
-also carry an offline copy of everything an install downloads.
+Wi-Fi families, `wireless-regdb`, and since otter#177 the two GPU families whose
+absence stops a card from scanning out at all (`linux-firmware-nvidia`,
+`linux-firmware-amdgpu`) - because the machine that boots the ISO is the machine
+that will draw its screen. The Wi-Fi half adds about 250 MiB of
+already-compressed blobs and the GPU half about 128 MiB more. That is the
+measured price of a live environment that can associate and draw, and the reason
+the default build does not also carry an offline copy of everything an install
+downloads.
+
+The GPU families are not an acceleration feature on the live medium: a console
+that cannot be drawn is a black screen (otter#177). `linux-firmware-nvidia` is
+what lets `nouveau` train a DisplayPort link on an NVIDIA card, and the amdgpu
+blobs are what let a Radeon initialise instead of failing `early_init` and taking
+the console with it. The Intel family stays off the live medium: `i915` and `xe`
+bring a panel up without their blobs and lose acceleration, not the display, and
+that package is 150 MiB.
 
 `en*`, `eth*` and `usb*` devices come up on DHCP with no command typed (a USB
 adapter or a tethered phone is a normal way to install a machine with no

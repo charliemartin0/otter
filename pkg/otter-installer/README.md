@@ -244,10 +244,15 @@ the list has to name Arch's per-vendor splits explicitly; `assert_client_firmwar
 then resolves the target's own `iwlwifi` firmware names against
 `/usr/lib/firmware` (zstd-compressed, so `x.ucode.zst` counts) and checks the
 GPU and Wi-Fi families are on disk. `assert_server_firmware` is the other half,
-rewritten by #74: a server target must carry the Wi-Fi families and
-`regulatory.db` - a headless machine in a cupboard with no socket joins Wi-Fi or
-it cannot be reached at all - and must not carry a Bluetooth daemon, which it has
-no hardware for. The two lists are separate files for exactly that reason.
+rewritten by #74 and #177. A server target must always carry the two GPU families
+(`files/server-firmware.packages`): the server #177 was found on had an RTX 3090
+as its only display, and without `linux-firmware-nvidia` nouveau cannot train its
+DisplayPort link, so it booted to a black screen - a role is not a statement
+about hardware. It must also carry the Wi-Fi families and `regulatory.db` when
+the machine has a radio (`files/server-wifi-firmware.packages`) - a headless
+machine in a cupboard with no socket joins Wi-Fi or it cannot be reached at all -
+and it must not carry either of those without a radio, or a Bluetooth daemon,
+which nothing on it pairs with. The files are separate for exactly that reason.
 `assert_client_install` checks that what it just installed is the thing that will
 boot: the CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf`
 exists, and the target's `/etc/ssh/ssh_config` actually includes

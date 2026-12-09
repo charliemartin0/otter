@@ -1,0 +1,33 @@
+# otter-installer: the Wi-Fi firmware a server needs, installed only when the
+# machine in front of the installer has a radio.
+#
+# Until #74 a server target had systemd-networkd and one wired DHCP file
+# (files/20-wired.network). A server in a cupboard with no ethernet socket
+# therefore could not join the network - so it could not pair, could not be
+# reached, and could not be installed. What that needs is the same Wi-Fi families
+# a client gets:
+#
+#   intel      iwlwifi (the commonest mini-PC and laptop card). The package also
+#              carries the i915/xe GPU blobs; that is the price of Intel Wi-Fi,
+#              not a mistake in this list.
+#   atheros    ath10k, ath11k, ath12k
+#   broadcom   brcmfmac
+#   mediatek   mt76, rt2x00
+#   realtek    rtw88, rtw89
+#
+# This half is chosen by hardware and not by role (has_wireless_hardware): the
+# five families are ~250 MiB that would load onto nothing on a machine with a
+# cable, and assert_server_firmware fails the install if they turn up without a
+# radio. The other half - the GPU families a server always gets - is
+# server-firmware.packages, and it is not chosen by anything, because a role
+# cannot tell you whether the machine has a display (otter#177).
+linux-firmware-atheros
+linux-firmware-broadcom
+linux-firmware-intel
+linux-firmware-mediatek
+linux-firmware-realtek
+
+# The channel and power limits per country, which cfg80211 reads before it will
+# let a Wi-Fi device transmit. An optional dependency of the kernel for the same
+# reason linux-firmware is, so it has to be named. Pulls in `iw`.
+wireless-regdb

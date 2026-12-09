@@ -7,23 +7,27 @@
 # linux-firmware as an *optional* dependency of itself, so an installed machine
 # gets none of it unless a list names it - which is the gap #79 was found in.
 #
-# The server is not exempt. Since #74 a server target gets Wi-Fi too
-# (files/server-firmware.packages: the five Wi-Fi families and the regulatory
-# database, without the GPU and Bluetooth halves), because a server in a
-# cupboard with no ethernet socket could otherwise not join the network at all -
-# and a machine that cannot reach the network cannot pair, cannot be reached and
-# cannot be installed.
+# The server is not exempt, and its two lists answer two different questions.
 #
-# What the installer installs follows the machine in front of it, not the role
-# (has_wireless_hardware). A server with no radio gets none of the Wi-Fi families
-# and no regulatory database - around 250 MiB that would drive nothing - and
-# assert_server_firmware fails the install if they turn up anyway. A server with
-# a radio still gets all of it, which is the #74 case and the reason this is a
-# hardware test and not a role test.
+# The GPU families (files/server-firmware.packages: nvidia and amdgpu) are
+# unconditional, because the role cannot tell you whether the machine has a
+# display: the server this was found on had an RTX 3090 as its only one, and
+# without linux-firmware-nvidia nouveau could not train its DisplayPort link and
+# the installed machine booted to a black screen (otter#177). A Radeon that
+# cannot load its blobs fails early_init, and a failed second card must not take
+# the console with it either.
 #
-# The live image carries none of this (profiles/otter/packages.x86_64 is the
-# live environment's own list, and it does carry the Wi-Fi families for the
-# install itself).
+# The Wi-Fi half (files/server-wifi-firmware.packages: the five Wi-Fi families and
+# the regulatory database) follows the machine, not the role
+# (has_wireless_hardware). Since #74 a server target can join a wireless network,
+# because a server in a cupboard with no ethernet socket otherwise cannot pair,
+# cannot be reached and cannot be installed. A server with no radio gets none of
+# those five - around 250 MiB that would drive nothing - and assert_server_firmware
+# fails the install if they turn up anyway.
+#
+# The live image carries its own list (profiles/otter/packages.x86_64), and since
+# otter#177 that list has the two GPU families too: the live console draws the
+# only screen on a machine whose card needs them before it can scan out.
 #
 # Each package list is a data file (files/*-firmware.packages) for the same
 # reason the desktop's is: the CI preflight resolves it against the same repos
@@ -40,8 +44,11 @@ firmware_list() {
 
 firmware_packages() { firmware_list client-firmware.packages client; }
 
-# The server's list is shorter on purpose: see files/server-firmware.packages.
+# A server installs two lists, and the difference between them is what the two
+# files document: the GPU families are unconditional, the Wi-Fi half is not.
 server_firmware_packages() { firmware_list server-firmware.packages server; }
+
+server_wifi_firmware_packages() { firmware_list server-wifi-firmware.packages server; }
 
 # install_firmware <file> <label> <what it buys> -> the target, with retries.
 #
@@ -118,22 +125,22 @@ install_client_firmware() {
     assert_client_firmware
 }
 
-# A server's firmware is the Wi-Fi half, and it is installed after the role's
-# packages because otter-wifi and NetworkManager have to be there for the
-# assertion below to mean anything.
+# A server's firmware, installed after the role's packages because otter-wifi and
+# NetworkManager have to be there for the assertion below to mean anything.
 #
-# Skipped whole on a server with no radio: the five families are ~250 MiB that
-# would load onto nothing, and a headless machine with a cable should not carry
-# them because its role is called server. The assertion still runs, and on this
-# path it checks that they stayed out.
+# The GPU families always: a server is a machine, and this one's only display was
+# an RTX 3090 whose nouveau could not scan out without linux-firmware-nvidia
+# (otter#177). The Wi-Fi half only on a machine with a radio, because those five
+# families are ~250 MiB that would load onto nothing on a box with a cable.
 install_server_firmware() {
-    if ! has_wireless_hardware; then
-        info "server firmware: no wireless hardware on this machine (no radio on the bus, no wireless interface), so the Wi-Fi families and the regulatory database are not installed"
-        assert_server_firmware
-        return 0
-    fi
     install_firmware server-firmware.packages server \
-        "the Wi-Fi families and the regulatory database, no GPU or Bluetooth firmware"
+        "GPU firmware (nvidia, amdgpu) whatever the role: a server can be the machine whose only display is a card that needs it"
+    if has_wireless_hardware; then
+        install_firmware server-wifi-firmware.packages server \
+            "the Wi-Fi families and the regulatory database"
+    else
+        info "server firmware: no wireless hardware on this machine (no radio on the bus, no wireless interface), so the Wi-Fi families and the regulatory database are not installed"
+    fi
     assert_server_firmware
 }
 
@@ -208,13 +215,14 @@ done
 EOF
 }
 
-# The server's half of the decision, rewritten by #74: a headless machine gets
-# the Wi-Fi firmware it needs and none of the Bluetooth or GPU halves it does
-# not, and the network stack that makes the firmware usable has to be there.
+# The server's half of the decision, rewritten twice: #74 made a server's Wi-Fi
+# follow the radio instead of the role, and #177 stopped reading the role as a
+# statement about graphics. A machine's GPU firmware is unconditional, because the
+# failure it prevents is a black screen on first boot and no console can name it.
 #
-# Since #74's premise was checked against real hardware, the Wi-Fi half follows
-# the radio: with one, it has to have arrived; without one, it has to be absent,
-# which is the half of "firmware follows hardware" a role test could never state.
+# The Wi-Fi half still follows the radio: with one, it has to have arrived;
+# without one, it has to be absent, which is the half of "firmware follows
+# hardware" a role test could never state.
 assert_server_firmware() {
     local wifi=no
     has_wireless_hardware && wifi=yes
@@ -224,6 +232,16 @@ assert_server_firmware() {
     in_target <<EOF
 set -euo pipefail
 fail() { printf 'ERROR: %s\n' "\$*" >&2; exit 3; }
+
+# The GPU families are never conditional, so the check for them is the same
+# whether the machine has a radio or not. A directory is the evidence: pacman's
+# database would say the package is there, and what nouveau and amdgpu read is
+# the file (zstd-compressed, so the family directory is the bar, as on a client).
+family() { [[ -d /usr/lib/firmware/$1 ]] && [[ -n $(ls -A "/usr/lib/firmware/$1" 2>/dev/null) ]]; }
+for dir in nvidia amdgpu; do
+    family "\$dir" ||
+        fail "the server target has no \$dir firmware: a card of that family cannot initialise, and a machine whose only display is that card boots to a black screen"
+done
 
 # Firmware with nothing to drive it would be a dead weight, and a wired server
 # never notices: these three are what turn a Wi-Fi blob into a link.
@@ -249,8 +267,8 @@ else
 fi
 
 # The client's extras, by name against what the target actually has installed,
-# so a package pulled in by something else is caught too: a server is headless
-# and has no business carrying a Bluetooth daemon.
+# so a package pulled in by something else is caught too: nothing on a server
+# pairs anything.
 for pkg in bluez bluez-utils; do
     if printf '%s\n' "\$present" | grep -qxF -- "\$pkg"; then
         fail "the server target has \$pkg installed: Bluetooth is a client's feature"
@@ -258,8 +276,8 @@ for pkg in bluez bluez-utils; do
 done
 EOF
     if [[ $wifi == yes ]]; then
-        info "server target: Wi-Fi firmware, NetworkManager and otter-wifi (no Bluetooth, no GPU firmware)"
+        info "server target: GPU firmware (nvidia, amdgpu), Wi-Fi firmware, NetworkManager and otter-wifi (no Bluetooth)"
     else
-        info "server target: no wireless hardware, so no Wi-Fi firmware; NetworkManager and otter-wifi are there for a cable"
+        info "server target: GPU firmware (nvidia, amdgpu); no wireless hardware, so no Wi-Fi firmware; NetworkManager and otter-wifi are there for a cable"
     fi
 }

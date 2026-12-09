@@ -35,10 +35,26 @@ otter-installer-gui
 networkmanager
 otter-wifi
 
-# The firmware the machine being installed needs, on the machine doing the
-# installing: Wi-Fi only, because a live console runs no accelerated graphics.
-# Arch splits linux-firmware per vendor and these five are the Wi-Fi families; an
-# image carrying Intel alone would install on Intel laptops and nothing else.
+# GPU firmware, because the live console draws the only screen on a machine with
+# a discrete card. linux-firmware-nvidia is the blobs nouveau loads before it can
+# put a picture on an NVIDIA card - nvidia/<chip>/acr and gr for the legacy init
+# on Ampere, and the GSP firmware - and without it nouveau fails its DisplayPort
+# link training, the console stays on the firmware framebuffer, and the window
+# has no card to take (otter#175/#177). linux-firmware-amdgpu is the same for a
+# Radeon: an AMD card does not initialise at all without it.
+#
+# These two, and not the Intel family: i915 and xe bring a panel up without their
+# blobs (acceleration is what they lose), so 150 MiB of `linux-firmware-intel`
+# buys the live medium nothing it cannot do. The two families below are the ones
+# whose absence stops a card initialising, which on a machine whose only display
+# is that card is a black screen and not a missing feature.
+linux-firmware-nvidia
+linux-firmware-amdgpu
+
+# Wi-Fi firmware, because this machine installs the target over the network it
+# has to join first. Arch splits linux-firmware per vendor and these five are the
+# Wi-Fi families; an image carrying Intel alone would install on Intel laptops
+# and nothing else.
 linux-firmware-intel
 linux-firmware-atheros
 linux-firmware-broadcom

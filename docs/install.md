@@ -491,16 +491,31 @@ no audio at all (otter#169). The UCM configuration that describes the codecs
 arrives anyway: `alsa-ucm-conf` is a hard dependency of `alsa-lib`, which
 `pipewire-alsa` installs.
 
-A **server installs the Wi-Fi half of it and nothing else** (otter#74,
-[`files/server-firmware.packages`](../pkg/otter-installer/files/server-firmware.packages)):
+A **server installs two lists**, and the difference between them is the two bugs
+that taught us where a role stops being information (otter#74, otter#177).
+
+**Every server gets the GPU families**
+([`files/server-firmware.packages`](../pkg/otter-installer/files/server-firmware.packages)):
+`linux-firmware-nvidia` and `linux-firmware-amdgpu`. A role is not a statement
+about hardware. The server otter#177 was found on had an RTX 3090 as its only
+display, and without `linux-firmware-nvidia` nouveau cannot train its DisplayPort
+link, so the installed machine booted to a black screen — the same absence the
+live medium showed as `DP link training failed, ret -1` before the installer
+window had a card to draw on. A second Radeon that cannot load its blobs fails
+`early_init`, and a failed second card must not take the console with it either.
+
+**The Wi-Fi half follows the radio**
+([`files/server-wifi-firmware.packages`](../pkg/otter-installer/files/server-wifi-firmware.packages)):
 `linux-firmware-intel`, `-atheros`, `-broadcom`, `-mediatek`, `-realtek` and
-`wireless-regdb`. A server is headless - no GPU to accelerate, no Bluetooth radio
-to pair - but it is not exempt from the network: a machine in a cupboard with no
-ethernet socket has to join Wi-Fi, or it cannot pair, cannot be reached and
-cannot be installed. `linux-firmware-intel` carries the `i915`/`xe` GPU blobs as
-well; that is the price of Intel Wi-Fi, not a mistake. `assert_server_firmware`
-fails the install if that half is missing, and fails it as well if a Bluetooth
-daemon, which a headless machine has no use for, reached the target.
+`wireless-regdb`, installed only when the machine has a radio. A server is not
+exempt from the network — a machine in a cupboard with no ethernet socket has to
+join Wi-Fi, or it cannot pair, cannot be reached and cannot be installed — but the
+five families are ~250 MiB that would load onto nothing on a box with a cable.
+`linux-firmware-intel` carries the `i915`/`xe` GPU blobs as well; that is the price
+of Intel Wi-Fi, not a mistake. `assert_server_firmware` fails the install if the
+GPU families are missing, if the Wi-Fi half is missing on a machine with a radio,
+if it is present on one without, or if a Bluetooth daemon, which nothing on a
+server pairs with, reached the target.
 
 The installer does not stop at installing packages: it resolves the firmware
 names the *target's own* `iwlwifi` module asks kmod for against
