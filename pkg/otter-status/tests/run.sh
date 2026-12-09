@@ -538,7 +538,7 @@ server_ok
 expect_eq "contract: a server's contract exits 0" 0 "$(contract_run)"
 expect_eq "contract: a server's object validates against the schema" ok "$(validate "$contract")"
 expect_eq "contract: the members are exactly the documented ones" \
-    "generated_at,hostname,kit,os,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
+    "generated_at,hostname,kit,network,os,role,schema,sessions,storage,tailscale,unavailable,uptime_seconds" \
     "$(jqr 'keys | join(",")')"
 expect_eq "contract: role and hostname" "server raft-server" "$(jqr '"\(.role) \(.hostname)"')"
 expect_eq "contract: the os and its build" "Otter 0.1.0 0.1.0-3" "$(jqr '"\(.os.pretty) \(.os.build)"')"
@@ -551,6 +551,34 @@ expect_eq "contract: sessions are null, not zero" "null" "$(jqr '.sessions')"
 expect_eq "contract: and the reason is named" "sessions" "$(jqr '.unavailable | keys | join(",")')"
 expect_eq "contract: storage is counts, not paths" "40 12884901888" \
     "$(jqr '"\(.storage.root_used_pct) \(.storage.home_free_bytes)"')"
+
+# #148: an additive member in schema 1, no version bump. A wired machine has to
+# say so, because a panel cannot otherwise tell a link that is down from a
+# machine with no radio at all. OTTER_STATUS_SYSFS is the seam - the answer
+# comes from a fake /sys, never from the host running the test.
+wired=$state/sysfs-wired
+mkdir -p "$wired/class/net/ens3" "$wired/bus/pci/devices/0000:00:02.0" "$wired/bus/usb/devices"
+printf '0x020000\n' >"$wired/bus/pci/devices/0000:00:02.0/class"
+radio=$state/sysfs-radio
+mkdir -p "$radio/class/net/ens3" "$radio/bus/pci/devices/0000:00:14.3" "$radio/bus/usb/devices"
+printf '0x028000\n' >"$radio/bus/pci/devices/0000:00:14.3/class"
+
+out=$(OTTER_STATUS_SYSFS=$wired "$status" --json --contract 2>/dev/null)
+expect_eq "contract: a wired machine reports wireless false" "false" \
+    "$(printf '%s' "$out" | jq -r '.network.wireless')"
+out=$(OTTER_STATUS_SYSFS=$radio "$status" --json --contract 2>/dev/null)
+expect_eq "contract: a machine with a radio reports wireless true" "true" \
+    "$(printf '%s' "$out" | jq -r '.network.wireless')"
+expect_eq "contract: network carries one boolean" "wireless" \
+    "$(printf '%s' "$out" | jq -r '.network | keys | join(",")')"
+printf '%s' "$out" >"$state/contract-radio.json"
+expect_eq "contract: a document with network still validates" ok "$(validate "$state/contract-radio.json")"
+
+# A node built before the member existed sends none, and a strictly-validating
+# reader has to accept that document: the member is additive, not required.
+jq 'del(.network)' "$state/contract-radio.json" >"$state/contract-old.json"
+expect_eq "contract: a document without network still validates" ok "$(validate "$state/contract-old.json")"
+
 expect_eq "contract: uptime in whole seconds" 123456 "$(jqr .uptime_seconds)"
 expect_eq "contract: generated_at is RFC 3339 UTC" true \
     "$(jqr '.generated_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")')"
