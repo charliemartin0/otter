@@ -42,6 +42,8 @@ libdir=$(dirname -- "$self")/../lib/otter-installer
 . "$libdir/firmware.sh"
 # shellcheck source=/dev/null
 . "$libdir/network.sh"
+# shellcheck source=/dev/null
+. "$libdir/power.sh"
 
 LOCK=$RUN_DIR/installer.lock
 PIDFILE=$RUN_DIR/installer.pid
@@ -699,6 +701,11 @@ phase_packages() {
         install_client_firmware
         client_install_packages
     fi
+
+    # Both roles. The driver is the interface the applet and the console read,
+    # and the installer refuses to add a second daemon that owns the same state
+    # (lib/power.sh): it reports which one won instead.
+    install_power_stack
 }
 
 phase_configure() {
@@ -741,6 +748,10 @@ phase_configure() {
         client_assert_install
         client_motd
     fi
+
+    # Both roles, after the role's own configuration: one driver, scheduled at
+    # boot, with the role's profile applied when it starts.
+    assert_power_stack
 
     join_if_scripted
     write_host_conf "$ROLE" "$HOSTNAME" "${TS_NAME:-$HOSTNAME}" "${TS_TAGGED:-no}" "$ADMIN_USER"

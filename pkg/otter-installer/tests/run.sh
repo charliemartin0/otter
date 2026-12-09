@@ -42,6 +42,8 @@ RUN_DIR=$tmp
 . "$lib/role.sh"
 # shellcheck source=/dev/null
 . "$lib/network.sh"
+# shellcheck source=/dev/null
+. "$lib/power.sh"
 
 expect_eq() {
     local what=$1 want=$2 got=$3
@@ -970,6 +972,85 @@ printf 'permissions=user:root:;\n' >>"$carried"
 expect_rc "network: a profile pinning live permissions fails the install" 1 $?
 expect_in "network: and names the reason" "pins permissions=" "$(cat "$tmp/out")"
 rm -rf "$TARGET/etc/NetworkManager"
+
+# --- one power daemon, or a report of which one won (#124) ------------------
+#
+# The rule this file proves is the distro's oldest one: one owner per piece of
+# state. A target that already runs tlp or auto-cpufreq must not also get
+# power-profiles-daemon, and the installer must say which daemon won instead of
+# leaving a machine with two.
+
+expect_eq "power: the stack is the driver, its importer and the policy command" \
+    "power-profiles-daemon python-gobject otter-power" "$(power_packages | tr '\n' ' ' | sed 's/ $//')"
+
+polit=$tmp/power-target
+rm -rf "$polit"
+mkdir -p "$polit"/usr/bin "$polit"/usr/lib/systemd/system "$polit"/etc/systemd/system
+expect_eq "power: an empty target has no owner yet" "" "$(power_conflict "$polit")"
+
+: >"$polit/usr/bin/tlp"
+chmod 0755 "$polit/usr/bin/tlp"
+expect_eq "power: a tlp binary is detected" "tlp" "$(power_conflict "$polit")"
+rm -f "$polit/usr/bin/tlp"
+: >"$polit/usr/lib/systemd/system/auto-cpufreq.service"
+expect_eq "power: an auto-cpufreq unit is detected" "auto-cpufreq" "$(power_conflict "$polit")"
+rm -f "$polit/usr/lib/systemd/system/auto-cpufreq.service"
+: >"$polit/etc/systemd/system/tuned.service"
+expect_eq "power: a tuned unit dropped in /etc is detected" "tuned" "$(power_conflict "$polit")"
+
+# The record survives the install, so a later status can name the winner even
+# when its binary is not on that PATH.
+TARGET=$polit power_record tlp
+expect_eq "power: the winner is recorded on the target" "tlp" \
+    "$(cat "$polit/var/lib/otter/power-driver")"
+TARGET=$polit power_record none
+expect_eq "power: installing this stack clears the record" "none" \
+    "$(cat "$polit/var/lib/otter/power-driver")"
+
+# Skipping is allowed; a second owner is not. Both directions are asserted,
+# because skipping our side while something already installed ours is the exact
+# bug the check exists to prevent.
+( TARGET=$polit assert_power_stack ) >"$tmp/out" 2>&1
+expect_rc "power: a foreign daemon on the target is reported, not fatal" 0 $?
+expect_in "power: and the report names it" "tuned owns power profiles" "$(cat "$tmp/out")"
+: >"$polit/usr/bin/otter-power"
+chmod 0755 "$polit/usr/bin/otter-power"
+( TARGET=$polit assert_power_stack ) >"$tmp/out" 2>&1
+expect_rc "power: two owners is a failed install" 1 $?
+expect_in "power: and says why" "two owners" "$(cat "$tmp/out")"
+rm -f "$polit/usr/bin/otter-power"
+
+# A clean target with the stack installed has to pass, and the enablement links
+# are the part that decides whether a server starts the driver at all.
+rm -rf "$polit"
+mkdir -p "$polit"/usr/bin "$polit"/usr/lib/udev/rules.d \
+    "$polit"/usr/lib/systemd/system/power-profiles-daemon.service.d \
+    "$polit"/usr/lib/systemd/system/multi-user.target.wants \
+    "$polit"/usr/lib/systemd/system/power-profiles-daemon.service.wants
+for f in usr/bin/otter-power usr/bin/powerprofilesctl usr/lib/udev/rules.d/60-otter-power.rules \
+         usr/lib/systemd/system/otter-power.service \
+         usr/lib/systemd/system/power-profiles-daemon.service.d/50-otter.conf; do
+    : >"$polit/$f"
+done
+ln -s ../power-profiles-daemon.service \
+    "$polit/usr/lib/systemd/system/multi-user.target.wants/power-profiles-daemon.service"
+ln -s ../otter-power.service \
+    "$polit/usr/lib/systemd/system/power-profiles-daemon.service.wants/otter-power.service"
+( TARGET=$polit assert_power_stack ) >"$tmp/out" 2>&1
+expect_rc "power: a complete target passes the assertion" 0 $?
+rm "$polit/usr/lib/systemd/system/multi-user.target.wants/power-profiles-daemon.service"
+( TARGET=$polit assert_power_stack ) >"$tmp/out" 2>&1
+expect_rc "power: a server that would never start the driver fails the install" 1 $?
+expect_in "power: and names graphical.target as the reason" "never reaches graphical.target" "$(cat "$tmp/out")"
+
+# The stack is installed from one place, not bolted onto the role lists: a
+# second list is how a client and a server end up with different drivers.
+grep -q 'install_power_stack' "$pkg/otter-installer"
+expect_rc "power: the packages phase installs the stack" 0 $?
+grep -q 'assert_power_stack' "$pkg/otter-installer"
+expect_rc "power: the configure phase asserts it" 0 $?
+grep -q 'power-profiles-daemon' "$pkg/lib/role.sh"
+expect_rc "power: the role package lists do not carry the driver" 1 $?
 
 # --- the takeover phase gate (otter#100) ------------------------------------
 #
