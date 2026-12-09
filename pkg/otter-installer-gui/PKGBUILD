@@ -8,12 +8,16 @@ arch=('x86_64')
 url='https://github.com/charliemartin0/otter'
 license=('MIT')
 # The window is a Rune application on wgpu, inside cage as a kiosk compositor.
-# cage takes the one console there is (no seat manager on the live medium), wgpu
-# wants an ICD - vulkan-swrast is lavapipe, which is the whole reason the window
-# works on a machine with no GPU - and the fonts are not optional: without them
-# every screen is tofu.
-depends=('otter-installer' 'cage' 'mesa' 'vulkan-icd-loader' 'vulkan-swrast'
-         'fontconfig' 'freetype2' 'harfbuzz' 'ttf-dejavu')
+# cage takes the one console there is and it needs a seat manager to take it:
+# libseat looks for seatd's socket and then for a logind session, and a live
+# medium running this as a system unit has neither, so seatd is a dependency and
+# not an optional extra (otter#175 - without it cage exited with "No backend was
+# able to open a seat" before it opened a GPU at all). wgpu wants an ICD -
+# vulkan-swrast is lavapipe, which is the whole reason the window works on a
+# machine with no GPU - and the fonts are not optional: without them every screen
+# is tofu.
+depends=('otter-installer' 'cage' 'seatd' 'mesa' 'vulkan-icd-loader'
+         'vulkan-swrast' 'fontconfig' 'freetype2' 'harfbuzz' 'ttf-dejavu')
 makedepends=('cargo' 'rust')
 # Built from the pinned git revision with `--locked`, never from a vendored tree:
 # `cargo vendor` cannot build this Rune revision (rune-text embeds fonts with
@@ -41,6 +45,12 @@ check() {
     cd "$srcdir/crate"
     export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
     cargo test --release --locked
+    # The launcher is the difference between a live medium with a window and one
+    # without, and its order (a seat, then a card that can scan out, then cage,
+    # then the console fallback) is a test here rather than a boot. It runs the
+    # packaged file itself against a fixture /sys and a fake cage, so a reordering
+    # or a lost fallback sentence fails the ISO build instead of a person's boot.
+    bash "$startdir/tests/launcher-test.sh"
 }
 
 package() {

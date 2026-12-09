@@ -4,7 +4,14 @@ Documentation=https://github.com/charliemartin0/otter
 # The window and the console installer are the same program reached two ways, so
 # they must never both hold tty1: cage takes the console as a KMS device, and a
 # getty autologin would start the console installer underneath the window.
-After=systemd-user-sessions.service pacman-init.service
+#
+# seatd comes before cage, not after: cage asks libseat for a seat before it opens
+# a DRM device, and without a seat manager libseat answers "No backend was able to
+# open a seat" on a live medium - there is no logind session for a system unit.
+# Wants= and not Requires=, because a window that cannot reach its seat still has
+# to reach the console fallback that the launcher prints.
+Wants=seatd.service
+After=systemd-user-sessions.service pacman-init.service seatd.service
 Conflicts=getty@tty1.service
 Before=getty.target
 # Boot with `otter.gui=0` (a kernel argument on the live medium's boot entry) to

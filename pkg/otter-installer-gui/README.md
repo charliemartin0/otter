@@ -72,10 +72,10 @@ that summary verbatim.
 
 ## On the live medium
 
-The live session has no display server and no seat manager, so the window runs
-inside **cage** as a kiosk compositor: one window, no decorations, nothing to
-switch to. `otter-gui.service` binds it to tty1 and conflicts with
-`getty@tty1.service`, so the console installer cannot start underneath it.
+The live session has no display server, so the window runs inside **cage** as a
+kiosk compositor: one window, no decorations, nothing to switch to.
+`otter-gui.service` binds it to tty1 and conflicts with `getty@tty1.service`, so
+the console installer cannot start underneath it.
 
 - **`otter.gui=0`** on the kernel command line (add it to the boot entry, or type
   it at the menu) gives the console installer on tty1 instead. The unit carries
@@ -83,12 +83,42 @@ switch to. `otter-gui.service` binds it to tty1 and conflicts with
 - **tty2** is the escape hatch: getty autologins root there, so **Ctrl+Alt+F2**
   gives a shell with the installer's log. `.bash_profile` recognises the window
   and says so instead of claiming the installer is running on a console.
-- **If the window cannot start** — no KMS device, no Vulkan ICD — `otter-live-gui`
-  falls back to the console installer on the same tty. A live medium whose window
-  cannot draw must still be able to install a machine.
+- **If the window cannot start** — no seat, no display device, no Vulkan ICD —
+  `otter-live-gui` falls back to the console installer on the same tty. A live
+  medium whose window cannot draw must still be able to install a machine.
 - **A headless machine** never sees the window: the profile's console choice
   sends the console installer to the serial console, which is why that logic is
   still one place (`.bash_profile`).
+
+### The seat, and which display it picks (otter#175)
+
+cage asks libseat for a seat **before** it opens a DRM device, and libseat finds
+one through seatd's socket or a logind session. A system unit on a live medium
+has no logind session — so the first live boot with this package printed
+`No backend was able to open a seat`, `cage exit 1`, and the console fallback,
+while the screen above it was full of GPU lines that were never the cause. The
+fix is three parts, and all three are needed:
+
+- **`seatd` is a dependency** of this package and `otter-gui.service` carries
+  `Wants=seatd.service` and `After=… seatd.service` (`Wants=`, not `Requires=`:
+  a window that cannot reach its seat must still reach the console fallback).
+  `otter-live-gui` also starts the daemon itself when the socket is missing, so a
+  hand-run from tty2 works, and waits for `/run/seatd.sock` before cage.
+- **The launcher tells wlroots which card to use.** wlroots takes the `boot_vga`
+  device as primary unless `WLR_DRM_DEVICES` says otherwise, which on a machine
+  whose screen is drawn by the firmware framebuffer (`simpledrm`) — because the
+  discrete card could not train its DisplayPort link, or a second card's init
+  failed — is the wrong card. The card the kernel console is on (matched through
+  `/sys/class/graphics/fb0/device`) goes first, cards with a connected connector
+  next, anything left last, one card per cage attempt.
+- **A card that refuses does not take the working one with it**: cage exiting
+  non-zero on one device means the next device is tried, and only when every
+  device has refused does the fallback sentence print.
+
+What a real 3090 boot still has to confirm is the part no test here can: that
+cage, seatd and wlroots' software renderer actually scan out on `simpledrm`, and
+that seatd grants the VT on tty1. `tests/launcher-test.sh` proves the order and
+the fallback, not the pixels.
 
 The window works with **no GPU**: `vulkan-swrast` (lavapipe) is a dependency, and
 `WLR_RENDERER_ALLOW_SOFTWARE=1` lets wlroots fall back to its software renderer.
@@ -134,6 +164,15 @@ one blank disk to that same document rather than inventing a second shape.
 
 The package's `check()` runs the same suite in the ISO build, so a broken window
 fails the medium rather than shipping on it.
+
+`tests/launcher-test.sh` runs the packaged `otter-live-gui` itself against a
+fixture `/sys`, `/dev/dri`, seatd socket and a cage whose exit code the test
+chooses, through the launcher's own environment seams
+(`OTTER_GUI_SYSFS`, `OTTER_GUI_DRM`, `OTTER_GUI_SEATD_SOCKET`,
+`OTTER_GUI_DRM_WAIT_TICKS`, `OTTER_GUI_SEAT_WAIT_TICKS`). It pins the order (seat,
+then the console's card, then cage, then the unchanged fallback sentence), the
+retry past a card that refuses, the wait for a device that is not there yet, and
+that `otter.gui=0` still skips the window. `check()` runs it too.
 
 ## A picture, not a claim
 
