@@ -1,0 +1,102 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-launcher
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter command palette: Vicinae, themed and bound to Super'
+arch=('x86_64')
+url='https://github.com/charliemartin0/otter'
+license=('GPL-3.0-only')
+# The engine is Vicinae, pinned below, built here. It is not an AUR dependency.
+# Node is a makedepend of upstream's extension host only. This package turns
+# that host off, so the installed binary does not need Node to launch an app.
+depends=(
+    'qt6-base'
+    'qt6-svg'
+    'qt6-declarative'
+    'qt6-multimedia'
+    'qt6-wayland'
+    'layer-shell-qt'
+    'libqalculate'
+    'qtkeychain-qt6'
+    'syntax-highlighting'
+    'otter-branding'
+)
+makedepends=(
+    'cmake'
+    'ninja'
+    'git'
+    'qt6-shadertools'
+    'qt6-tools'
+    'wayland-protocols'
+    'extra-cmake-modules'
+    'protobuf'
+)
+optdepends=('plasma-workspace: the panel mark and the Super binding')
+
+# Pinned revision. Tag v0.31.0 is commit 41e761197ddf9d9b1d415d82094165a4531d117b
+# (verified against the GitHub tag object). The tarball hash is the AUR's for
+# that tag; the build does not call the AUR.
+_vicinae_ver=0.31.0
+_vicinae_commit=41e761197ddf9d9b1d415d82094165a4531d117b
+source=("vicinae-${_vicinae_ver}.tar.gz::https://github.com/vicinaehq/vicinae/archive/refs/tags/v${_vicinae_ver}.tar.gz")
+sha256sums=('66c4391b4206ab176de5ad2b9c4925ea847e1a9af1a35a94e8dfa8ea1e5a39ed')
+
+build() {
+    # TYPESCRIPT_EXTENSIONS pulls a Node/React extension host (AI chat, the
+    # store, Raycast-extension compatibility). LOCAL_AI pulls whisper. Neither
+    # is a v1 module. Glaze and JKQTMathText are fetched by upstream's CMake at
+    # the revisions it pins; that is a build-time fetch, not an install-time one.
+    cmake -G Ninja -S "$srcdir/vicinae-${_vicinae_ver}" -B "$srcdir/build" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DTYPESCRIPT_EXTENSIONS=OFF \
+        -DINSTALL_NODE_MODULES=OFF \
+        -DLOCAL_AI=OFF \
+        -DLTO=OFF \
+        -DBUILD_TESTS=OFF \
+        -DUSE_SYSTEM_CMARK_GFM=OFF \
+        -DUSE_SYSTEM_GLAZE=OFF \
+        -DUSE_SYSTEM_LAYER_SHELL=ON \
+        -DUSE_SYSTEM_KF6=ON \
+        -DUSE_SYSTEM_QT_KEYCHAIN=ON \
+        -DVICINAE_PROVENANCE=otter \
+        -DVICINAE_GIT_TAG="v${_vicinae_ver}" \
+        -DVICINAE_GIT_COMMIT_HASH="${_vicinae_commit:0:7}"
+    cmake --build "$srcdir/build"
+}
+
+check() {
+    cd "$startdir"
+    bash tests/run.sh
+}
+
+package() {
+    DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+
+    install -Dm0755 "$startdir/otter-launcher" "$pkgdir/usr/bin/otter-launcher"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-launcher/README.md"
+    install -d -m0755 "$pkgdir/usr/share/otter/launcher"
+    printf '%s\n' "$pkgver" >"$pkgdir/usr/share/otter/launcher/VERSION"
+    printf '%s\n' "$_vicinae_commit" >"$pkgdir/usr/share/otter/launcher/VICINAE_REV"
+
+    install -Dm0644 "$startdir/files/vicinae.json" \
+        "$pkgdir/usr/share/otter-launcher/vicinae.json"
+    install -Dm0644 "$startdir/files/themes/otter.toml" \
+        "$pkgdir/usr/share/vicinae/themes/otter.toml"
+    install -Dm0644 "$startdir/files/icons/otter-palette.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/otter-palette.svg"
+    install -Dm0644 "$startdir/files/applications/otter-palette.desktop" \
+        "$pkgdir/usr/share/applications/otter-palette.desktop"
+    install -Dm0644 "$startdir/files/applications/otter-menu.desktop" \
+        "$pkgdir/usr/share/applications/otter-menu.desktop"
+    install -Dm0644 "$startdir/files/autostart/vicinae.desktop" \
+        "$pkgdir/etc/xdg/autostart/vicinae.desktop"
+    install -Dm0644 "$startdir/files/autostart/otter-launcher.desktop" \
+        "$pkgdir/etc/xdg/autostart/otter-launcher.desktop"
+
+    # Upstream's desktop file and user unit would start their default look on
+    # their own. The binding, the theme and the autostart are ours.
+    rm -f -- "$pkgdir/usr/share/applications/vicinae.desktop" \
+        "$pkgdir/usr/lib/systemd/user/vicinae.service"
+}

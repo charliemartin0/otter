@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# otter-launcher - bind Super and the panel mark to the Otter palette.
+#
+#   otter-launcher apply [--force] [--quiet]   bind once, then leave the session alone
+#   otter-launcher status                      what is applied
+#   otter-launcher version                     package version and the pinned engine
+#   otter-launcher menu                        open Kickoff, the categorized menu
+#
+# The engine is Vicinae, not a fork. This script owns the binding, the theme
+# selection and which modules are on. It does not redraw the panel: the mark
+# stays in the slot Kickoff occupied, and everything else is left where branding
+# put it. A later `otter-branding apply --force` puts Kickoff back in that slot;
+# `otter-launcher apply --force` puts the palette back.
+set -euo pipefail
+
+readonly version_file=/usr/share/otter/launcher/VERSION
+readonly rev_file=/usr/share/otter/launcher/VICINAE_REV
+readonly share=/usr/share/otter-launcher
+readonly palette_desktop_name=otter-palette.desktop
+readonly menu_desktop_name=otter-menu.desktop
+
+# Qt::Key_Meta and Alt+F1, as kglobalaccel reports them on Plasma 6.
+readonly key_meta=16777250
+readonly key_alt_f1=150994992
+
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+stamp=$config_home/otter/launcher.stamp
+version=$(cat -- "$version_file" 2>/dev/null || printf 'unknown')
+quiet=0
+
+say() { ((quiet)) || printf '%s\n' "$*"; return 0; }
+warn() { printf 'otter-launcher: %s\n' "$*" >&2; }
+die() { warn "$*"; exit 1; }
+
+usage() {
+    sed -n '3,10p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+in_plasma_session() {
+    [[ ${XDG_CURRENT_DESKTOP:-} == *KDE* ]] && [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]]
+}
+
+wait_for_plasmashell() {
+    command -v busctl >/dev/null || return 0
+    local i
+    for i in $(seq 1 60); do
+        busctl --user status org.kde.plasmashell >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Branding lays the panel out once, including a Kickoff mark. Applying before
+# that stamp exists races it and loses. Wait, bounded, then rebind.
+wait_for_branding() {
+    local branding_stamp=$config_home/otter/branding.stamp
+    command -v otter-branding >/dev/null || return 0
+    [[ -f $branding_stamp ]] && return 0
+    local i
+    for i in $(seq 1 90); do
+        [[ -f $branding_stamp ]] && return 0
+        sleep 1
+    done
+    warn "branding has not stamped yet; binding the mark anyway"
+    return 0
+}
+
+stamped_version() {
+    [[ -f $stamp ]] || return 1
+    sed -n 's/^version=//p' "$stamp" | head -n1
+}
+
+config_import_path() {
+    if [[ -f $share/vicinae.json ]]; then
+        printf '%s\n' "$share/vicinae.json"
+    else
+        printf '%s\n' "$data_home/otter-launcher/vicinae.json"
+    fi
+}
+
+ensure_user_files() {
+    # A packaged install already has these under /usr. A proof run before the
+    # package is installed copies them where Vicinae and Plasma look.
+    local src
+    src=$(cd -- "$(dirname -- "$0")" && pwd)
+    if [[ ! -f $share/vicinae.json && -f $src/files/vicinae.json ]]; then
+        install -d -m0755 "$data_home/otter-launcher"
+        install -m0644 "$src/files/vicinae.json" "$data_home/otter-launcher/vicinae.json"
+    fi
+    if [[ ! -f /usr/share/vicinae/themes/otter.toml ]]; then
+        local theme_src=$src/files/themes/otter.toml
+        [[ -f $theme_src ]] || theme_src=$data_home/vicinae/themes/otter.toml
+        if [[ -f $theme_src ]]; then
+            install -d -m0755 "$data_home/vicinae/themes"
+            install -m0644 "$theme_src" "$data_home/vicinae/themes/otter.toml"
+        fi
+    fi
+    if [[ ! -f /usr/share/applications/$palette_desktop_name ]]; then
+        install -d -m0755 "$data_home/applications" "$data_home/icons/hicolor/scalable/apps"
+        if [[ -f $src/files/applications/$palette_desktop_name ]]; then
+            # Point Exec at the vicinae this session can actually run.
+            local bin
+            bin=$(command -v vicinae || true)
+            [[ -n $bin ]] || die "vicinae is not on PATH"
+            sed "s|^Exec=vicinae |Exec=$bin |" "$src/files/applications/$palette_desktop_name" \
+                >"$data_home/applications/$palette_desktop_name"
+            if [[ -f $src/files/icons/otter-palette.svg ]]; then
+                install -m0644 "$src/files/icons/otter-palette.svg" \
+                    "$data_home/icons/hicolor/scalable/apps/otter-palette.svg"
+            fi
+        fi
+        if [[ -f $src/files/applications/$menu_desktop_name ]]; then
+            install -m0644 "$src/files/applications/$menu_desktop_name" \
+                "$data_home/applications/$menu_desktop_name"
+        fi
+    fi
+}
+
+palette_desktop() {
+    if [[ -f /usr/share/applications/$palette_desktop_name ]]; then
+        printf '%s\n' "/usr/share/applications/$palette_desktop_name"
+    else
+        printf '%s\n' "$data_home/applications/$palette_desktop_name"
+    fi
+}
+
+write_settings() {
+    local import settings
+    import=$(config_import_path)
+    [[ -f $import ]] || die "missing config import $import"
+    settings=$config_home/vicinae/settings.json
+    install -d -m0755 "$config_home/vicinae"
+    if [[ ! -f $settings ]]; then
+        printf '{\n  "imports": ["%s"]\n}\n' "$import" >"$settings"
+        return 0
+    fi
+    if grep -F -q -- "$import" "$settings"; then
+        return 0
+    fi
+    # Keep whatever the person has written. The import is the defaults; keys
+    # already in this file win, which is how Vicinae merges imports.
+    python3 - "$settings" "$import" <<'PY'
+import json, sys
+path, import_path = sys.argv[1], sys.argv[2]
+text = open(path).read()
+try:
+    data = json.loads(text)
+except json.JSONDecodeError:
+    sys.exit(f"otter-launcher: {path} is not JSON; not rewriting it")
+imports = data.get("imports") or []
+if import_path not in imports:
+    data["imports"] = [import_path, *imports]
+open(path, "w").write(json.dumps(data, indent=2) + "\n")
+PY
+}
+
+# kglobalaccel lives in kwin. Writing the rc is what a fresh login reads;
+# setShortcut is what makes the running session pick it up without a restart.
+bind_shortcuts() {
+    command -v kwriteconfig6 >/dev/null || die "kwriteconfig6 is not installed"
+    # Kickoff keeps Alt+F1 only if its widget is still the thing that shortcut
+    # activates. Once the mark is ours, Alt+F1 opens the categorized menu
+    # through otter-menu.desktop instead. Super is the palette.
+    kwriteconfig6 --file kglobalshortcutsrc --group plasmashell \
+        --key "activate application launcher" "none,none,Activate Application Launcher"
+    kwriteconfig6 --file kglobalshortcutsrc --group "$palette_desktop_name" \
+        --key _launch "Meta,Meta,Otter Palette"
+    kwriteconfig6 --file kglobalshortcutsrc --group "$menu_desktop_name" \
+        --key _launch "Alt+F1,Alt+F1,Application Menu"
+
+    command -v busctl >/dev/null || return 0
+    # Flag 4 is NoAutoloading. Flag 2 reports the old keys and does not change them.
+    busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel \
+        setShortcut asaiu 4 plasmashell "activate application launcher" plasmashell \
+        "Activate Application Launcher" 0 4 >/dev/null || \
+        warn "could not clear Kickoff's Super binding in the running session"
+    local desktop
+    desktop=$(palette_desktop)
+    [[ -f $desktop ]] || return 0
+    busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel \
+        setForeignShortcut asai 4 "$palette_desktop_name" _launch "$palette_desktop_name" \
+        "Otter Palette" 1 "$key_meta" >/dev/null || \
+        warn "could not bind Super in the running session; it applies at next login"
+    busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel \
+        setForeignShortcut asai 4 "$menu_desktop_name" _launch "$menu_desktop_name" \
+        "Application Menu" 1 "$key_alt_f1" >/dev/null || \
+        warn "could not bind Alt+F1 to the categorized menu"
+}
+
+# Swap Kickoff for an icon button in the same applet slot, so the rest of the
+# panel does not move. plasmashell rewrites appletsrc on quit, so the edit
+# happens while it is down and it is started again afterwards.
+rebind_mark() {
+    local desktop url rc
+    desktop=$(palette_desktop)
+    [[ -f $desktop ]] || die "missing $desktop"
+    url="file://$desktop"
+    rc=$config_home/plasma-org.kde.plasma.desktop-appletsrc
+    [[ -f $rc ]] || { warn "no panel config at $rc"; return 0; }
+    if grep -F -q -- "url=$url" "$rc" && ! grep -q 'plugin=org.kde.plasma.kickoff' "$rc"; then
+        say "panel mark already opens the palette"
+        return 0
+    fi
+    command -v kquitapp6 >/dev/null || die "kquitapp6 is not installed"
+    # plasmashell rewrites appletsrc as it quits, so the edit has to land while
+    # it is down. The restart is unconditional: a failed edit must not leave
+    # the session without a panel.
+    restart_plasmashell() {
+        plasmashell >/tmp/otter-launcher-plasmashell.log 2>&1 &
+        wait_for_plasmashell || warn "plasmashell did not come back; see /tmp/otter-launcher-plasmashell.log"
+    }
+    kquitapp6 plasmashell || warn "plasmashell was not running"
+    local i
+    for i in $(seq 1 20); do
+        busctl --user status org.kde.plasmashell >/dev/null 2>&1 || break
+        sleep 0.25
+    done
+    if ! python3 - "$rc" "$url" <<'PY'
+import re, sys
+rc, url = sys.argv[1], sys.argv[2]
+text = open(rc).read()
+if not text.endswith("\n"):
+    text += "\n"
+blocks = text.split("\n[")
+parsed = []
+for i, block in enumerate(blocks):
+    header, _, body = block.partition("\n")
+    if i:
+        header = "[" + header
+    parsed.append((header, body))
+applet = re.compile(r"^\[Containments\]\[\d+\]\[Applets\]\[\d+\]$")
+kickoff = [h for h, b in parsed if applet.match(h) and "plugin=org.kde.plasma.kickoff" in b]
+if not kickoff:
+    sys.exit("otter-launcher: no Kickoff applet to rebind")
+pieces = []
+for header, body in parsed:
+    lines = body.splitlines()
+    if header in kickoff:
+        lines = ["plugin=org.kde.plasma.icon" if line.startswith("plugin=") else line for line in lines]
+        lines = [line for line in lines if not line.startswith("popup")]
+    elif any(header == k + "[Configuration][General]" for k in kickoff):
+        lines = [line for line in lines if not line.startswith(("url=", "favorites", "popup"))]
+        lines.append("url=" + url)
+    pieces.append(header + ("\n" + "\n".join(lines) if lines else ""))
+open(rc, "w").write("\n".join(pieces).rstrip() + "\n")
+print(f"otter-launcher: rebound {len(kickoff)} mark(s)")
+PY
+    then
+        warn "panel edit failed; restarting plasmashell unchanged"
+    fi
+    restart_plasmashell
+}
+
+start_server() {
+    command -v vicinae >/dev/null || die "vicinae is not on PATH"
+    if vicinae ping >/dev/null 2>&1; then
+        return 0
+    fi
+    vicinae server >/tmp/otter-launcher-vicinae.log 2>&1 &
+    local i
+    for i in $(seq 1 30); do
+        vicinae ping >/dev/null 2>&1 && return 0
+        sleep 0.2
+    done
+    warn "vicinae server did not answer ping; see /tmp/otter-launcher-vicinae.log"
+    return 1
+}
+
+write_stamp() {
+    install -d -m0755 "$config_home/otter"
+    printf 'version=%s\napplied=%s\n' "$version" "$(date -Is)" >"$stamp"
+}
+
+cmd_apply() {
+    local force=0
+    while (($#)); do
+        case $1 in
+            --force) force=1 ;;
+            --quiet) quiet=1 ;;
+            -h|--help) usage; return 0 ;;
+            *) die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    if [[ $force == 0 && $(stamped_version || true) == "$version" ]]; then
+        say "already applied ($version)"
+        return 0
+    fi
+    ensure_user_files
+    write_settings
+    if in_plasma_session; then
+        wait_for_plasmashell || warn "plasmashell did not appear; shortcuts will apply at next login"
+        wait_for_branding
+        # The panel restart flushes plasmashell's shortcuts back to disk, so the
+        # Super binding has to be written after that, not before.
+        rebind_mark
+        bind_shortcuts
+        start_server || true
+    else
+        say "not a Plasma session; wrote the config, left the panel alone"
+    fi
+    write_stamp
+    say "applied $version"
+}
+
+cmd_status() {
+    local stamped
+    stamped=$(stamped_version || true)
+    if [[ -n $stamped ]]; then
+        printf 'applied %s\n' "$stamped"
+    else
+        printf 'not applied\n'
+    fi
+    if [[ -f $config_home/vicinae/settings.json ]]; then
+        printf 'config %s\n' "$config_home/vicinae/settings.json"
+    fi
+    if command -v vicinae >/dev/null && vicinae ping >/dev/null 2>&1; then
+        printf 'server up\n'
+    else
+        printf 'server down\n'
+    fi
+}
+
+cmd_version() {
+    printf '%s\n' "$version"
+    [[ -f $rev_file ]] && printf 'vicinae %s\n' "$(cat -- "$rev_file")"
+}
+
+cmd_menu() {
+    exec plasmawindowed org.kde.plasma.kickoff
+}
+
+main() {
+    local cmd=${1:-}
+    shift || true
+    case $cmd in
+        apply) cmd_apply "$@" ;;
+        status) cmd_status ;;
+        version) cmd_version ;;
+        menu) cmd_menu ;;
+        -h|--help|"") usage ;;
+        *) die "unknown command: $cmd" ;;
+    esac
+}
+
+main "$@"

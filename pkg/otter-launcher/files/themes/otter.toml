@@ -1,0 +1,78 @@
+# Otter palette for Vicinae. The id is the filename stem, "otter".
+# Loaded from $XDG_DATA_DIRS/vicinae/themes (the package ships it at
+# /usr/share/vicinae/themes/otter.toml) and selected by the imported config.
+#
+# Copper is the focus ring, the window border, and the grid selection outline.
+# Vicinae has no list-row outline key, so the active row is the graphite
+# selection fill, not a copper fill. Do not set accent-derived fills to copper.
+
+[meta]
+name = "Otter"
+description = "Otter graphite. Copper is the focus ring, never a fill."
+variant = "dark"
+inherits = "vicinae-dark"
+
+[colors.core]
+background = "#14181B"
+foreground = "#E9ECEE"
+secondary_background = "#101417"
+border = "#232B31"
+accent = "#C98A5E"
+accent_foreground = "#14181B"
+
+[colors.main_window]
+border = "#C98A5E"
+outer_border = "#232B31"
+footer = { background = "#101417" }
+
+[colors.settings_window]
+border = "#232B31"
+
+[colors.input]
+border = "#232B31"
+border_focus = "#C98A5E"
+
+[colors.button.primary]
+background = "#1D2429"
+foreground = "#E9ECEE"
+focus = { outline = "#C98A5E" }
+
+[colors.list.item.hover]
+background = "#1A1F23"
+foreground = "#E9ECEE"
+secondary_foreground = "#9AA6AD"
+
+[colors.list.item.selection]
+background = "#2A343B"
+foreground = "#E9ECEE"
+secondary_background = "#2A343B"
+secondary_foreground = "#E9ECEE"
+
+[colors.grid.item]
+background = "#101417"
+hover = { outline = "#9AA6AD" }
+selection = { outline = "#C98A5E" }
+
+[colors.text]
+default = "#E9ECEE"
+muted = "#9AA6AD"
+placeholder = "#79858C"
+selection = { background = "#2A343B", foreground = "#E9ECEE" }
+
+[colors.loading]
+bar = "#9AA6AD"
+spinner = "#E9ECEE"
+
+[colors.shortcut]
+border = "#232B31"
+
+# Semantic accents stay off copper so a success or an error is not the brand metal.
+[colors.accents]
+blue = "#9AA6AD"
+green = "#7EA98A"
+magenta = "#9AA6AD"
+orange = "#CDB37E"
+purple = "#9AA6AD"
+red = "#C4796F"
+yellow = "#CDB37E"
+cyan = "#9AA6AD"

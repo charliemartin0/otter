@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Application Menu
+GenericName=Kickoff
+Comment=Open the categorized application menu. Super and the panel mark open the palette instead.
+Exec=plasmawindowed org.kde.plasma.kickoff
+Icon=start-here-kde
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-KDE-Shortcuts=Alt+F1
