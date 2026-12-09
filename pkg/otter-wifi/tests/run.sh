@@ -150,6 +150,20 @@ touch "$state/no_device"
 run status
 expect_eq "status: no device is a failure" 1 $rc
 expect_in "status: no device names the cause" "no Wi-Fi device" "$out"
+# The machine with a card but no driver or firmware is the one a person has to
+# be told about in words they can act on: this IS the message Charlie's
+# wireless-only desktop would print if its card did not bind.
+expect_in "status: no device names the driver-or-firmware cause" "(driver or firmware missing)" "$out"
+
+# A radio that is present but unassociated is a different fault, and must not
+# be mistaken for the missing-driver one: the fix is "join a network", not
+# "install firmware".
+reset_state
+touch "$state/connected"
+run status
+expect_eq "status: a radio with no link is a failure" 1 $rc
+expect_in "status: and calls it a link problem" "no link" "$out"
+expect_not_in "status: and does not blame the driver" "no wireless interface" "$out"
 
 reset_state
 touch "$state/route" "$state/dns" "$state/connected"
@@ -162,6 +176,24 @@ touch "$state/route" "$state/connected"
 run status
 expect_eq "status: a link without DNS is a failure" 1 $rc
 expect_in "status: names DNS" "no name resolves" "$out"
+
+# --- status --quiet ---------------------------------------------------------
+# #135: the installer's live-network check passed `--quiet`, which the option
+# parser rejected as an unknown argument, so the check failed on every machine
+# - Wi-Fi or not. The flag has to be *accepted* (no "unknown argument"), silent,
+# and still carry the answer in the exit status.
+reset_state
+touch "$state/no_device"
+run status --quiet
+expect_eq "status --quiet: no device is still a failure" 1 $rc
+expect_eq "status --quiet: says nothing when it fails" "" "$out"
+expect_not_in "status --quiet: is not an unknown argument" "unknown argument" "$out"
+
+reset_state
+touch "$state/route" "$state/dns" "$state/connected"
+run status --quiet
+expect_eq "status --quiet: a link with DNS is success" 0 $rc
+expect_eq "status --quiet: says nothing when it succeeds" "" "$out"
 
 # --- ensure on a machine that already has a link asks nothing ----------------
 reset_state
