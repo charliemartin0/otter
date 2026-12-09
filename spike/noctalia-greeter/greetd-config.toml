@@ -1,0 +1,14 @@
+# /etc/greetd/config.toml, as switch.sh writes it.
+#
+# `noctalia-greeter-session` starts the greeter's bundled wlroots compositor and
+# the login UI inside it. greetd runs it as `greeter` (the package's sysusers
+# entry creates the user and puts it in `video`).
+#
+# Autologin, if a machine ever wants it, is greetd's own [initial_session] and
+# bypasses this greeter entirely - see plans/noctalia-client.md §7.
+[terminal]
+vt = 1
+
+[default_session]
+command = "/usr/bin/noctalia-greeter-session"
+user = "greeter"
