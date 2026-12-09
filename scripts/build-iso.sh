@@ -17,6 +17,13 @@ die() {
 command -v mkarchiso >/dev/null || die "mkarchiso not found (install the archiso package)"
 [[ -f $profile_dir/profiledef.sh ]] || die "profile not found: $profile_dir"
 
+# The reinstall runbook a milestone ships is generated from this tree; a build
+# that would ship a page describing a different installer is a build to stop.
+# (The ISO workflow cannot carry this step itself yet: the token that pushes to
+# this repository has no `workflow` scope.)
+bash "$repo_root/scripts/reinstall-doc.sh" --check ||
+    die "docs/reinstall.md no longer matches the installer: run scripts/reinstall-doc.sh --write"
+
 # mkarchiso wants an empty work directory, so a rerun always starts clean.
 # Unprivileged builds leave files owned by the subuid-mapped root, which the
 # plain user cannot delete; remove them through the same mapping.

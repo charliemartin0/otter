@@ -16,8 +16,7 @@
     "storage",
     "uptime_seconds",
     "generated_at",
-    "unavailable",
-    "power"
+    "unavailable"
   ],
   "properties": {
     "schema": {
@@ -309,6 +308,23 @@
             "null"
           ],
           "minimum": 0
+        }
+      }
+    },
+    "network": {
+      "description": "Whether this machine has a wireless device at all, from sysfs: a bound interface with a wireless directory or an 802.11 phy, a PCI device of class 0x0280, or a USB wireless controller. The bus is read rather than the interface list, because a card whose firmware never loaded registers no netdev and would otherwise look like a machine with no radio. Optional in this version: a node built before it existed sends no member. `wireless` false is the honest answer for a server with a cable, and it is what lets a panel tell 'its link is down' from 'it has no way onto the network'.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "wireless"
+      ],
+      "properties": {
+        "wireless": {
+          "description": "True when a radio is present, whether or not it is associated.",
+          "type": "boolean"
         }
       }
     },
