@@ -266,7 +266,7 @@ server_role_packages() {
     printf '%s\n' \
         git ripgrep fd \
         otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update \
-        github-cli
+        otter-panel github-cli
 }
 
 server_install_holt() {
@@ -393,13 +393,21 @@ $(cd / && runuser -u otter-agent -- env HOME=/var/lib/otter-agent XDG_RUNTIME_DI
 }
 
 server_enable_holt() {
-    in_target_sh 'systemctl enable holt.service otter-first-boot.service otter-first-boot-serial.service'
+    # otter-panel is enabled with the rest of the server's units: the collector's
+    # loop fills the cache and its socket answers the window (docs/panel.md). It
+    # is enabled, not started, like holt - and it degrades honestly at a boot
+    # where the tailnet is not up yet: the view says the inventory is missing and
+    # fills in on the first pass after tailscaled joins.
+    in_target_sh 'systemctl enable holt.service otter-first-boot.service otter-first-boot-serial.service otter-panel.service otter-panel.socket'
     [[ -L $TARGET/etc/systemd/system/multi-user.target.wants/holt.service ]] ||
         die "holt.service is not enabled in the target (multi-user.target.wants is missing)"
     [[ -L $TARGET/etc/systemd/system/getty.target.wants/otter-first-boot.service ]] ||
         die "otter-first-boot.service is not enabled: nothing would offer pairing at the first boot"
+    [[ -L $TARGET/etc/systemd/system/sockets.target.wants/otter-panel.socket ]] ||
+        die "otter-panel.socket is not enabled: no window could read this machine's panel"
     info "holt.service enabled (it starts at boot and parks itself until the kit is paired)"
     info "otter-first-boot enabled: the first boot pairs at the console, gives the kit its GitHub token, then offers the apps"
+    info "otter-panel enabled (loop and socket): the collector merges every node's contract behind /run/otter/panel.sock"
 }
 
 # Step 6 is no longer the installer's.

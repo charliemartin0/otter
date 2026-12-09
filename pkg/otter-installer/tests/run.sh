@@ -157,6 +157,7 @@ otter-secret
 otter-first-boot
 otter-apps
 otter-update
+otter-panel
 github-cli" "$(server_role_packages)"
 
 # --- the server's firmware (#74) -------------------------------------------

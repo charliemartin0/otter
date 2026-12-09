@@ -233,21 +233,31 @@ installer now prints:
    *first* (`configure`);
 2. `/var/lib/otter/kits/kit-1/{home,src,credentials}`, `1000:1000`
    (`configure`);
-3. `otter-holt`, `otter-raft`, `otter-first-boot` and `otter-apps` from
-   `[otter]` (the target's own copy of the baked repo) (`packages`);
+3. `otter-holt`, `otter-raft`, `otter-first-boot`, `otter-apps` and
+   `otter-panel` from `[otter]` (the target's own copy of the baked repo)
+   (`packages`);
 4. the kit image, built as the same uid 1000 with the target's agent home and
    `/var/lib/otter` bind-mounted at the paths the package uses, so the image
    storage and the image land in the target owned `1000:1000` (`configure`;
    skipped when the image is already there, which is what makes a repeated
    `configure` cheap);
-5. `holt.service` enabled (not started: it starts at first boot), and
+5. `holt.service` enabled (not started: it starts at first boot),
    `otter-first-boot.service` / `otter-first-boot-serial.service` enabled, so
-   the first boot of the installed machine is the wizard (`configure`);
+   the first boot of the installed machine is the wizard, and
+   `otter-panel.service` / `otter-panel.socket` enabled, so the machine answers
+   the panel from its first boot (`configure`);
 6. **nothing.** Pairing used to be offered here; it is not any more. The
    installed machine pairs at its first boot (`otter-pair`: a QR, the link and
    the code, a fresh code on expiry, one line at the end), where the network is
    up and a failed approval costs nothing;
 7. `/etc/otter/host.conf` (`configure`).
+
+The collector is wired but not configured: `otter-panel` is installed and its
+loop and socket are enabled, so the machine answers `/run/otter/panel.sock` from
+its first boot. The fleet's session count needs a Capy API key, which the
+installer does not install - without one the view says `configured: false` with
+the reason, never a zero. Mint a key under Settings -> API in the app and follow
+the comments in `/etc/otter/panel.conf` (`/etc/otter/panel-capy.key`, 0600, root).
 
 The installer never edits `pkg/otter-holt/`. If the seam is wrong, that is a
 change for #7.
