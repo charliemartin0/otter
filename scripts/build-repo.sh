@@ -32,6 +32,28 @@ shopt -s nullglob
 pkgbuilds=("$repo_root"/pkg/*/PKGBUILD)
 ((${#pkgbuilds[@]})) || die "no pkg/*/PKGBUILD found under $repo_root/pkg"
 
+# Packages this repo builds on their own, not in the ISO. The panel's window is a
+# post-install convenience a person installs from the repo later (docs/panel-gui.md),
+# and a Rune release build would add minutes to every ISO run for a package the
+# image does not install. The installer's window is deliberately NOT on this list:
+# it runs at install time and has to be on the medium.
+not_in_iso=(otter-panel-gui)
+selected=()
+for pkgbuild in "${pkgbuilds[@]}"; do
+    pkg_base_dir=$(basename -- "${pkgbuild%/PKGBUILD}")
+    skip=0
+    for name in "${not_in_iso[@]}"; do
+        [[ $pkg_base_dir == "$name" ]] && skip=1
+    done
+    if ((skip)); then
+        printf 'build-repo: not building %s: it is not part of the ISO\n' "$pkg_base_dir"
+        continue
+    fi
+    selected+=("$pkgbuild")
+done
+pkgbuilds=("${selected[@]}")
+((${#pkgbuilds[@]})) || die "every pkg/*/PKGBUILD is on the not_in_iso list: nothing to publish"
+
 install -d -- "$repo_dir" "$build_root"
 
 # Which packages this repo itself provides. A package that depends on one of

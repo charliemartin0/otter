@@ -88,11 +88,60 @@ the view a node (otter#148's rule: additive inside a known schema).
 no key). The window has only ever read the collector's own output through a
 stdio socket stand-in for `otter-panel.socket`.
 
-## Packaging is the next commit, on purpose
+## Packaging, and why it is not on the ISO
 
-There is no `PKGBUILD` in this PR. A Rune release build needs the pinned tree
-(~300 MB, vendored) and takes minutes, and `scripts/build-repo.sh` builds every
-`pkg/*/PKGBUILD` on every ISO build — so shipping one now would add that cost to
-every PR before the vendoring story is settled. The package, the vendored tree
-in CI and the autostart question (a client starts the panel, or a person does)
-are one follow-up.
+`pkg/otter-panel-gui/PKGBUILD` ships the window. The two GUIs are not the same
+cost: the installer's window must be on the medium because it runs at install
+time, so its vendored Rune build is worth paying for on every ISO run; this one
+is a post-install convenience a person installs from `[otter]` when they want the
+panel. `scripts/build-repo.sh` therefore skips `otter-panel-gui` by name, and
+that is the one place the exclusion lives — adding the package to
+`profiles/otter/packages.x86_64` would not make it built, and adding it to
+`not_in_iso`'s exemptions would put minutes on every ISO run.
+
+Its own CI job is the other half of the split: a panel-only change must not cost
+an ISO build. That job is a `.github/workflows/` edit, which needs a token with
+the `workflow` scope — the same one that was missing for the pin check — so it is
+the one piece of this PR that is written down but not pushed:
+
+```yaml
+name: panel gui
+on:
+  push: { paths: ['pkg/otter-panel-gui/**', 'rune-pin.toml'] }
+  pull_request: { paths: ['pkg/otter-panel-gui/**', 'rune-pin.toml'] }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed git base-devel rust
+      - uses: actions/checkout@v4
+      - run: scripts/check-rune-pin.sh
+      - run: cd pkg/otter-panel-gui && sudo -u builder makepkg -f --noconfirm --nodeps
+```
+
+**Measured on this device** (`makepkg -f --noconfirm --nodeps`, x86_64, 2026-12-09):
+
+| Step | Time |
+| --- | --- |
+| `prepare()` — the pin check | instant |
+| `build()` — `cargo build --release --locked` from cold (Rune + 466 crates) | **~10 minutes** |
+| `check()` — `cargo test --locked`, 8 tests | part of the same run |
+| package | 16.5 MB `.pkg.tar.zst` (44 MB installed), `otter-panel-gui-0.1.0-1-x86_64` |
+
+That is the number the split is about: ten minutes on every ISO run for a window
+the image never installs, which is exactly what `not_in_iso` prevents.
+
+Two facts a packager needs and a guess would have got wrong:
+
+- The release binary links only `libc`, `libm` and `libgcc_s`; Vulkan, GL,
+  fontconfig and xkbcommon are **loaded at run time** (`ldd` shows nothing else,
+  so `depends` is a runtime statement, not a linkage one).
+- The packaged binary has **no agent tooling**: Rune's `--snap`/`--tree` family
+  exists only with `feature = "tooling"` or a debug build, so a release window
+  opens a real window and `--snap` is ignored. Renders are therefore a debug-build
+  proof; the package is proven by its contents, `ldd` and `cargo test` in
+  `check()`.
+- **A `cargo vendor` tree cannot build this crate** — see `docs/rune-pin.md`; the
+  package fetches the pinned revision instead (`--locked`, offline users need the
+  upstream font fix first).

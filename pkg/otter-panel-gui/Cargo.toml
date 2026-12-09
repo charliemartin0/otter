@@ -2,15 +2,9 @@
 # says about itself, and the fleet's session count - nothing that can change a
 # node. Read-only is a decision (docs/panel-gui.md), not a missing feature.
 #
-# The # The source lives in app/, not src/: pkg/*/src/ is git-ignored in this repo
-# because makepkg materialises package sources there.
-[[bin]]
-name = "otter-panel-gui"
-path = "app/main.rs"
-
-[dependencies] and [patch.crates-io] entries below are rune-pin.toml at
-# the repo root, copied verbatim. Copy them, do not retype them: scripts/check-rune-pin.sh
-# fails the build when this file and the pin disagree.
+# The [dependencies] and [patch.crates-io] entries below are rune-pin.toml at
+# the repo root, copied verbatim. Copy them, do not retype them:
+# scripts/check-rune-pin.sh fails the build when this file and the pin disagree.
 
 [package]
 name = "otter-panel-gui"

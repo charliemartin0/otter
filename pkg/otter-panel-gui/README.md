@@ -5,11 +5,39 @@ one says about itself, and the fleet's session count. Phase 3 of
 [#118](https://github.com/charliemartin0/otter/issues/118). Design:
 `docs/panel-gui.md`.
 
+    sudo pacman -S otter-panel-gui        # from [otter]
+    OTTER_PANEL_SOCKET=/run/otter/panel.sock otter-panel-gui
+
+    # from a checkout, against the pinned Rune revision
     cargo build --release
     OTTER_PANEL_SOCKET=/run/otter/panel.sock ./target/release/otter-panel-gui
 
     # what the proof looked like: a fixture on a unix socket, rendered headless
     ./target/release/otter-panel-gui --snap panel.png
+
+## The package, and why it is not on the ISO
+
+`pkg/otter-panel-gui/PKGBUILD` ships the binary, the desktop entry and this
+README. It is **not** part of the ISO's package set: `scripts/build-repo.sh` skips
+it by name, because a Rune release build is minutes of work for a window the
+image does not install — the panel is a post-install convenience a person adds
+when they want it. Do not add it to `profiles/otter/packages.x86_64` or to the
+`not_in_iso` list's exemptions for tidiness. The installer's window is the
+opposite case: it runs at install time and has to be on the medium, which is why
+its package is built into the repo.
+
+Building it takes about ten minutes from cold (Rune plus 466 crates, release), which
+is why it is not built for the ISO. The release binary deliberately has no Rune
+agent tooling: `--snap` is a debug-build affordance, so the packaged window opens
+a window and nothing else.
+
+The Rune revision is not written in this package: it is `rune-pin.toml` at the
+repo root, copied verbatim into `Cargo.toml`, checked by
+`scripts/check-rune-pin.sh` in `prepare()` (and by `scripts/build-iso.sh`, which
+refuses a tree with a second one before it builds anything). `Cargo.lock` is
+committed: this is a binary, so the graph it was tested against is the graph it
+is packaged from, and it is what lets `scripts/vendor-rune.sh` vendor the locked
+tree (`cargo vendor --locked`) and the build run `--offline`.
 
 ## What it is
 

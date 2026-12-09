@@ -1,0 +1,66 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+#
+# The panel's window. It is a package the repo offers and the ISO does **not**
+# install: unlike the installer's window, which runs at install time and must be
+# on the medium, this one is a post-install convenience a person adds when they
+# want the panel. scripts/build-repo.sh skips it by name for that reason, so a
+# Rune release build is not paid on every ISO run.
+#
+# The Rune revision is not written here: it is rune-pin.toml at the repo root,
+# copied verbatim into this crate's Cargo.toml, and scripts/check-rune-pin.sh
+# refuses a tree with a second one.
+
+pkgname=otter-panel-gui
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter panel: the read-only tailnet and session view'
+arch=('x86_64')
+url='https://github.com/charliemartin0/otter'
+license=('GPL-3.0-only')
+# The binary links only libc, libm and libgcc_s (proved with ldd): the GPU stack
+# reaches it through wgpu's run-time loading (Vulkan or GL), fonts through
+# fontconfig and keyboard state through libxkbcommon, so these are runtime
+# statements rather than linkage ones. Wayland or X11 comes through winit.
+depends=('gcc-libs' 'fontconfig' 'libxkbcommon' 'vulkan-icd-loader')
+makedepends=('cargo' 'rust')
+optdepends=('otter-panel: the collector this window reads (/run/otter/panel.sock)')
+
+# Local sources only: the crate is this directory and the Rune tree comes from
+# the pin, so there is no tarball to fetch and nothing to verify a checksum for.
+source=()
+
+prepare() {
+    cd "$startdir"
+    # One Rune revision. This checks the Cargo.toml below against rune-pin.toml,
+    # which is the same pin Cargo.lock was generated from.
+    ../../scripts/check-rune-pin.sh
+}
+
+# The build fetches Rune and the crates.io graph (the lock pins both), so makepkg
+# runs with network. A vendored tree is NOT usable here and that is not an
+# oversight: `rune-text` reaches out of its own crate for the bundled fonts
+# (`include_bytes!("../../../rune/assets/Inter-Regular.ttf")`), so `cargo vendor`
+# flattens rune-text into a directory where that sibling path does not exist -
+# proven by the exact `couldn't read .../rune-vendor/rune/assets/...` error. A
+# vendor-based build needs that font include changed upstream first (see
+# docs/rune-pin.md).
+build() {
+    cd "$startdir"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    export RUSTFLAGS="${RUSTFLAGS:-} -C strip=debuginfo"
+    cargo build --release --locked
+}
+
+check() {
+    cd "$startdir"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --locked
+}
+
+package() {
+    install -Dm0755 "$srcdir/target/release/otter-panel-gui" "$pkgdir/usr/bin/otter-panel-gui"
+    install -Dm0644 "$startdir/otter-panel-gui.desktop" \
+        "$pkgdir/usr/share/applications/otter-panel-gui.desktop"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-panel-gui/README.md"
+    install -Dm0644 "$startdir/../../LICENSE" "$pkgdir/usr/share/licenses/otter-panel-gui/LICENSE"
+}
