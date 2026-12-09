@@ -20,7 +20,7 @@ which is data so CI can resolve it against the same repos the install uses.
 | **NetworkManager + plasma-nm** | the client's network stack; the Plasma applet and settings page drive the same daemon |
 | **PipeWire + WirePlumber** | audio, with the PulseAudio and ALSA compatibility layers |
 | **Mesa, vulkan-radeon, vulkan-intel** | the graphics stack: Mesa's drivers plus hardware Vulkan for AMD and Intel |
-| **Device firmware** | `linux-firmware-intel`/`-nvidia`/`-amdgpu`/`-atheros`/`-broadcom`/`-mediatek`/`-realtek`/`-other`, `wireless-regdb` and `bluez`/`bluez-utils`: the blobs the kernel loads for Wi-Fi, graphics and Bluetooth, from `files/client-firmware.packages`; see [install.md](install.md#device-firmware-client-role) |
+| **Device firmware** | `linux-firmware-intel`/`-nvidia`/`-amdgpu`/`-atheros`/`-broadcom`/`-mediatek`/`-realtek`/`-other`, `sof-firmware`, `wireless-regdb` and `bluez`/`bluez-utils`: the blobs the kernel loads for Wi-Fi, graphics, Intel SOF audio and Bluetooth, from `files/client-firmware.packages`; see [install.md](install.md#device-firmware-client-role) |
 | **xdg-desktop-portal-kde** | the portal desktop applications use for file pickers, screen sharing and notifications |
 | **Noto + DejaVu fonts** | Latin text and the emoji font Plasma pulls in; `pacman -S noto-fonts-cjk` adds CJK |
 | **otter-branding** | the Otter global theme, panel layout and splash, the SDDM screen, and the rotating public-domain wallpaper set; it applies once at first login and never overwrites later changes |
@@ -28,7 +28,7 @@ which is data so CI can resolve it against the same repos the install uses.
 
 Everything comes from the network mirrors the base system already installs
 from, so the live ISO stays at its ~567 MB. The client's installed system grows
-by roughly 1 GB of desktop plus ~414 MiB of device firmware; the server's does
+by roughly 1 GB of desktop plus ~469 MiB of device firmware; the server's does
 not grow at all.
 
 Deliberately absent, and one command away each: a browser and chat clients (the

@@ -127,7 +127,7 @@ expect_rc "layout: an unknown firmware mode has no layout" 1 $?
 # in a VM notices - virtio needs no firmware - so the list itself is the thing
 # that has to be asserted. Written out rather than counted: losing a line has to
 # fail by name.
-expect_eq "client firmware: the Wi-Fi, GPU and Bluetooth set" \
+expect_eq "client firmware: the Wi-Fi, GPU, Bluetooth and audio-DSP set" \
     "linux-firmware-amdgpu
 linux-firmware-atheros
 linux-firmware-broadcom
@@ -136,6 +136,7 @@ linux-firmware-mediatek
 linux-firmware-nvidia
 linux-firmware-other
 linux-firmware-realtek
+sof-firmware
 wireless-regdb
 bluez
 bluez-utils" "$(firmware_packages)"
