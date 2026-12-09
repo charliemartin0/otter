@@ -72,6 +72,15 @@ otter-client ssh           # the client's path to the server, proven by the sess
 `docs/status.md` lists the checks, the exit codes (0 healthy, 1 something to fix,
 2 not installed as part of a raft) and the failures worth knowing about.
 
+## The window, and the one Rune revision
+
+The tailnet panel (`pkg/otter-panel-gui`) is a [Rune](https://github.com/anomalyco/rune)
+application, and every Rune application in the distro builds against the single
+revision written in [`rune-pin.toml`](rune-pin.toml). A crate that builds a
+window copies that block verbatim; `scripts/check-rune-pin.sh` fails the build
+on a second revision, and CI runs it as a preflight. How to bump it, and how the
+vendored tree is made: `docs/rune-pin.md`.
+
 ## License
 
 GPL-3.0 — see [LICENSE](LICENSE).

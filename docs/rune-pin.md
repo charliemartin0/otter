@@ -1,0 +1,57 @@
+# The Rune pin
+
+Every Rune application in the distro builds against **one** revision, written in
+one file: [`rune-pin.toml`](../rune-pin.toml) at the repo root.
+
+    [dependencies]
+    rune = { git = "https://github.com/anomalyco/rune", rev = "2187e016…" }
+
+    [patch.crates-io]
+    winit = { git = "https://github.com/anomalyco/rune", rev = "2187e016…" }
+    …
+
+A crate that builds a window copies that block **verbatim** into its own
+`Cargo.toml`. Nothing else may name a revision:
+`scripts/check-rune-pin.sh` fails the build when a second one appears, and CI
+runs it as a preflight next to the package pins. Two Rune revisions in one
+distro means two window toolkits and two sets of bugs in the same image.
+
+## Why a patch block at all
+
+Rune's own `[patch.crates-io]` points at patched copies in its `vendor/`
+directory (a `wgpu-hal` fix, a `naga` constant-folding fix, a `winit`
+Wayland/Windows fix, an `sctk-adwaita` corner-radius fix, and AccessKit
+patches). Cargo does not inherit patches from a git dependency, so every
+consumer has to re-declare each one against the same revision. The list in
+`rune-pin.toml` is exactly Rune's own list, in Rune's documented form
+(`crates/rune/README.md`, "Depending on Rune").
+
+## The vendored tree
+
+The tree is not committed — ~300 MB of third-party source, reproducible from the
+pin, and a stale copy in git is worse than none:
+
+    scripts/vendor-rune.sh [CRATE_DIR]     # default: pkg/otter-panel-gui
+
+It runs `cargo vendor` from a crate that copies the pin, writes
+`.work/rune-vendor/` and prints the `[source]` config a build needs to be
+offline (`cargo build --offline --frozen`). Regenerate it whenever the pin is
+bumped.
+
+## Bumping it
+
+1. Read `git show <rev>:Cargo.toml` in Rune and make sure the `[patch.crates-io]`
+   crate list has not changed.
+2. Change the revision in `rune-pin.toml` **and** in every `Cargo.toml` that
+   copied it, in one commit.
+3. `scripts/check-rune-pin.sh`, then `scripts/vendor-rune.sh`, then build the
+   window and render it headless (`--snap`) before claiming the bump works.
+
+## Who consumes it
+
+| Package | What it builds |
+| --- | --- |
+| `pkg/otter-panel-gui` | the read-only tailnet panel window (`docs/panel-gui.md`) |
+
+The GUI installer (`pkg/otter-installer-gui`, #114) adopts this pin when it
+lands: the panel owns it because the panel is the application that runs.
