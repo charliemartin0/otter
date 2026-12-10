@@ -157,6 +157,7 @@ ripgrep
 fd
 otter-client
 otter-apps
+otter-bookmarks
 otter-update
 otter-wifi
 github-cli
@@ -173,6 +174,7 @@ otter-raft
 otter-secret
 otter-first-boot
 otter-apps
+otter-bookmarks
 otter-update
 otter-panel
 github-cli

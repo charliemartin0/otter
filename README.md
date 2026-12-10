@@ -61,6 +61,23 @@ sudo otter-secret rm my-api-key        # refuses while a running unit needs it
 A rotation restarts the kit and makes it authenticate with the new value; a
 rotation that cannot take effect is a loud failure. See `docs/secrets.md`.
 
+## Bookmarks survive a reinstall
+
+A server holds one copy of a client's browser bookmarks, so erasing and
+installing the machine again is not the end of them:
+
+```sh
+otter-bookmarks push      # this machine's Helium bookmarks -> the server
+otter-bookmarks pull      # the server's copy -> Helium, before it first starts
+otter-bookmarks status    # what is here and what the server holds; never a URL
+```
+
+Only `Default/Bookmarks` travels: cookies, logins, sessions and saved passwords
+stay on the client, the server's copy is 0600 in a 0700 directory, and a pull is
+refused while Helium is running because it would be undone when Helium exits.
+Bookmarks are user state, not a credential, so they are not in `otter-secret`.
+See `docs/bookmarks.md`.
+
 ## Is this machine healthy?
 
 ```sh

@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# otter-bookmarks - one copy of a browser's bookmarks on the server, so a
+# reinstall is not the only copy of them.
+#
+#   push    send this machine's Helium Bookmarks file to the server
+#   pull    write the server's copy into Helium's Default/Bookmarks
+#   status  what is here and what the server holds; never a URL
+#
+#   put     server: read one bookmarks document from stdin and store it
+#   get     server: write the stored document to stdout
+#   stored  server: what is stored, when, and its sha256; never a URL
+#
+# The document is the Chromium bookmarks JSON itself, unmodified, so a pull
+# writes back exactly what Helium wrote. One document, and a later push wins.
+# Nothing else in the profile travels: Cookies, Login Data, Web Data, the
+# session files and saved passwords stay on the client. Design: docs/bookmarks.md.
+set -euo pipefail
+
+prog=${0##*/}
+version=0.1.0
+
+home=${HOME:-/root}
+# The user-data directory of the browser, the one that holds Default/. Helium is
+# the browser this distro ships and the one whose profile is real: chromium's
+# Default directory on a machine that only runs Helium is a 1.3 KB stub.
+profile=${OTTER_BOOKMARKS_PROFILE:-${OTTER_HELIUM_PROFILE:-$home/.config/net.imput.helium}}
+store_dir=${OTTER_BOOKMARKS_STORE:-/var/lib/otter/bookmarks}
+store_file=$store_dir/bookmarks.json
+otter_client=${OTTER_BOOKMARKS_CLIENT:-otter-client}
+
+# A real bookmarks document is tens to hundreds of KB. Past this, the file is
+# not one - a browser export, a disk image, a mistake - and a push of it would
+# spend a server's disk on something no browser reads back.
+readonly MAX_BYTES=16777216
+
+# 0 done or healthy, 1 refused or failed, 2 usage.
+readonly EXIT_FAILED=1
+readonly EXIT_USAGE=2
+
+force=no
+temps=()
+cleanup() {
+    local t
+    for t in "${temps[@]}"; do rm -rf -- "$t"; done
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit "$EXIT_FAILED"
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+# Sets TMP_PATH rather than printing it: a $() would create and forget the
+# file in a subshell, and a temporary copy of a bookmarks document left behind
+# is exactly what this command must not do.
+new_tmp() {
+    TMP_PATH=$(mktemp) || die "cannot create a temporary file"
+    temps+=("$TMP_PATH")
+}
+
+usage() {
+    cat <<EOF
+usage: $prog <push|pull|status|put|get|stored> [options]
+
+One copy of the browser's bookmarks lives on the server, so erasing and
+installing this machine again is not the end of them.
+
+on a client
+  push            send this machine's Helium bookmarks to the server
+  pull            write the server's copy into Helium's Default/Bookmarks; the
+                  file this machine had is kept beside it as Bookmarks.pre-pull
+  status          what is here and what the server holds; never a URL
+
+on a server
+  put             read one bookmarks document from stdin and store it
+                  (the client's push runs this through otter-client ssh)
+  get             write the stored document to stdout and nothing else
+  stored          one line: when it was stored, its size, its sha256
+
+options
+  --profile DIR   the browser's user-data directory (default
+                  \$HOME/.config/net.imput.helium, or \$OTTER_BOOKMARKS_PROFILE)
+  --force         pull even while Helium is running: Helium rewrites
+                  Default/Bookmarks from memory when it exits, so the pull is
+                  undone at that moment
+  -h, --help      this text
+
+what a pull touches: Default/Bookmarks, and nothing else. Cookies, Login Data,
+Web Data, sessions and saved passwords are never read or written.
+
+server store: $store_dir/bookmarks.json, 0600 in a 0700 directory
+
+Exit codes: 0 done or healthy, 1 refused or failed, 2 usage.
+EOF
+}
+
+# --- the document -----------------------------------------------------------
+
+bookmarks_file() {
+    printf '%s/Default/Bookmarks\n' "$profile"
+}
+
+digest() {
+    sha256sum -- "$1" | cut -d' ' -f1
+}
+
+# The shape Helium writes, checked on a copy before anything stored is replaced:
+# a push of a truncated or unrelated file must not destroy the copy the server
+# holds, and neither must a template that never became bookmarks.
+document_shape_ok() {
+    jq -e '
+        type == "object"
+        and (.roots | type == "object")
+        and (.roots.bookmark_bar | type == "object")
+        and (.roots.other | type == "object")
+    ' -- "$1" >/dev/null 2>&1
+}
+
+check_document() {
+    local file=$1 what=$2 bytes
+    [[ -e $file ]] || die "$what: $file does not exist"
+    [[ -f $file ]] || die "$what: $file is not a regular file"
+    bytes=$(wc -c <"$file") || die "$what: cannot be read"
+    ((bytes > 0)) || die "$what: the document is empty; refusing to store an empty document"
+    ((bytes <= MAX_BYTES)) ||
+        die "$what: ${bytes} bytes is past the ${MAX_BYTES}-byte limit; refusing it"
+    document_shape_ok "$file" ||
+        die "$what: not a Chromium bookmarks document (expected an object with roots.bookmark_bar and roots.other); nothing was written"
+}
+
+# --- the server store -------------------------------------------------------
+
+ensure_store_dir() {
+    if [[ ! -d $store_dir ]]; then
+        install -d -m 0700 -- "$store_dir" 2>/dev/null ||
+            die "cannot create $store_dir: this is the server half, so run it with sudo"
+    fi
+    local mode
+    mode=$(stat -c %a -- "$store_dir") || die "cannot read the mode of $store_dir"
+    (((8#$mode & 8#077) == 0)) ||
+        die "$store_dir is mode $mode: other users on this machine can read the bookmarks there. chmod 0700 $store_dir, or run this with sudo"
+    [[ -w $store_dir ]] ||
+        die "$store_dir is not writable by $(id -un): run this with sudo"
+}
+
+store_document() {
+    local src=$1 tmp bytes
+    tmp=$(mktemp "$store_dir/.bookmarks.XXXXXX") || die "cannot write in $store_dir"
+    temps+=("$tmp")
+    cat -- "$src" >"$tmp" || die "cannot write the document into $store_dir"
+    chmod 0600 -- "$tmp" || die "cannot set 0600 on the stored document"
+    mv -f -- "$tmp" "$store_file" || die "cannot replace $store_file"
+    bytes=$(wc -c <"$store_file")
+    printf 'stored %s bytes, sha256 %s\n' "$bytes" "$(digest "$store_file" | cut -c1-12)"
+}
+
+cmd_put() {
+    local tmp
+    new_tmp
+    tmp=$TMP_PATH
+    # Capped at one byte past the limit: an unbounded pipe must not fill this
+    # machine's /tmp before the size check runs.
+    head -c $((MAX_BYTES + 1)) >"$tmp" || die "cannot read a document from stdin"
+    check_document "$tmp" "stdin"
+    ensure_store_dir
+    store_document "$tmp"
+}
+
+cmd_get() {
+    [[ -f $store_file ]] || die "no bookmarks document is stored on this server"
+    cat -- "$store_file"
+}
+
+cmd_stored() {
+    [[ -f $store_file ]] || die "no bookmarks document is stored on this server"
+    printf '%s, %s bytes, sha256 %s\n' \
+        "$(date -u -r "$store_file" '+%Y-%m-%d %H:%M UTC')" \
+        "$(wc -c <"$store_file")" \
+        "$(digest "$store_file" | cut -c1-12)"
+}
+
+# --- the client's path to the server ---------------------------------------
+
+remote() {
+    command -v "$otter_client" >/dev/null 2>&1 ||
+        die "$otter_client is not installed: push, pull and status reach the server through it (pacman -S otter-client)"
+    "$otter_client" ssh --batch -- otter-bookmarks "$@"
+}
+
+# Helium writes Default/Bookmarks from memory when it exits, so a pull under a
+# running browser is undone the moment the last window closes. Without pgrep the
+# answer is unknown; the pull goes ahead and docs/bookmarks.md names the rule.
+helium_running() {
+    command -v pgrep >/dev/null 2>&1 || return 1
+    pgrep -x helium >/dev/null 2>&1
+}
+
+remote_output() {
+    local log=$1
+    tail -n 3 -- "$log" | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+}
+
+cmd_push() {
+    local file bytes log rc=0
+    file=$(bookmarks_file)
+    check_document "$file" "Helium's bookmarks file (pass --profile with the user-data directory that contains Default/)"
+    bytes=$(wc -c <"$file")
+    new_tmp
+    log=$TMP_PATH
+    remote put <"$file" >"$log" 2>&1 || rc=$?
+    ((rc == 0)) ||
+        die "the server did not store the document (otter-client ssh exited $rc): $(remote_output "$log")"
+    info "pushed $bytes bytes: this machine's Helium bookmarks are now on the server"
+    sed 's/^/  /' -- "$log"
+}
+
+cmd_pull() {
+    local file dir doc log rc=0 bytes
+    file=$(bookmarks_file)
+    dir=${file%/*}
+
+    if [[ $force == no ]] && helium_running; then
+        die "Helium is running: it writes Default/Bookmarks back from memory when it exits, so this pull would be undone. Close Helium and run again, or pass --force"
+    fi
+
+    new_tmp
+    doc=$TMP_PATH
+    new_tmp
+    log=$TMP_PATH
+    remote get >"$doc" 2>"$log" || rc=$?
+    ((rc == 0)) ||
+        die "the server did not hand back a document (otter-client ssh exited $rc): $(remote_output "$log")"
+    check_document "$doc" "the server's copy"
+
+    install -d -m 0700 -- "$profile" "$dir" ||
+        die "cannot create $dir: a pull writes into this account's home, so run it as the account that runs Helium"
+    if [[ -e $file ]]; then
+        cp -- "$file" "$file.pre-pull" && chmod 0600 -- "$file.pre-pull" ||
+            die "cannot keep the file this machine had at $file.pre-pull; nothing was replaced"
+        info "kept the file this machine had at $file.pre-pull"
+    fi
+
+    local tmp
+    tmp=$(mktemp "$dir/.Bookmarks.XXXXXX") || die "cannot write in $dir"
+    temps+=("$tmp")
+    cat -- "$doc" >"$tmp" && chmod 0600 -- "$tmp" && mv -f -- "$tmp" "$file" ||
+        die "cannot replace $file"
+    bytes=$(wc -c <"$file")
+    info "pulled $bytes bytes into $file"
+    info "Helium reads it at its next start; the profile's cookies, logins, sessions and passwords were not touched"
+}
+
+cmd_status() {
+    local file log out rc=0
+    file=$(bookmarks_file)
+    printf 'profile  %s\n' "$profile"
+    if [[ -f $file ]]; then
+        printf 'here     %s bytes, sha256 %s, %s\n' \
+            "$(wc -c <"$file")" \
+            "$(digest "$file" | cut -c1-12)" \
+            "$(date -u -r "$file" '+%Y-%m-%d %H:%M UTC')"
+    else
+        printf 'here     no bookmarks file: Helium has not written one on this machine\n'
+    fi
+
+    new_tmp
+    log=$TMP_PATH
+    new_tmp
+    out=$TMP_PATH
+    remote stored >"$out" 2>"$log" || rc=$?
+    if ((rc != 0)); then
+        printf 'server   %s\n' "$(remote_output "$log")"
+        exit "$EXIT_FAILED"
+    fi
+    printf 'server   %s\n' "$(cat -- "$out")"
+    [[ -f $file ]] || exit "$EXIT_FAILED"
+}
+
+# --- arguments --------------------------------------------------------------
+#
+# One verb, long options after it, in any order.
+
+verb=''
+while (($#)); do
+    case $1 in
+        push | pull | status | put | get | stored)
+            [[ -z $verb ]] || die "one verb at a time ('$verb' was already given)"
+            verb=$1
+            ;;
+        --profile)
+            profile=${2:-}
+            [[ -n $profile ]] || die "--profile needs the browser's user-data directory"
+            shift
+            ;;
+        --profile=*)
+            profile=${1#*=}
+            [[ -n $profile ]] || die "--profile needs the browser's user-data directory"
+            ;;
+        --force) force=yes ;;
+        -h | --help | help) usage && exit 0 ;;
+        --version) printf '%s %s\n' "$prog" "$version"; exit 0 ;;
+        *) die "unknown argument '$1' (try '$prog --help')" ;;
+    esac
+    shift
+done
+
+case ${verb:-} in
+    '') usage >&2; exit "$EXIT_USAGE" ;;
+    push) cmd_push ;;
+    pull) cmd_pull ;;
+    status) cmd_status ;;
+    put) cmd_put ;;
+    get) cmd_get ;;
+    stored) cmd_stored ;;
+esac
