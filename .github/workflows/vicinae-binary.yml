@@ -1,0 +1,71 @@
+name: Vicinae binary
+
+# Builds the pinned Vicinae engine once and hands it out as a workflow
+# artifact. The ISO build installs the engine from a release asset that pins
+# that artifact's hash, so the required ISO check no longer pays upstream's
+# cmake build. Push a tag like vicinae-binary-0.31.0 to rebuild for a new pin,
+# or dispatch this workflow by hand.
+#
+# The job runs in the same archlinux container the ISO job builds its packages
+# in, so the binary is built against the same packages the ISO is assembled
+# from. Publishing the result is a deliberate step: download the artifact,
+# upload it to a release whose tag PKGBUILD names, then pin the sha256 it
+# prints into pkg/otter-launcher/PKGBUILD.
+
+on:
+  push:
+    tags:
+      - 'vicinae-binary-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 120
+    steps:
+      # git first: an archlinux container has none, and checkout is a git call.
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed \
+            base-devel cmake ninja git curl \
+            qt6-base qt6-svg qt6-declarative qt6-multimedia qt6-wayland \
+            qt6-shadertools qt6-tools layer-shell-qt libqalculate \
+            qtkeychain-qt6 syntax-highlighting wayland-protocols \
+            extra-cmake-modules protobuf
+
+      - uses: actions/checkout@v4
+
+      - name: Build the pinned engine
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          bash scripts/build-vicinae-binary.sh out | tee out.sha256
+          echo "$(( $(date +%s) - start ))" > .build-seconds
+
+      - name: Summarise
+        run: |
+          set -euo pipefail
+          {
+            echo '## Vicinae binary'
+            echo
+            echo '```'
+            cat out.sha256
+            echo '```'
+            echo
+            echo "Build took $(cat .build-seconds) seconds."
+            echo
+            echo 'Pin that sha256 into pkg/otter-launcher/PKGBUILD and upload the'
+            echo 'tarball to the release its source URL names.'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vicinae-prebuilt
+          path: out/*.tar.gz
+          retention-days: 90
+          if-no-files-found: error
