@@ -161,6 +161,7 @@ otter-update
 otter-wifi
 github-cli
 aws-cli-v2
+otter-twg
 qemu-desktop
 edk2-ovmf" "$(client_role_packages)"
 expect_eq "role packages: the server's set" \
@@ -175,7 +176,8 @@ otter-apps
 otter-update
 otter-panel
 github-cli
-aws-cli-v2" "$(server_role_packages)"
+aws-cli-v2
+otter-twg" "$(server_role_packages)"
 
 # --- the server's firmware (#74) -------------------------------------------
 # A server is headless, and until #74 the installer read that as "no firmware at
