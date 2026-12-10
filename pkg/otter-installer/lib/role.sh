@@ -265,11 +265,15 @@ join_if_scripted() {
 # a kit and a person at this console both need `aws`. The name `aws-cli` is
 # still v1 and also ships /usr/bin/aws, so the set names v2. Nothing here
 # writes credentials, a config file, or a default region.
+# otter-twg is Atlassian's Teamwork Graph CLI (#182), the same shape and for the
+# same reason: a kit working a ticket needs `twg`. It is our package only
+# because the release is a binary this tree installs unchanged; nothing here
+# writes a token, and `twg login` stays the person's own first run.
 server_role_packages() {
     printf '%s\n' \
         git ripgrep fd \
         otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-update \
-        otter-panel github-cli aws-cli-v2
+        otter-panel github-cli aws-cli-v2 otter-twg
 }
 
 server_install_holt() {
@@ -312,6 +316,12 @@ EOF
     # check. aws-cli/2 is what this package prints (2.37.9: aws-cli/2.37.9 ...).
     in_target_sh 'aws --version 2>&1 | grep -q aws-cli/2' ||
         die "aws --version does not report aws-cli/2: the target has the v1 CLI, not aws-cli-v2"
+    [[ -x $TARGET/usr/bin/twg ]] ||
+        die "twg is not executable in the target: the machine could not reach Atlassian from a console"
+    # twg --version answers the release and nothing else (1.5.0 today), and it
+    # answers offline: a token is only needed once someone logs in.
+    in_target_sh 'twg --version 2>&1 | grep -qx 1.5.0' ||
+        die "twg --version does not report 1.5.0: the target's otter-twg is not the pinned release"
     info "role packages: ${pkgs[*]} (the otter-* ones from [otter], the rest from the mirrors)"
 }
 
@@ -443,6 +453,7 @@ Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   secrets   sudo otter-secret list         (what this machine stores; never a value)
   aws       aws --version                  (AWS CLI v2; it stores no credentials for you)
+  atlassian twg doctor                     (Teamwork Graph CLI; run twg login yourself, it stores no token)
   updates   sudo otter-update apply        (packages first, then the kit image)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf
@@ -469,7 +480,9 @@ cleanup_live_mounts() {
 # still the person's `gh auth login`, never a token written for them.
 # aws-cli-v2 is the same shape (#165): `aws` is on the machine, and nothing
 # here writes credentials, a config file, or a default region. The package
-# named `aws-cli` is still v1, so the set names v2.
+# named `aws-cli` is still v1, so the set names v2. otter-twg (#182) is the
+# third: Atlassian's own CLI, installed as the release binary, logged in by the
+# person and never by the installer.
 #
 # qemu-desktop and edk2-ovmf are here because a client is the machine Otter is
 # tested *from* (#111): qemu-desktop runs x86_64 guests, while qemu-full would
@@ -479,7 +492,7 @@ cleanup_live_mounts() {
 # an ISO.
 client_role_packages() {
     printf '%s\n' git ripgrep fd \
-        otter-client otter-apps otter-update otter-wifi github-cli aws-cli-v2 \
+        otter-client otter-apps otter-update otter-wifi github-cli aws-cli-v2 otter-twg \
         qemu-desktop edk2-ovmf
 }
 
@@ -521,6 +534,10 @@ client_assert_install() {
     # Same trap as the server: v1 also ships /usr/bin/aws, and --version is stderr.
     in_target_sh 'aws --version 2>&1 | grep -q aws-cli/2' ||
         die "aws --version does not report aws-cli/2: the target has the v1 CLI, not aws-cli-v2"
+    in_target_sh 'test -x /usr/bin/twg' ||
+        die "twg is not executable in the target: this client could not reach Atlassian from a console"
+    in_target_sh 'twg --version 2>&1 | grep -qx 1.5.0' ||
+        die "twg --version does not report 1.5.0: the target's otter-twg is not the pinned release"
     in_target_sh "id -nG $(printf %q "$ADMIN_USER") | grep -qw kvm" ||
         die "the admin is not in the kvm group: /dev/kvm would need sudo for every VM test"
     in_target_sh 'test -x /usr/bin/qemu-system-x86_64' ||
@@ -555,6 +572,7 @@ Otter client - role: client, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   updates   sudo otter-update apply
   github    gh auth login            (GitHub CLI; it stores no token for you)
   aws       aws --version            (AWS CLI v2; it stores no credentials for you)
+  atlassian twg doctor               (Teamwork Graph CLI; run twg login yourself, it stores no token)
   health    otter-client doctor
   config    /etc/otter/host.conf
 

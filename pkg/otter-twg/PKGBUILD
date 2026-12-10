@@ -1,0 +1,59 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-twg
+pkgver=1.5.0
+pkgrel=1
+pkgdesc='Atlassian Teamwork Graph CLI (twg): Jira, Confluence and Bitbucket from a terminal and for agents'
+arch=('x86_64')
+url='https://developer.atlassian.com/platform/teamwork-graph/twg-cli/'
+license=('Apache-2.0')
+depends=('glibc')
+provides=('twg-cli')
+conflicts=('twg' 'twg-cli' 'twg-cli-bin')
+# The release is one self-contained executable - no Node, no Go, nothing to
+# compile - and this package installs it as published (#182). Vicinae is
+# compiled on every ISO because its source is the only form it ships in; a CLI
+# that ships prebuilt must not join that bill.
+#
+# !strip and !debug are not cosmetic: the executable is a runtime with its
+# payload appended, and stripping rewrites the sections that payload lives in.
+options=('!strip' '!debug')
+
+# Atlassian publishes every platform side by side under a versioned name, with
+# SHA256SUMS-v<version> next to them. Pin the URL and the hash: the hash is
+# Atlassian's own for this release, so a re-published 1.5.0 fails the ISO build
+# instead of silently changing the bytes an image carries. The license text is
+# pinned by commit for the same reason - main is not a fixed input.
+_twg_url='https://teamwork-graph.atlassian.com/cli'
+_twg_license_commit=1776e13ecabe7d9e35c9e44a0cfc073abd650256
+
+source=("twg-${pkgver}-linux-x64::${_twg_url}/twg-linux-x64-v${pkgver}"
+        "LICENSE::https://raw.githubusercontent.com/atlassian/twg-cli/${_twg_license_commit}/LICENSE")
+sha256sums=('e3e2c8df73cc8f94c6a30f640acc668e7e0a201e5ad75ce4b9150985fe1173be'
+            '007879788b4d4a258cf924e4177a9f4f808b4aec5c2fd6ac65c09b526c07177f')
+
+build() {
+    # Empty on purpose. The source is the executable; a build step here would be
+    # the thing this package exists not to have, and tests/run.sh fails if one
+    # appears.
+    :
+}
+
+# Runs on every ISO build (makepkg's check), and asserts the two things a
+# machine cannot show you afterwards: that this package compiled nothing, and
+# that the file it ships is still the release the hash names.
+check() {
+    cd "$startdir"
+    bash tests/run.sh "$srcdir/twg-${pkgver}-linux-x64"
+}
+
+package() {
+    install -Dm0755 "$srcdir/twg-${pkgver}-linux-x64" "$pkgdir/usr/bin/twg"
+    install -Dm0644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+
+    # Nothing here writes a token, a setting or a login. `twg login` and
+    # `twg setup` are the person's own steps, on the machine they sit at.
+    install -d -m 0755 "$pkgdir/usr/share/otter/twg"
+    printf '%s\n' "$pkgver" >"$pkgdir/usr/share/otter/twg/VERSION"
+}
