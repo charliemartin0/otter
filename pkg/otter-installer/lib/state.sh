@@ -228,3 +228,45 @@ state_load() {
 state_drop() {
     rm -f -- "$(state_path)" "$(state_path).tmp" 2>/dev/null || true
 }
+
+# recorded_plan_superseded -> 0 when the record just loaded describes a different
+# layout than this run asks for, so it is not this run's plan.
+#
+# `--keep-esp` replaces a disk's whole layout: partition 1 stays and every other
+# partition - including the one an alongside install went into - is deleted. A
+# record from such an alongside install therefore cannot be continued, and
+# refusing on it would hide the takeover the person asked for. `--force` is not
+# the answer either: `--auto` takes the record's answers as they are, so a
+# `--force --keep-esp` run would install *beside* the disk's existing layout
+# instead of taking it over (its `target_mode` and `keep_esp` both come back from
+# the file). So the record is dropped and the run is a fresh install.
+recorded_plan_superseded() {
+    ((KEEP_ESP_ARG)) || return 1
+    [[ ${TARGET_MODE:-disk} != disk ]] || return 1
+    return 0
+}
+
+# state_forget -> drop the loaded record, and put this run's own answers back.
+#
+# The counterpart of state_load for a record that is not this run's plan: the
+# file goes (so the next probe does not find it), and every global it filled in
+# returns to what the command line said, or to the question that has not been
+# asked yet.
+state_forget() {
+    state_drop
+    ROOT_PART=
+    TARGET_MODE=disk
+    DISK=
+    ESP_PART=
+    FW=
+    ROLE=${ROLE_ARG:-}
+    HOSTNAME=${HOSTNAME_ARG:-}
+    ADMIN_USER=${ADMIN_USER_ARG:-${OTTER_ADMIN_USER:-otter}}
+    ENCRYPT=0
+    KEEP_ESP=$KEEP_ESP_ARG
+    ROOT_PARTUUID=
+    FAILED_PHASE=
+    INSTALL_STARTED=
+    COMPLETED=()
+    STATE_LOADED=0
+}

@@ -1,33 +1,32 @@
-# otter-installer: the firmware a server needs, which is Wi-Fi and nothing else.
+# otter-installer: the firmware a server installs whatever its role is called.
 #
-# A server is headless: no GPU to accelerate, no Bluetooth radio to pair. Until
-# #74 it also had no Wi-Fi, because this installer gave a server target
-# systemd-networkd and one wired DHCP file (files/20-wired.network). A server in
-# a cupboard with no ethernet socket therefore could not join the network - so
-# it could not pair, could not be reached, and could not be installed.
+# A role is not a statement about hardware. This list held the Wi-Fi families and
+# nothing else, on the reasoning that "a server is headless: no GPU to
+# accelerate". The machine it was installed on had an RTX 3090 as its only
+# display: without linux-firmware-nvidia, nouveau could not bring its DisplayPort
+# link up, and the installed server booted to a black screen (otter#177). The
+# same absence is what the live medium showed as `DP link training failed,
+# ret -1` before the installer window had a card to take (otter#175).
 #
-# What that needs is the same Wi-Fi families a client gets, and only those:
+# So the GPU families are unconditional here, and they are the two whose absence
+# stops a card initialising at all:
 #
-#   intel      iwlwifi (the commonest mini-PC and laptop card). The package also
-#              carries the i915/xe GPU blobs; that is the price of Intel Wi-Fi,
-#              not a mistake in this list.
-#   atheros    ath10k, ath11k, ath12k
-#   broadcom   brcmfmac
-#   mediatek   mt76, rt2x00
-#   realtek    rtw88, rtw89
+#   nvidia     nvidia/<chip>/acr and gr for nouveau's legacy init, plus the GSP
+#              firmware. An NVIDIA card that gets none of it fails link training
+#              or init outright - a machine whose only display is that card has
+#              no console at all.
+#   amdgpu     SMU/PSP blobs a Radeon cannot initialise without. A second card
+#              failing early_init - a `Fatal error during GPU init` in the boot
+#              log - must not be the reason the machine loses its console.
 #
-# The GPU families (amdgpu, nvidia), the unsorted leftovers (other) and
-# Bluetooth stay off a server: they are a client's business, and the lists are
-# separate for that reason - client-firmware.packages is the other half.
-# assert_server_firmware (lib/firmware.sh) fails the install if the Wi-Fi half
-# is missing, so a server that boots with no cable still comes up.
-linux-firmware-atheros
-linux-firmware-broadcom
-linux-firmware-intel
-linux-firmware-mediatek
-linux-firmware-realtek
-
-# The channel and power limits per country, which cfg80211 reads before it will
-# let a Wi-Fi device transmit. An optional dependency of the kernel for the same
-# reason linux-firmware is, so it has to be named. Pulls in `iw`.
-wireless-regdb
+# The Intel family (i915/xe) is deliberately not here: those drivers bring a
+# panel up without their blobs and lose acceleration, not the display, and the
+# package is 150 MiB. A server that needs it - an Intel GPU, an Intel Wi-Fi card
+# - gets `linux-firmware-intel` through server-wifi-firmware.packages when it has
+# a radio, exactly as #74 decided for the Wi-Fi half.
+#
+# assert_server_firmware (lib/firmware.sh) fails the install if either family is
+# missing, because the failure it prevents is a black screen on first boot, which
+# is not something a person can fix from a console they cannot see.
+linux-firmware-nvidia
+linux-firmware-amdgpu

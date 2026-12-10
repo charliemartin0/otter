@@ -15,6 +15,13 @@
 #
 # The document is stable and additive: a consumer may ignore keys it does not
 # know, and "schema" moves only when an existing key changes meaning.
+#
+# `network` is the last of the facts a front end cannot decide: the install
+# fetches its packages over the mirrors, so `ensure_network` runs before the disk
+# question and an install on a machine with no link changes nothing. It carries
+# `up` - `network_in_live_env`'s answer, the same probe the installer settles on -
+# and, when it is false, `no_link_message`'s sentence, so a window asks for Wi-Fi
+# exactly where and exactly when the console does (otter#185).
 
 DESCRIBE_SCHEMA=1
 
@@ -134,10 +141,21 @@ _describe_esps() {
 describe_json() {
     local firmware loader live disks esps roots refused=''
     local enc_server=false enc_client=false
+    local net_up=false net_refusal=''
     firmware=$(firmware_mode)
     loader=$(boot_loader)
     live=$(live_medium_disk || true)
     refused=$(encryption_refusal "$firmware" 2>/dev/null || true)
+    # The link, as `ensure_network` itself sees it: an install fetches `base` and
+    # the role's packages from the mirrors, so a machine with no route and no
+    # resolver cannot start one at all. A window that shows this fact can ask for
+    # Wi-Fi before the disk question, which is where the console asks it; the
+    # sentence is `no_link_message`'s own.
+    if network_in_live_env; then
+        net_up=true
+    else
+        net_refusal=$(no_link_message 2>/dev/null || true)
+    fi
     if [[ $(encryption_default_for_role server) == y ]]; then enc_server=true; fi
     if [[ $(encryption_default_for_role client) == y ]]; then enc_client=true; fi
     disks=$(_describe_disks | jq -s -c '.')
@@ -154,6 +172,8 @@ describe_json() {
         --arg refused "$refused" \
         --argjson enc_server "$enc_server" \
         --argjson enc_client "$enc_client" \
+        --argjson net_up "$net_up" \
+        --arg net_refusal "$net_refusal" \
         '{schema: $schema,
           firmware: $firmware,
           bootloader: $bootloader,
@@ -164,5 +184,8 @@ describe_json() {
           encryption: {
             supported: ($refused == ""),
             refusal: (if $refused == "" then null else $refused end),
-            defaults: {server: $enc_server, client: $enc_client}}}'
+            defaults: {server: $enc_server, client: $enc_client}},
+          network: {
+            up: $net_up,
+            refusal: (if $net_refusal == "" then null else $net_refusal end)}}'
 }

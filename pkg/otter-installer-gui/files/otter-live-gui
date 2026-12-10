@@ -1,19 +1,56 @@
 #!/usr/bin/env bash
 # otter-live-gui - start the installer window on the console it was started from.
 #
-# The live medium is a console: no display server, no seat manager, no session
-# for root. cage is the kiosk compositor - one window, no decorations, nothing to
-# Alt-Tab to - and the window is otter-installer-gui, a front end over the same
-# `otter-installer` the console runs. cage takes the KMS console it is started
-# on, so this must run on the tty that should show the installer (tty1 on the
-# live medium; the systemd unit binds it there).
+# The live medium boots to a console, and the window is an addition to it, never
+# a replacement: cage is the kiosk compositor - one window, no decorations,
+# nothing to Alt-Tab to - and the window is otter-installer-gui, a front end over
+# the same `otter-installer` the console runs. cage takes the KMS console it is
+# started on, so this must run on the tty that should show the installer (tty1 on
+# the live medium; the systemd unit binds it there).
 #
-# If the window cannot start at all - no KMS device, no Vulkan ICD, no fonts -
-# the console installer takes over on the same tty. A live medium with a window
-# it cannot draw must still be able to install a machine.
+# Two things stand between this script and a picture, and they fail in an order
+# that reads like a GPU fault even when the GPU is fine:
+#
+#   1. A seat. cage asks libseat for a seat before it opens a single DRM device.
+#      libseat finds one through seatd's socket or through a logind session, and
+#      the live medium had neither: this is a system unit, so no logind session
+#      exists for it, and the package did not depend on seatd. libseat answered
+#      "No backend was able to open a seat", cage exited before touching a GPU,
+#      and the last lines on screen named devices that were never opened. So the
+#      package depends on seatd, the unit wants it, and this script waits for its
+#      socket (and starts the daemon itself for a hand-run from the shell).
+#
+#   2. A display device that can scan out. wlroots takes the boot_vga card as
+#      primary unless it is told which devices to use, and on a machine whose
+#      screen is drawn by the firmware framebuffer (simpledrm) - because the
+#      discrete card's driver could not train its DisplayPort link, or a second
+#      card's init failed - the boot_vga card is the wrong one. The card the
+#      kernel console is on is the card a person can see, so it is tried first;
+#      the cards with a monitor on them follow, and a driver that refuses is
+#      tried once and left behind.
+#
+# If the window cannot start at all - no seat, no KMS device, no Vulkan ICD, no
+# fonts - the console installer takes over on the same tty. A live medium with a
+# window it cannot draw must still be able to install a machine, so the fallback
+# sentence below is the one thing here that never changes.
 set -euo pipefail
 
+# The paths a live medium cannot move, and the waits around them. They are
+# environment-overridable so tests/launcher-test.sh can run this exact file
+# against a fixture tree; nothing on a live medium sets any of them.
+sysfs=${OTTER_GUI_SYSFS:-/sys}
+drm_dir=${OTTER_GUI_DRM:-/dev/dri}
+seatd_socket=${OTTER_GUI_SEATD_SOCKET:-/run/seatd.sock}
+# Waits, in tenths of a second. A driver that is still probing has not published
+# its card yet, and a window that gives up in that moment never came up.
+drm_wait_ticks=${OTTER_GUI_DRM_WAIT_TICKS:-60}
+seat_wait_ticks=${OTTER_GUI_SEAT_WAIT_TICKS:-20}
+
 window=(/usr/bin/otter-installer-gui "$@")
+
+log() {
+    printf 'otter-live-gui: %s\n' "$*"
+}
 
 # cage wants a runtime directory it owns. systemd gives the unit root's, but a
 # person running this by hand from a serial console has none.
@@ -26,14 +63,148 @@ export XDG_CURRENT_DESKTOP=Otter
 # A machine with no GPU gets lavapipe (vulkan-swrast) and wlroots' software
 # renderer; both are dependencies of this package, and both are slow, not broken.
 export WLR_RENDERER_ALLOW_SOFTWARE=1
+# A kiosk shows no pointer, and a device without a cursor plane (the firmware
+# framebuffer, simpledrm, has none) must not be the reason the window fails.
+export WLR_NO_HARDWARE_CURSORS=1
 unset WAYLAND_DISPLAY DISPLAY
 
-printf 'otter-live-gui: starting the installer window on %s\n' "$(tty 2>/dev/null || echo 'this console')"
-if cage -- "${window[@]}"; then
-    status=0
-else
-    status=$?
+# --- the seat --------------------------------------------------------------
+#
+# seatd is a dependency of this package and otter-gui.service wants it, so this
+# normally finds the socket already there. Starting it here as well is what makes
+# a hand-run `otter-live-gui` from the live medium's shell work, and the wait is
+# what keeps the unit from racing the daemon it just pulled in.
+seat() {
+    if [[ ! -S $seatd_socket ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl start seatd.service >/dev/null 2>&1 || true
+    fi
+    local tick
+    for ((tick = 0; tick < seat_wait_ticks; tick++)); do
+        [[ -S $seatd_socket ]] && break
+        sleep 0.1
+    done
+    if [[ -S $seatd_socket ]]; then
+        log "seat: seatd is up at $seatd_socket"
+    else
+        # libseat's own order is seatd and then logind, so it still gets its
+        # chance; saying this here is what makes the journal name the real cause
+        # instead of the first GPU the compositor would have looked at.
+        log "seat: no seatd at $seatd_socket, so libseat can only try a logind session"
+    fi
+}
+
+# --- the display -----------------------------------------------------------
+
+# The DRM card the kernel console is drawn on. Whatever puts text on the screen a
+# person can read is the one display that works, however the GPUs probed:
+# /sys/class/graphics/fb0/device is the same device directory as that card's
+# /sys/class/drm/cardN/device.
+console_card() {
+    local fb=$sysfs/class/graphics/fb0 dev card
+    [[ -e $fb/device ]] || return 1
+    dev=$(readlink -f "$fb/device")
+    for card in "$sysfs"/class/drm/card*; do
+        [[ -e $card/device ]] || continue
+        [[ ${card##*/} =~ ^card[0-9]+$ ]] || continue
+        if [[ $(readlink -f "$card/device") == "$dev" ]]; then
+            printf '%s\n' "${card##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+card_is_connected() {
+    local status
+    for status in "$sysfs/class/drm/$1"-*/status; do
+        [[ -e $status ]] || continue
+        [[ $(<"$status") == connected ]] && return 0
+    done
+    return 1
+}
+
+card_driver() {
+    local driver
+    driver=$(readlink -f "$sysfs/class/drm/$1/device/driver" || true)
+    printf '%s\n' "${driver##*/}"
+}
+
+# Every KMS card, in the order they are worth trying: the console's card first,
+# then cards with a monitor on them, then anything left (a plain framebuffer has
+# no connectors at all). Render nodes are not cards and never appear here, and a
+# card with no driver is not a KMS device.
+display_devices() {
+    local card name console
+    local -a first=() connected=() rest=() ordered=()
+    console=$(console_card || true)
+    for card in "$drm_dir"/card*; do
+        [[ -e $card ]] || continue
+        name=${card##*/}
+        [[ $name =~ ^card[0-9]+$ ]] || continue
+        [[ -e $sysfs/class/drm/$name/device/driver ]] || continue
+        if [[ -n $console && $name == "$console" ]]; then
+            first+=("$card")
+        elif card_is_connected "$name"; then
+            connected+=("$card")
+        else
+            rest+=("$card")
+        fi
+    done
+    ordered=("${first[@]}" "${connected[@]}" "${rest[@]}")
+    if (( ${#ordered[@]} > 0 )); then
+        printf '%s\n' "${ordered[@]}"
+    fi
+}
+
+wait_for_display() {
+    local tick found
+    for ((tick = 0; tick <= drm_wait_ticks; tick++)); do
+        found=$(display_devices)
+        if [[ -n $found ]]; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+# --- the window ------------------------------------------------------------
+
+seat
+
+if ! devices=$(wait_for_display); then
+    printf '\notter-live-gui: the window could not run (no display device appeared in %s).\n' "$drm_dir"
+    printf 'Falling back to the console installer on this console.\n\n'
+    exec otter-installer
 fi
+
+if console=$(tty 2>/dev/null); then :; else console='this console'; fi
+log "starting the installer window on $console"
+
+# One line per card, in the order display_devices chose.
+readarray -t devices <<<"$devices"
+
+status=1
+for device in "${devices[@]}"; do
+    name=${device##*/}
+    driver=$(card_driver "$name")
+    log "display: $device (driver ${driver:-unknown})"
+    # wlroots takes the boot_vga card as primary unless it is told which devices
+    # to use, and the first entry of this list is the primary. One card per
+    # attempt, so a card whose driver cannot modeset cannot take a working one
+    # down with it.
+    export WLR_DRM_DEVICES=$device
+    if cage -- "${window[@]}"; then
+        status=0
+    else
+        status=$?
+        log "cage exit $status on $device"
+    fi
+    if ((status == 0)); then
+        break
+    fi
+done
 
 if ((status != 0)); then
     printf '\notter-live-gui: the window could not run (cage exit %d).\n' "$status"

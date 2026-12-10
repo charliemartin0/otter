@@ -134,6 +134,15 @@ rather than overwritten (`--force` overwrites). A failure before `partition`
 finished leaves nothing to resume, which is honest: there is nothing on the disk
 to keep.
 
+A record only continues a plan of the **same layout**. A run that asks for a
+whole-disk takeover (`--keep-esp`) over a record from an install that went into
+one partition of that disk is not a resume: the takeover keeps partition 1 and
+deletes every other partition, the recorded root among them, so the record is
+dropped (`recorded_plan_superseded`, `state_forget`) and the install starts from
+`partition`. `--force` is not the answer there — `--auto` takes the record's own
+`target_mode` and `keep_esp`, so `--force --keep-esp` would install *beside* the
+disk's existing layout instead of taking it over (otter#185).
+
 Every phase is written to be repeatable: `pacman --needed`, `pacstrap` into an
 existing root, whole-file writes in `configure_base` (fstab is not appended to),
 `getent`-guarded account creation, a kit image build skipped when
@@ -209,6 +218,13 @@ onto the installed machine (`0600`, root, `permissions=` stripped) so that
 machine comes up on the same network by itself. A Wi-Fi passphrase lives only in
 that keyfile - never in argv, a log, or `/.otter-install-state`.
 
+`otter-installer-gui` uses the same seam, so the window and the console join a
+network the same way: `--wifi <ssid>` names it and `OTTER_WIFI_PASSPHRASE`
+carries the secret (the window writes it to a 0600 file and passes
+`--passphrase-file` to `otter-wifi`, exactly as `wifi_from_environment` does).
+`--describe`'s `network` fact is what tells a front end whether the question is
+needed at all.
+
 ## Tailscale
 
 Installed in the target and `tailscaled.service` enabled, but **not joined
@@ -244,10 +260,15 @@ the list has to name Arch's per-vendor splits explicitly; `assert_client_firmwar
 then resolves the target's own `iwlwifi` firmware names against
 `/usr/lib/firmware` (zstd-compressed, so `x.ucode.zst` counts) and checks the
 GPU and Wi-Fi families are on disk. `assert_server_firmware` is the other half,
-rewritten by #74: a server target must carry the Wi-Fi families and
-`regulatory.db` - a headless machine in a cupboard with no socket joins Wi-Fi or
-it cannot be reached at all - and must not carry a Bluetooth daemon, which it has
-no hardware for. The two lists are separate files for exactly that reason.
+rewritten by #74 and #177. A server target must always carry the two GPU families
+(`files/server-firmware.packages`): the server #177 was found on had an RTX 3090
+as its only display, and without `linux-firmware-nvidia` nouveau cannot train its
+DisplayPort link, so it booted to a black screen - a role is not a statement
+about hardware. It must also carry the Wi-Fi families and `regulatory.db` when
+the machine has a radio (`files/server-wifi-firmware.packages`) - a headless
+machine in a cupboard with no socket joins Wi-Fi or it cannot be reached at all -
+and it must not carry either of those without a radio, or a Bluetooth daemon,
+which nothing on it pairs with. The files are separate for exactly that reason.
 `assert_client_install` checks that what it just installed is the thing that will
 boot: the CLI is executable in the target, `/etc/ssh/ssh_config.d/50-otter.conf`
 exists, and the target's `/etc/ssh/ssh_config` actually includes
@@ -402,7 +423,10 @@ the ISO. `--json` is accepted beside it for the family's habit
   "encryption": {
     "supported": true,                     # UEFI, and cryptsetup is in this image
     "refusal": null,                       # encryption_refusal's sentence, or null
-    "defaults": {"server": false, "client": true}}   # encryption_default_for_role
+    "defaults": {"server": false, "client": true}},  # encryption_default_for_role
+  "network": {
+    "up": true,                            # network_in_live_env: a route and a resolver
+    "refusal": null}                       # no_link_message, or null when up
 }
 ```
 
@@ -430,6 +454,14 @@ question. A window greys the question out with the console's words and
 pre-selects the console's answer, which is why both come from `lib/crypt.sh`
 (`encryption_refusal`, `encryption_default_for_role`) rather than from the front
 end.
+
+`network` is the fact only the installer can know and the one that decides
+whether an install can start: `ensure_network` runs before the disk question
+because `base` and the role's packages come from the mirrors, so a machine with
+no link writes nothing. `up` is the same probe the installer settles on, and
+`refusal` is `no_link_message` in full when it is false. A window uses it to ask
+for Wi-Fi where the console asks for it (otter#185); a front end that ignores the
+key is no worse off than before it existed.
 
 The guarantee that matters: **every refusal in this document is the sentence
 the installer would print**, not a re-wording. A front end that paraphrases a

@@ -21,7 +21,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -72,6 +73,11 @@ const MIN_PASSPHRASE: usize = 8;
 /// the phase list below it, so the tail has to be long enough to hold both.
 const OUTPUT_TAIL: usize = 80;
 
+/// How much of `otter-wifi`'s own output the link screen keeps. It names the
+/// cause in one or two sentences ("that passphrase was refused"), and the scan
+/// list it prints first is noise on a screen this small.
+const WIFI_OUTPUT_TAIL: usize = 12;
+
 /// The `--describe` schema this window was written against. A newer document is
 /// rendered anyway - it is additive - but the header says so, because a screen
 /// that silently ignores a key it does not know is a screen that lies by omission.
@@ -111,6 +117,27 @@ struct Facts {
     otter_roots: Vec<String>,
     #[serde(default)]
     encryption: Encryption,
+    /// `None` when the document does not carry the fact at all - an installer
+    /// older than the key - and then the window asks nothing, which is what it
+    /// did before the fact existed.
+    #[serde(default)]
+    network: Option<Network>,
+}
+
+/// The live environment's link, as the installer's own gate sees it, and the
+/// sentence it prints when the gate is shut (`lib/network.sh`'s `no_link_message`).
+///
+/// An install fetches `base` and the role's packages from the mirrors, so no link
+/// is not a warning: `ensure_network` writes nothing and stops. A window that
+/// could not ask for Wi-Fi therefore could not install, and a machine with no
+/// ethernet port - a laptop, the client - was the one machine it could not
+/// install at all.
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Network {
+    #[serde(default)]
+    up: bool,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 /// Whether this install can encrypt its root at all, the console's own sentence
@@ -226,6 +253,10 @@ struct Event {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    /// The link, asked first and only when there is none - the console's own
+    /// order (`ensure_network` runs before the disk question) and its own
+    /// condition.
+    Network,
     Plan,
     Role,
     Passphrase,
@@ -315,6 +346,22 @@ struct State {
     encrypt: bool,
     pass: TextEdit,
     pass_again: TextEdit,
+    /// The Wi-Fi network the window joined, and its passphrase while the window
+    /// still needs it. They exist only when `network.up` was false: a machine
+    /// with a link is asked nothing, exactly as the console asks nothing.
+    wifi_ssid: TextEdit,
+    wifi_pass: TextEdit,
+    /// Set only by `otter-wifi` returning 0 - the tool waits for a name to
+    /// resolve, so this is evidence that the install can fetch packages, not a
+    /// guess from a field being non-empty.
+    wifi_joined: bool,
+    /// A join is running. The button is disabled and the screen says so, because
+    /// a join takes a scan, an activation and a DNS answer.
+    wifi_busy: bool,
+    /// `otter-wifi`'s own output when the join failed: the tool names the cause
+    /// (refused passphrase, silent access point, no firmware) better than any
+    /// sentence this window could write.
+    wifi_error: Option<String>,
     /// The installer's own console output, kept for the end screens: the
     /// generated admin password is printed there and nowhere else.
     output: Vec<String>,
@@ -336,6 +383,11 @@ impl State {
         };
         let mut state = Self::with_facts(facts);
         state.error = error;
+        // A document that did not arrive has no network fact either. The plan
+        // screen is where that error is shown, so it is where the window starts.
+        if state.error.is_some() {
+            state.screen = Screen::Plan;
+        }
         state.installer = installer;
         state
     }
@@ -347,6 +399,7 @@ impl State {
             .position(|d| d.refusal.is_none())
             .unwrap_or(0);
         let encryption = facts.encryption.clone();
+        let network_up = facts.network.as_ref().map(|n| n.up).unwrap_or(true);
         let keep_esp = facts
             .disks
             .get(selected)
@@ -358,13 +411,18 @@ impl State {
             error: None,
             installer: DEFAULT_INSTALLER.to_string(),
             handle: None,
-            screen: Screen::Plan,
+            screen: if network_up { Screen::Plan } else { Screen::Network },
             selected,
             keep_esp,
             role: Role::Server,
             hostname: Role::Server.hostname().to_string(),
             pass: TextEdit::default().secure(),
             pass_again: TextEdit::default().secure(),
+            wifi_ssid: TextEdit::default(),
+            wifi_pass: TextEdit::default().secure(),
+            wifi_joined: false,
+            wifi_busy: false,
+            wifi_error: None,
             output: Vec::new(),
             phases: Vec::new(),
             current: None,
@@ -425,6 +483,7 @@ impl State {
 
     fn next(&mut self) {
         self.screen = match self.screen {
+            Screen::Network => Screen::Plan,
             Screen::Plan if self.disk().is_some() => Screen::Role,
             Screen::Role if self.encrypt && self.encryption_offered() => Screen::Passphrase,
             Screen::Role => Screen::Confirm,
@@ -436,12 +495,40 @@ impl State {
 
     fn back(&mut self) {
         self.screen = match self.screen {
+            Screen::Plan if self.network_missing() => Screen::Network,
+            Screen::Plan => Screen::Plan,
             Screen::Role => Screen::Plan,
             Screen::Passphrase => Screen::Role,
             Screen::Confirm if self.encrypt && self.encryption_offered() => Screen::Passphrase,
             Screen::Confirm => Screen::Role,
             other => other,
         };
+    }
+
+    /// How many steps the header draws. The link question is a step of its own
+    /// when it is asked at all, so a machine with a link still shows the same
+    /// four steps it always did.
+    fn steps(&self) -> u32 {
+        if self.network_missing() {
+            5
+        } else {
+            4
+        }
+    }
+
+    fn step(&self) -> u32 {
+        let base = match self.screen {
+            Screen::Network => 0,
+            Screen::Plan => 1,
+            Screen::Role => 2,
+            Screen::Passphrase | Screen::Confirm => 3,
+            _ => 4,
+        };
+        if self.network_missing() {
+            base + 1
+        } else {
+            base
+        }
     }
 
     fn encryption_offered(&self) -> bool {
@@ -517,10 +604,46 @@ impl State {
     /// cryptsetup as `--key-file`. Never argv (visible in `ps`), never the
     /// progress stream (that is a log), never a transcript.
     fn install_env(&self) -> Vec<(String, String)> {
+        let mut env = Vec::new();
         if self.encrypt && !self.pass.text.is_empty() {
-            vec![("OTTER_LUKS_PASSPHRASE".to_string(), self.pass.text.clone())]
+            env.push(("OTTER_LUKS_PASSPHRASE".to_string(), self.pass.text.clone()));
+        }
+        // The Wi-Fi passphrase travels the same way the console's unattended path
+        // sends it (`OTTER_WIFI_PASSPHRASE`, read by `wifi_from_environment`), so
+        // a link that dropped between the window's join and the install is
+        // rejoined by the installer instead of stopping the run.
+        if let Some((_, psk)) = self.wifi_join_request() {
+            if !psk.is_empty() {
+                env.push(("OTTER_WIFI_PASSPHRASE".to_string(), psk));
+            }
+        }
+        env
+    }
+
+    /// Whether the window has to ask for Wi-Fi at all: the installer's own fact,
+    /// not a scan of the hardware, and no question at all when the document does
+    /// not carry it.
+    fn network_missing(&self) -> bool {
+        self.facts.network.as_ref().map(|n| !n.up).unwrap_or(false)
+    }
+
+    fn can_join_wifi(&self) -> bool {
+        !self.wifi_busy
+            && !self.wifi_joined
+            && !self.wifi_ssid.text.trim().is_empty()
+            && !self.wifi_pass.text.is_empty()
+    }
+
+    /// The network the window joined and the passphrase for it, in the shape the
+    /// installer takes them. `None` until `otter-wifi` said the link is up: a
+    /// half-typed field is not an answer, and a person who never asked for Wi-Fi
+    /// gets an install that asks nothing (the wired machine's path).
+    fn wifi_join_request(&self) -> Option<(String, String)> {
+        let ssid = self.wifi_ssid.text.trim();
+        if self.wifi_joined && !ssid.is_empty() {
+            Some((ssid.to_string(), self.wifi_pass.text.clone()))
         } else {
-            Vec::new()
+            None
         }
     }
 
@@ -529,6 +652,7 @@ impl State {
     fn clear_passphrase(&mut self) {
         self.pass.replace_text(String::new());
         self.pass_again.replace_text(String::new());
+        self.wifi_pass.replace_text(String::new());
     }
 
     /// The install is the installer with flags - the window adds nothing to the
@@ -550,6 +674,10 @@ impl State {
         ];
         if self.keep_esp && self.takeover().is_some() {
             args.push("--keep-esp".to_string());
+        }
+        if let Some((ssid, _)) = self.wifi_join_request() {
+            args.push("--wifi".to_string());
+            args.push(ssid);
         }
         args.push(if self.encrypt { "--encrypt" } else { "--no-encrypt" }.to_string());
         args
@@ -770,13 +898,96 @@ fn drain<R: std::io::Read + Send + 'static>(
 
 // --- the window -----------------------------------------------------------
 
+/// Join Wi-Fi from the window, off the UI thread.
+///
+/// The window has no Wi-Fi implementation of its own: `otter-wifi` is the
+/// console's tool (`connect --ssid ... --passphrase-file ...`), shared with
+/// first boot, and this calls exactly that. The passphrase reaches it in a 0600
+/// file inside a 0700 directory - never argv, which `/proc` shows to every user
+/// on the machine, and never the environment of a process a person could read
+/// from `ps e` - and the file is removed whatever the outcome.
+///
+/// It runs on its own thread because a join is a scan, an activation and a DNS
+/// answer, and a kiosk window that stops repainting for thirty seconds reads as
+/// a broken image rather than a slow network.
+fn spawn_wifi_join(handle: AppHandle<State>, ssid: String, pass: String) {
+    std::thread::spawn(move || {
+        let dir = std::env::temp_dir().join(format!("otter-installer-gui-wifi-{}", std::process::id()));
+        let file = dir.join("wifi.passphrase");
+        let wrote = std::fs::create_dir_all(&dir).is_ok()
+            && std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&file)
+                .and_then(|mut f| f.write_all(pass.as_bytes()))
+                .is_ok();
+
+        let ran = if wrote {
+            Command::new("otter-wifi")
+                .arg("connect")
+                .arg("--ssid")
+                .arg(&ssid)
+                .arg("--passphrase-file")
+                .arg(&file)
+                .stdin(Stdio::null())
+                .output()
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("cannot write a passphrase file in {}", dir.display()),
+            ))
+        };
+        // The secret's only copy on this machine besides NetworkManager's own
+        // 0600 keyfile goes with the attempt.
+        let _ = std::fs::remove_file(&file);
+
+        let (joined, message) = match ran {
+            // otter-wifi returns 0 only once a name resolves, so this is the
+            // same evidence the installer's own gate asks for.
+            Ok(out) if out.status.success() => (true, String::new()),
+            Ok(out) => {
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                (false, tail_text(&text, WIFI_OUTPUT_TAIL))
+            }
+            Err(err) => (false, format!("cannot run otter-wifi: {err}")),
+        };
+
+        handle.update_if(move |s: &mut State, tx: &mut Tx| {
+            s.wifi_busy = false;
+            s.wifi_joined = joined;
+            s.wifi_error = if joined {
+                None
+            } else if message.is_empty() {
+                Some("otter-wifi failed and printed nothing: check the console (Ctrl+Alt+F2)".to_string())
+            } else {
+                Some(message.clone())
+            };
+            tx.instant();
+            true
+        });
+    });
+}
+
+/// The last `keep` non-empty lines of a tool's own output.
+fn tail_text(text: &str, keep: usize) -> String {
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() > keep {
+        lines.drain(..lines.len() - keep);
+    }
+    lines.join("\n")
+}
+
 fn header(s: &State, step: u32) -> El {
     let mut dots = row().gap(6.0).center_y();
-    for i in 1..=4 {
+    for i in 1..=s.steps() {
         dots = dots.child(
             el()
                 .key(format!("step-{i}"))
-                .label(format!("step {i} of 4"))
+                .label(format!("step {i} of {}", s.steps()))
                 .size(26.0, 4.0)
                 .radius(2.0)
                 .fill(rgb(if i <= step { COPPER } else { TRACK })),
@@ -864,7 +1075,11 @@ fn alert(key: &str, label: &str, message: String) -> El {
         .padding(14.0)
         .radius(10.0)
         .fill(rgb(DANGER_BG))
-        .child(text(message).font(type_::BODY).color(rgb(DANGER_INK)))
+        // `.wrap()` is not decoration: the takeover sentence is one long
+        // paragraph, and an unwrapped text element in a full-width box runs off
+        // the right edge of the screen instead of showing what the install is
+        // about to delete (otter#185).
+        .child(text(message).font(type_::BODY).color(rgb(DANGER_INK)).w_full().wrap())
 }
 
 fn size_mb(size: &str) -> f32 {
@@ -995,6 +1210,120 @@ fn disk_card(s: &State, i: usize) -> El {
     }
 }
 
+/// The link, asked where the console asks it: first, and only when there is
+/// none. Every sentence on this screen that is not a field label is the
+/// installer's own - `no_link_message` above the fields, `otter-wifi`'s output
+/// when a join fails - because the window has no opinion about the network and
+/// the tool names the cause ("that passphrase was refused", "no wireless
+/// hardware") better than a sentence written here could.
+///
+/// A machine with a cable is asked nothing: this screen does not exist unless
+/// `--describe` said the live environment has no link.
+fn network(s: &State, body: El) -> El {
+    let mut body = body
+        .child(text("Network").font(H2).color(rgb(INK)))
+        .child(
+            text("This install fetches the base system and the role's packages over the network, so a link comes first - the same order the console asks in.")
+                .font(type_::BODY)
+                .color(rgb(MUTED)),
+        );
+    if let Some(why) = s.facts.network.as_ref().and_then(|n| n.refusal.clone()) {
+        body = body.child(alert("network-refusal", "this machine has no network", why.clone()));
+    }
+
+    if s.wifi_joined {
+        return body
+            .child(
+                el()
+                    .key("wifi-joined")
+                    .role("status")
+                    .label("the link is up")
+                    .w_full()
+                    .padding(14.0)
+                    .radius(10.0)
+                    .fill(rgb(SURFACE))
+                    .child(
+                        text(format!(
+                            "Joined \"{}\": the install can fetch its packages.",
+                            s.wifi_ssid.text.trim()
+                        ))
+                        .font(type_::BODY)
+                        .color(rgb(OK)),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .child(action("network-next", "Continue", true).on_press(|s: &mut State| s.next())),
+            );
+    }
+
+    body = body
+        .child(
+            text_input(&s.wifi_ssid, type_::BODY)
+                .key("wifi-ssid")
+                .label("Wi-Fi network name")
+                .single_line()
+                .w_full()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(rgb(SURFACE))
+                .placeholder("the network's name, as its access point advertises it", rgb(MUTED))
+                .on_edit(|s: &mut State| &mut s.wifi_ssid),
+        )
+        .child(
+            text_input(&s.wifi_pass, type_::BODY)
+                .key("wifi-pass")
+                .label("Wi-Fi passphrase")
+                .single_line()
+                .w_full()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(rgb(SURFACE))
+                .placeholder("the Wi-Fi passphrase (never in argv, never logged)", rgb(MUTED))
+                .on_edit(|s: &mut State| &mut s.wifi_pass),
+        );
+
+    if s.wifi_busy {
+        body = body.child(
+            text("Joining: otter-wifi is waiting for an address and a name to resolve.")
+                .font(type_::LABEL)
+                .color(rgb(MUTED)),
+        );
+    }
+    if let Some(err) = &s.wifi_error {
+        body = body.child(alert("wifi-error", "otter-wifi could not join that network", err.clone()));
+    }
+
+    let ready = s.can_join_wifi();
+    body.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                action("wifi-join", "Join this network", ready).on_press(|s: &mut State| {
+                    if !s.can_join_wifi() {
+                        return;
+                    }
+                    let ssid = s.wifi_ssid.text.trim().to_string();
+                    let psk = s.wifi_pass.text.clone();
+                    s.wifi_busy = true;
+                    s.wifi_error = None;
+                    if let Some(handle) = s.handle.clone() {
+                        spawn_wifi_join(handle, ssid, psk);
+                    }
+                }),
+            )
+            // A wired machine that is still waiting for its lease gets here with
+            // a cable and no join: continuing is the same choice the console
+            // offers when the settle wait runs out.
+            .child(action("network-skip", "Continue anyway", false).on_press(|s: &mut State| s.next())),
+    )
+}
+
 fn plan(s: &State, body: El) -> El {
     let mut body = body
         .child(text("Where should Otter go?").font(H2).color(rgb(INK)))
@@ -1071,7 +1400,14 @@ fn role(s: &State, body: El) -> El {
                 .role("button")
                 .label(r.title())
                 .focusable(true)
-                .w_full()
+                // `grow`, not `w_full`: a full-width child of a row is 100% of the
+                // row each, and Rune's base style does not let a flex item shrink
+                // (`flex-shrink: 0`), so two `w_full` cards put the second one -
+                // Client - entirely outside the window. In a kiosk there is no
+                // pointer and nothing scrolls, so a client install could not be
+                // seen or chosen at all (otter#185). Two grown cards split the row
+                // and both stay on screen.
+                .grow(1.0)
                 .padding(16.0)
                 .radius(10.0)
                 .fill(if selected {
@@ -1131,6 +1467,11 @@ fn role(s: &State, body: El) -> El {
 /// and compared here before the disk is touched. One line says the one thing a
 /// person has to know afterwards: the same passphrase comes back at every boot.
 fn passphrase(s: &State, body: El) -> El {
+    // A field with no fill and no placeholder paints nothing: an empty
+    // `text_input` is a bare text element, so the client's passphrase screen was
+    // a blank page with a disabled Continue on it (otter#185). The fill is what
+    // makes it a box a person can see, the placeholder is what makes it say
+    // which box it is; the masking is `TextEdit::secure`, not a placeholder.
     let first = text_input(&s.pass, type_::BODY)
         .key("pass")
         .label("passphrase")
@@ -1138,6 +1479,8 @@ fn passphrase(s: &State, body: El) -> El {
         .w_full()
         .padding(10.0)
         .radius(8.0)
+        .fill(rgb(SURFACE))
+        .placeholder("passphrase, at least 8 characters", rgb(MUTED))
         .on_edit(|s: &mut State| &mut s.pass);
     let second = text_input(&s.pass_again, type_::BODY)
         .key("pass-again")
@@ -1146,6 +1489,8 @@ fn passphrase(s: &State, body: El) -> El {
         .w_full()
         .padding(10.0)
         .radius(8.0)
+        .fill(rgb(SURFACE))
+        .placeholder("the same passphrase again", rgb(MUTED))
         .on_edit(|s: &mut State| &mut s.pass_again);
     let mut body = body
         .child(text("Encrypt the root filesystem").font(H2).color(rgb(INK)))
@@ -1432,12 +1777,7 @@ fn failed(s: &State, body: El) -> El {
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let step = match s.screen {
-        Screen::Plan => 1,
-        Screen::Role => 2,
-        Screen::Passphrase | Screen::Confirm => 3,
-        _ => 4,
-    };
+    let step = s.step();
     let body = col()
         .w_full()
         .h_full()
@@ -1446,6 +1786,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .fill(rgb(BG))
         .child(header(s, step));
     match s.screen {
+        Screen::Network => network(s, body),
         Screen::Plan => plan(s, body),
         Screen::Role => role(s, body),
         Screen::Passphrase => passphrase(s, body),
@@ -1843,6 +2184,129 @@ mod tests {
     fn a_missing_installer_is_an_error_and_not_an_empty_disk_list() {
         let err = describe("/nonexistent/otter-installer").expect_err("a missing program is an error");
         assert!(err.contains("cannot run"), "{err}");
+    }
+
+    #[test]
+    fn the_document_carries_the_live_link_as_a_fact() {
+        let f = facts();
+        let network = f.network.expect("the capture carries the link");
+        assert!(network.up, "the capture was taken on a machine with a network");
+        assert!(
+            network.refusal.is_none(),
+            "a link has nothing to explain, so the console's no-link sentence is absent"
+        );
+    }
+
+    /// The same document with the link taken away: what the live medium on a
+    /// laptop with no cable looks like.
+    fn facts_without_a_link() -> Facts {
+        let mut f = facts_with_blank_disk();
+        f.network = Some(Network {
+            up: false,
+            refusal: Some("no network: this install fetches the base system and the role's packages over the network".into()),
+        });
+        f
+    }
+
+    #[test]
+    fn a_machine_with_no_link_is_asked_for_one_before_the_disk() {
+        let mut s = State::with_facts(facts_without_a_link());
+        assert_eq!(s.screen, Screen::Network, "the console asks the link first");
+        assert_eq!(s.steps(), 5, "the link is a step of its own when it is asked");
+        assert_eq!(s.step(), 1);
+        s.next();
+        assert_eq!(s.screen, Screen::Plan);
+        assert_eq!(s.step(), 2);
+        s.back();
+        assert_eq!(s.screen, Screen::Network, "a person can go back to the link");
+    }
+
+    #[test]
+    fn a_machine_with_a_link_is_asked_nothing_and_keeps_the_four_steps() {
+        let s = State::with_facts(facts_with_blank_disk());
+        assert_eq!(s.screen, Screen::Plan);
+        assert_eq!(s.steps(), 4);
+        assert!(!s.network_missing());
+        assert!(
+            !s.install_args().contains(&"--wifi".to_string()),
+            "a wired machine is asked nothing, exactly as the console asks nothing"
+        );
+        assert!(s.install_env().is_empty());
+    }
+
+    #[test]
+    fn a_document_from_an_installer_without_the_link_fact_asks_nothing() {
+        let mut f = facts_with_blank_disk();
+        f.network = None;
+        let s = State::with_facts(f);
+        assert_eq!(s.screen, Screen::Plan, "no fact, no question");
+        assert!(!s.network_missing());
+        // A describe that never arrived has no network fact either, and the plan
+        // screen is where that error is shown.
+        assert_eq!(State::with_facts(Facts::default()).screen, Screen::Plan);
+    }
+
+    #[test]
+    fn the_wifi_answer_is_the_tools_own_and_only_after_a_join() {
+        let mut s = State::with_facts(facts_without_a_link());
+        s.wifi_ssid.replace_text("otter-net");
+        s.wifi_pass.replace_text("hunter2hunter2");
+        assert!(s.can_join_wifi(), "two filled fields are what the button needs");
+        assert!(
+            s.wifi_join_request().is_none(),
+            "a typed network is not a joined one: only otter-wifi's exit status is"
+        );
+        assert!(!s.install_args().contains(&"--wifi".to_string()));
+        assert!(s.install_env().is_empty());
+
+        s.wifi_joined = true;
+        assert_eq!(
+            s.wifi_join_request(),
+            Some(("otter-net".to_string(), "hunter2hunter2".to_string()))
+        );
+        let args = s.install_args();
+        assert!(
+            args.windows(2).any(|w| w[0] == "--wifi" && w[1] == "otter-net"),
+            "the installer's own --wifi seam, with the network the join proved: {args:?}"
+        );
+        assert_eq!(
+            s.install_env(),
+            vec![("OTTER_WIFI_PASSPHRASE".to_string(), "hunter2hunter2".to_string())],
+            "the passphrase reaches the child the way a scripted console install sends it"
+        );
+        for arg in &args {
+            assert!(
+                !arg.contains("hunter2hunter2"),
+                "the Wi-Fi passphrase must never be an argument (it is visible in ps): {arg}"
+            );
+        }
+        s.clear_passphrase();
+        assert!(
+            s.install_env().is_empty(),
+            "the window keeps no copy of either passphrase once the child has it"
+        );
+    }
+
+    #[test]
+    fn a_join_needs_both_values_and_never_runs_twice_at_once() {
+        let mut s = State::with_facts(facts_without_a_link());
+        assert!(!s.can_join_wifi(), "an empty screen offers no join");
+        s.wifi_ssid.replace_text("otter-net");
+        assert!(!s.can_join_wifi(), "a network with no passphrase is not an answer");
+        s.wifi_pass.replace_text("hunter2hunter2");
+        assert!(s.can_join_wifi());
+        s.wifi_busy = true;
+        assert!(!s.can_join_wifi(), "one join at a time");
+    }
+
+    #[test]
+    fn the_joins_own_output_is_kept_as_its_last_lines() {
+        let text = "  Wi-Fi networks:\n  1) net   wpa2   80%\n\n  warning: the link to \"net\" did not come up (that passphrase was refused)\n";
+        assert_eq!(
+            tail_text(text, 2),
+            "  1) net   wpa2   80%\n  warning: the link to \"net\" did not come up (that passphrase was refused)",
+            "the last lines name the cause; empty ones are dropped"
+        );
     }
 
     #[test]

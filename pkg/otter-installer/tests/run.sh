@@ -177,27 +177,40 @@ otter-panel
 github-cli
 aws-cli-v2" "$(server_role_packages)"
 
-# --- the server's firmware (#74) -------------------------------------------
-# A server is headless, and until #74 the installer read that as "no firmware at
-# all" - which also meant no Wi-Fi, so a cupboard machine with no ethernet
-# socket could not join the network, pair, be reached or be installed. Its list
-# is the Wi-Fi half and the regulatory database, and nothing a headless machine
-# has no hardware for.
-expect_eq "server firmware: the Wi-Fi families and the regulatory database" \
+# --- the server's firmware (#74, #177) -------------------------------------
+# #74: a server is headless, and the installer read that as "no firmware at all"
+# - which also meant no Wi-Fi, so a cupboard machine with no ethernet socket
+# could not join the network, pair, be reached or be installed. That half is the
+# Wi-Fi families and the regulatory database, and it follows the radio.
+#
+# #177: the same role-shaped reasoning kept the GPU families off a server, and
+# the server was the machine whose only display was an RTX 3090: without
+# linux-firmware-nvidia nouveau cannot train its DisplayPort link and the
+# installed machine boots to a black screen. A role is not a statement about
+# hardware, so the GPU families are unconditional and the Wi-Fi half is not.
+expect_eq "server firmware: the GPU families, whatever the role is called" \
+    "linux-firmware-nvidia
+linux-firmware-amdgpu" "$(server_firmware_packages)"
+expect_eq "server firmware: the Wi-Fi half, chosen by the radio" \
     "linux-firmware-atheros
 linux-firmware-broadcom
 linux-firmware-intel
 linux-firmware-mediatek
 linux-firmware-realtek
-wireless-regdb" "$(server_firmware_packages)"
-expect_eq "server firmware: no GPU or Bluetooth package" "" \
-    "$(server_firmware_packages | grep -E '^(linux-firmware-(amdgpu|nvidia|other)|bluez)' || true)"
+wireless-regdb" "$(server_wifi_firmware_packages)"
+expect_eq "server firmware: no Bluetooth or leftover package in either list" "" \
+    "$(for list in server_firmware_packages server_wifi_firmware_packages; do "$list"; done | grep -E '^(bluez|linux-firmware-other)' || true)"
 expect_eq "server firmware: the linux-firmware meta is not pulled in" "" \
-    "$(server_firmware_packages | grep -x linux-firmware || true)"
-expect_eq "server firmware: a client-only GPU family stays off the server" "" \
-    "$(server_firmware_packages | grep -x linux-firmware-amdgpu || true)"
+    "$(for list in server_firmware_packages server_wifi_firmware_packages; do "$list"; done | grep -x linux-firmware || true)"
 expect_eq "server firmware: the server's base list carries no firmware either" "" \
     "$(for fw in uefi bios; do base_packages "$fw"; done | grep -E '^(linux-firmware|wireless-regdb|bluez)' || true)"
+# The live medium is the same failure one boot earlier: the console cannot be
+# drawn on the card the machine has, so the window has no device to take.
+live=$here/../../../profiles/otter/packages.x86_64
+expect_eq "live ISO: linux-firmware-nvidia is on the medium" \
+    "linux-firmware-nvidia" "$(grep -x linux-firmware-nvidia "$live" || true)"
+expect_eq "live ISO: linux-firmware-amdgpu is on the medium" \
+    "linux-firmware-amdgpu" "$(grep -x linux-firmware-amdgpu "$live" || true)"
 
 # --- firmware follows the hardware, not the role ---------------------------
 # #74 gave every server the Wi-Fi families, a machine with a cable included, and
@@ -245,8 +258,16 @@ expect_rc "firmware: the wired machine again, with every radio gone" 1 $?
 
 # And the decision has to be the one the install makes: the server path asks
 # the hardware, and its assertion says so in the direction that matters.
-grep -q 'if ! has_wireless_hardware; then' "$here/../lib/firmware.sh"
+grep -q 'if has_wireless_hardware; then' "$here/../lib/firmware.sh"
 expect_rc "firmware: a server with no radio skips the Wi-Fi half" 0 $?
+# ...and the GPU families are outside that decision: #177 is the server whose
+# only display was the card whose firmware the role had ruled out.
+expect_in "firmware: the GPU families are installed before the radio decides" \
+    "install_firmware server-firmware.packages" \
+    "$(sed -n '/^install_server_firmware()/,/if has_wireless_hardware/p' "$here/../lib/firmware.sh")"
+expect_in "firmware: the server's assertion checks the GPU families" \
+    'for dir in nvidia amdgpu; do' \
+    "$(sed -n '/^assert_server_firmware()/,/^}/p' "$here/../lib/firmware.sh")"
 expect_in "firmware: and says why on the console" "no wireless hardware on this machine" \
     "$(grep -F 'no wireless hardware on this machine' "$here/../lib/firmware.sh")"
 expect_in "firmware: a radio-less server must not carry the Wi-Fi families" \
@@ -1382,6 +1403,46 @@ state_load
 expect_eq "state: a takeover plan loads back as one" 1 "$KEEP_ESP"
 KEEP_ESP=0
 
+# A record that describes a different layout of the disk is not this run's plan.
+# `--keep-esp` keeps partition 1 and deletes every other partition, including the
+# one an alongside install went into, so a run that asks for the takeover must not
+# die on "--keep-esp was planned without" - and --force is not the answer, because
+# --auto's --force keeps the record's own target_mode and keep_esp and would
+# install beside the disk instead of taking it over (otter#185).
+TARGET_MODE=partition ROOT_PART=/dev/vda3 KEEP_ESP=0 KEEP_ESP_ARG=0
+recorded_plan_superseded
+expect_rc "record: an alongside record is kept by a run that asks for nothing" 1 $?
+KEEP_ESP_ARG=1
+recorded_plan_superseded
+expect_rc "record: a --keep-esp run over an alongside record supersedes it" 0 $?
+TARGET_MODE=disk ROOT_PART=/dev/vda2
+recorded_plan_superseded
+expect_rc "record: a whole-disk record is the same layout, so --keep-esp resumes it" 1 $?
+TARGET_MODE=space
+recorded_plan_superseded
+expect_rc "record: a free-space record is superseded too" 0 $?
+
+# Forgetting the record puts this run's own answers back and takes the file off
+# the disk, so the next probe does not find it and no phase is skipped.
+DISK=/dev/vda TARGET_MODE=partition ROOT_PART=/dev/vda3 FW=uefi ROLE=server HOSTNAME=otter
+ADMIN_USER=otter COMPLETED=(partition base) FAILED_PHASE=configure INSTALL_STARTED=2026-12-10T00:00:00Z
+KEEP_ESP=0 KEEP_ESP_ARG=1 ROLE_ARG=client HOSTNAME_ARG=otter-client ADMIN_USER_ARG=otter
+state_save
+expect_eq "record: the file is on the target before state_forget" "yes" \
+    "$([[ -f $TARGET/$STATE_FILE_NAME ]] && printf yes || printf no)"
+state_forget
+expect_eq "record: state_forget removes the file" "no" \
+    "$([[ -f $TARGET/$STATE_FILE_NAME ]] && printf yes || printf no)"
+expect_eq "record: the run is a whole-disk install again" "disk" "$TARGET_MODE"
+expect_eq "record: no partition target is carried over" "" "$ROOT_PART"
+expect_eq "record: the disk is chosen again from the command line" "" "$DISK"
+expect_eq "record: the firmware is this console's, not the record's" "" "$FW"
+expect_eq "record: the run's role stands instead of the record's" "client" "$ROLE"
+expect_eq "record: and its host name" "otter-client" "$HOSTNAME"
+expect_eq "record: --keep-esp is what the run asked for, not what the record said" "1" "$KEEP_ESP"
+expect_eq "record: no phase is marked done, so the install runs from the start" "" "${COMPLETED[*]:-}"
+expect_eq "record: and no failure is carried over" "" "$FAILED_PHASE"
+
 
 # A kernel package's preset can build UKIs onto the ESP; a UKI is a second boot
 # entry whose command line has no cryptdevice=, so an encrypted install must not
@@ -1528,6 +1589,20 @@ expect_eq "describe: it names its schema" "1" "$(jq -r '.schema' <<<"$json")"
 expect_eq "describe: the firmware mode the install would use" "uefi" "$(jq -r '.firmware' <<<"$json")"
 expect_eq "describe: the loader the install would write is boot_loader" \
     "$(boot_loader)" "$(jq -r '.bootloader' <<<"$json")"
+# The link is the one fact a window cannot read for itself and the one that
+# decides whether an install can start at all: `ensure_network` runs before the
+# disk question and writes nothing without a route and a resolver. The document
+# carries the probe's own answer, and the console's sentence when it is no - so
+# the window asks for Wi-Fi where and when the console does (otter#185).
+net_up=$(jq -r '.network.up' <<<"$json")
+expect_eq "describe: the live link is a yes/no, not an absent key" "yes" \
+    "$([[ $net_up == true || $net_up == false ]] && printf yes || printf no)"
+if [[ $net_up == true ]]; then
+    expect_eq "describe: a link means nothing to quote" "null" "$(jq -r '.network.refusal' <<<"$json")"
+else
+    expect_eq "describe: no link quotes no_link_message" \
+        "$(no_link_message)" "$(jq -r '.network.refusal' <<<"$json")"
+fi
 expect_eq "describe: one whole disk" "1" "$(jq -r '.disks | length' <<<"$json")"
 expect_eq "describe: an untouched disk carries no refusal" "null" "$(jq -r '.disks[0].refusal' <<<"$json")"
 expect_eq "describe: the disk's free space in bytes" "536870912000" "$(jq -r '.disks[0].free_bytes' <<<"$json")"

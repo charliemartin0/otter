@@ -88,5 +88,9 @@
       "server": false,
       "client": true
     }
+  },
+  "network": {
+    "up": true,
+    "refusal": null
   }
 }

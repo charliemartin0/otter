@@ -1223,6 +1223,23 @@ $detail
     Pass the one to continue with: $prog --resume --target /dev/..."
     fi
     mount_existing_install "${parts[0]}" || return 1
+    # The record is only this run's plan when it describes the same layout. A
+    # whole-disk --keep-esp run over an install that went into one partition of
+    # that disk is a new plan, not a resume: the takeover deletes the partition
+    # the record names. Forgetting it here is what lets the window's own command
+    # line (--auto --disk … --keep-esp --encrypt, no --force) reach a real
+    # install instead of dying on a plan it cannot continue (otter#185).
+    if recorded_plan_superseded; then
+        say ""
+        say "  ${B}Recorded plan superseded${N}"
+        say "  The install on this disk went into $ROOT_PART, beside what is on it."
+        say "  This run replaces that layout with --keep-esp: partition 1 is kept and"
+        say "  every other partition is deleted, so that record cannot be continued."
+        say "  It is dropped, and the install starts from the partition phase."
+        state_forget
+        umount -R -- "$TARGET" 2>/dev/null || true
+        return 1
+    fi
     return 0
 }
 
