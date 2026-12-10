@@ -1403,6 +1403,46 @@ state_load
 expect_eq "state: a takeover plan loads back as one" 1 "$KEEP_ESP"
 KEEP_ESP=0
 
+# A record that describes a different layout of the disk is not this run's plan.
+# `--keep-esp` keeps partition 1 and deletes every other partition, including the
+# one an alongside install went into, so a run that asks for the takeover must not
+# die on "--keep-esp was planned without" - and --force is not the answer, because
+# --auto's --force keeps the record's own target_mode and keep_esp and would
+# install beside the disk instead of taking it over (otter#185).
+TARGET_MODE=partition ROOT_PART=/dev/vda3 KEEP_ESP=0 KEEP_ESP_ARG=0
+recorded_plan_superseded
+expect_rc "record: an alongside record is kept by a run that asks for nothing" 1 $?
+KEEP_ESP_ARG=1
+recorded_plan_superseded
+expect_rc "record: a --keep-esp run over an alongside record supersedes it" 0 $?
+TARGET_MODE=disk ROOT_PART=/dev/vda2
+recorded_plan_superseded
+expect_rc "record: a whole-disk record is the same layout, so --keep-esp resumes it" 1 $?
+TARGET_MODE=space
+recorded_plan_superseded
+expect_rc "record: a free-space record is superseded too" 0 $?
+
+# Forgetting the record puts this run's own answers back and takes the file off
+# the disk, so the next probe does not find it and no phase is skipped.
+DISK=/dev/vda TARGET_MODE=partition ROOT_PART=/dev/vda3 FW=uefi ROLE=server HOSTNAME=otter
+ADMIN_USER=otter COMPLETED=(partition base) FAILED_PHASE=configure INSTALL_STARTED=2026-12-10T00:00:00Z
+KEEP_ESP=0 KEEP_ESP_ARG=1 ROLE_ARG=client HOSTNAME_ARG=otter-client ADMIN_USER_ARG=otter
+state_save
+expect_eq "record: the file is on the target before state_forget" "yes" \
+    "$([[ -f $TARGET/$STATE_FILE_NAME ]] && printf yes || printf no)"
+state_forget
+expect_eq "record: state_forget removes the file" "no" \
+    "$([[ -f $TARGET/$STATE_FILE_NAME ]] && printf yes || printf no)"
+expect_eq "record: the run is a whole-disk install again" "disk" "$TARGET_MODE"
+expect_eq "record: no partition target is carried over" "" "$ROOT_PART"
+expect_eq "record: the disk is chosen again from the command line" "" "$DISK"
+expect_eq "record: the firmware is this console's, not the record's" "" "$FW"
+expect_eq "record: the run's role stands instead of the record's" "client" "$ROLE"
+expect_eq "record: and its host name" "otter-client" "$HOSTNAME"
+expect_eq "record: --keep-esp is what the run asked for, not what the record said" "1" "$KEEP_ESP"
+expect_eq "record: no phase is marked done, so the install runs from the start" "" "${COMPLETED[*]:-}"
+expect_eq "record: and no failure is carried over" "" "$FAILED_PHASE"
+
 
 # A kernel package's preset can build UKIs onto the ESP; a UKI is a second boot
 # entry whose command line has no cryptdevice=, so an encrypted install must not
@@ -1549,6 +1589,20 @@ expect_eq "describe: it names its schema" "1" "$(jq -r '.schema' <<<"$json")"
 expect_eq "describe: the firmware mode the install would use" "uefi" "$(jq -r '.firmware' <<<"$json")"
 expect_eq "describe: the loader the install would write is boot_loader" \
     "$(boot_loader)" "$(jq -r '.bootloader' <<<"$json")"
+# The link is the one fact a window cannot read for itself and the one that
+# decides whether an install can start at all: `ensure_network` runs before the
+# disk question and writes nothing without a route and a resolver. The document
+# carries the probe's own answer, and the console's sentence when it is no - so
+# the window asks for Wi-Fi where and when the console does (otter#185).
+net_up=$(jq -r '.network.up' <<<"$json")
+expect_eq "describe: the live link is a yes/no, not an absent key" "yes" \
+    "$([[ $net_up == true || $net_up == false ]] && printf yes || printf no)"
+if [[ $net_up == true ]]; then
+    expect_eq "describe: a link means nothing to quote" "null" "$(jq -r '.network.refusal' <<<"$json")"
+else
+    expect_eq "describe: no link quotes no_link_message" \
+        "$(no_link_message)" "$(jq -r '.network.refusal' <<<"$json")"
+fi
 expect_eq "describe: one whole disk" "1" "$(jq -r '.disks | length' <<<"$json")"
 expect_eq "describe: an untouched disk carries no refusal" "null" "$(jq -r '.disks[0].refusal' <<<"$json")"
 expect_eq "describe: the disk's free space in bytes" "536870912000" "$(jq -r '.disks[0].free_bytes' <<<"$json")"

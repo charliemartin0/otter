@@ -134,6 +134,15 @@ rather than overwritten (`--force` overwrites). A failure before `partition`
 finished leaves nothing to resume, which is honest: there is nothing on the disk
 to keep.
 
+A record only continues a plan of the **same layout**. A run that asks for a
+whole-disk takeover (`--keep-esp`) over a record from an install that went into
+one partition of that disk is not a resume: the takeover keeps partition 1 and
+deletes every other partition, the recorded root among them, so the record is
+dropped (`recorded_plan_superseded`, `state_forget`) and the install starts from
+`partition`. `--force` is not the answer there — `--auto` takes the record's own
+`target_mode` and `keep_esp`, so `--force --keep-esp` would install *beside* the
+disk's existing layout instead of taking it over (otter#185).
+
 Every phase is written to be repeatable: `pacman --needed`, `pacstrap` into an
 existing root, whole-file writes in `configure_base` (fstab is not appended to),
 `getent`-guarded account creation, a kit image build skipped when
@@ -208,6 +217,13 @@ network, and a passphrase read with the echo off; the connection is then copied
 onto the installed machine (`0600`, root, `permissions=` stripped) so that
 machine comes up on the same network by itself. A Wi-Fi passphrase lives only in
 that keyfile - never in argv, a log, or `/.otter-install-state`.
+
+`otter-installer-gui` uses the same seam, so the window and the console join a
+network the same way: `--wifi <ssid>` names it and `OTTER_WIFI_PASSPHRASE`
+carries the secret (the window writes it to a 0600 file and passes
+`--passphrase-file` to `otter-wifi`, exactly as `wifi_from_environment` does).
+`--describe`'s `network` fact is what tells a front end whether the question is
+needed at all.
 
 ## Tailscale
 
@@ -407,7 +423,10 @@ the ISO. `--json` is accepted beside it for the family's habit
   "encryption": {
     "supported": true,                     # UEFI, and cryptsetup is in this image
     "refusal": null,                       # encryption_refusal's sentence, or null
-    "defaults": {"server": false, "client": true}}   # encryption_default_for_role
+    "defaults": {"server": false, "client": true}},  # encryption_default_for_role
+  "network": {
+    "up": true,                            # network_in_live_env: a route and a resolver
+    "refusal": null}                       # no_link_message, or null when up
 }
 ```
 
@@ -435,6 +454,14 @@ question. A window greys the question out with the console's words and
 pre-selects the console's answer, which is why both come from `lib/crypt.sh`
 (`encryption_refusal`, `encryption_default_for_role`) rather than from the front
 end.
+
+`network` is the fact only the installer can know and the one that decides
+whether an install can start: `ensure_network` runs before the disk question
+because `base` and the role's packages come from the mirrors, so a machine with
+no link writes nothing. `up` is the same probe the installer settles on, and
+`refusal` is `no_link_message` in full when it is false. A window uses it to ask
+for Wi-Fi where the console asks for it (otter#185); a front end that ignores the
+key is no worse off than before it existed.
 
 The guarantee that matters: **every refusal in this document is the sentence
 the installer would print**, not a re-wording. A front end that paraphrases a
