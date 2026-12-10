@@ -2,14 +2,25 @@
 
 pkgname=otter-launcher
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Otter command palette: Vicinae, themed and bound to Super'
 arch=('x86_64')
 url='https://github.com/charliemartin0/otter'
 license=('GPL-3.0-only')
-# The engine is Vicinae, pinned below, built here. It is not an AUR dependency.
-# Node is a makedepend of upstream's extension host only. This package turns
-# that host off, so the installed binary does not need Node to launch an app.
+# The engine is Vicinae, pinned below, installed as a prebuilt. This package
+# does not compile it: the source build is the 30-plus minutes the ISO job
+# spent on a single dependency.
+#
+# Upstream publishes a Linux x86_64 tarball for the tag, but its release
+# workflow configures LOCAL_AI=ON and leaves TYPESCRIPT_EXTENSIONS at its ON
+# default, so that tarball carries the Node extension host and whisper
+# dictation. This distro turns both off, so the artifact consumed here is our
+# own build of the same tag, produced by scripts/build-vicinae-binary.sh in
+# the ISO job's archlinux container and published as a release asset whose
+# hash is pinned.
+#
+# Node is a dependency of upstream's extension host only, and that host is
+# off, so the installed binary does not need Node to launch an app.
 depends=(
     'qt6-base'
     'qt6-svg'
@@ -22,57 +33,35 @@ depends=(
     'syntax-highlighting'
     'otter-branding'
 )
-makedepends=(
-    'cmake'
-    'ninja'
-    'git'
-    'qt6-shadertools'
-    'qt6-tools'
-    'wayland-protocols'
-    'extra-cmake-modules'
-    'protobuf'
-)
 optdepends=('plasma-workspace: the panel mark and the Super binding')
 
 # Pinned revision. Tag v0.31.0 is commit 41e761197ddf9d9b1d415d82094165a4531d117b
-# (verified against the GitHub tag object). The tarball hash is the AUR's for
-# that tag; the build does not call the AUR.
+# (verified against the GitHub tag object). The source tarball hash is the
+# AUR's for that tag; the build does not call the AUR.
 _vicinae_ver=0.31.0
 _vicinae_commit=41e761197ddf9d9b1d415d82094165a4531d117b
-source=("vicinae-${_vicinae_ver}.tar.gz::https://github.com/vicinaehq/vicinae/archive/refs/tags/v${_vicinae_ver}.tar.gz")
-sha256sums=('66c4391b4206ab176de5ad2b9c4925ea847e1a9af1a35a94e8dfa8ea1e5a39ed')
-
-build() {
-    # TYPESCRIPT_EXTENSIONS pulls a Node/React extension host (AI chat, the
-    # store, Raycast-extension compatibility). LOCAL_AI pulls whisper. Neither
-    # is a v1 module. Glaze and JKQTMathText are fetched by upstream's CMake at
-    # the revisions it pins; that is a build-time fetch, not an install-time one.
-    cmake -G Ninja -S "$srcdir/vicinae-${_vicinae_ver}" -B "$srcdir/build" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX=/usr \
-        -DTYPESCRIPT_EXTENSIONS=OFF \
-        -DINSTALL_NODE_MODULES=OFF \
-        -DLOCAL_AI=OFF \
-        -DLTO=OFF \
-        -DBUILD_TESTS=OFF \
-        -DUSE_SYSTEM_CMARK_GFM=OFF \
-        -DUSE_SYSTEM_GLAZE=OFF \
-        -DUSE_SYSTEM_LAYER_SHELL=ON \
-        -DUSE_SYSTEM_KF6=ON \
-        -DUSE_SYSTEM_QT_KEYCHAIN=ON \
-        -DVICINAE_PROVENANCE=otter \
-        -DVICINAE_GIT_TAG="v${_vicinae_ver}" \
-        -DVICINAE_GIT_COMMIT_HASH="${_vicinae_commit:0:7}"
-    cmake --build "$srcdir/build"
-}
+# The prebuilt installs cmake --install's tree with CMAKE_INSTALL_PREFIX=/usr.
+# Rebuild it with scripts/build-vicinae-binary.sh when the pin moves.
+source=("vicinae-${_vicinae_ver}-linux-x86_64-otter.tar.gz::https://github.com/charliemartin0/otter/releases/download/vicinae-${_vicinae_ver}-1/vicinae-${_vicinae_ver}-linux-x86_64-otter.tar.gz")
+sha256sums=('d6e8db8334579b6fb3040f438d44f3f531185ce507f9d93218f1301ac6f4a1e0')
 
 check() {
+    # What the consumed artifact must and must not carry. Upstream's release
+    # tarball of this tag ships vicinae-inference (whisper dictation), because
+    # its release workflow builds with LOCAL_AI=ON; a pin that silently moved
+    # to it would pass a plain hash check and bring local AI back.
+    [[ -x $srcdir/usr/bin/vicinae ]] ||
+        { printf 'check: the engine binary is missing\n' >&2; exit 1; }
+    [[ ! -e $srcdir/usr/libexec/vicinae/vicinae-inference ]] ||
+        { printf 'check: the prebuilt carries vicinae-inference; local AI is on\n' >&2; exit 1; }
+
     cd "$startdir"
     bash tests/run.sh
 }
 
 package() {
-    DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+    # The engine, its helpers and its share tree, as upstream installs them.
+    cp -a -- "$srcdir/usr" "$pkgdir/"
 
     install -Dm0755 "$startdir/otter-launcher" "$pkgdir/usr/bin/otter-launcher"
     install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/otter-launcher/README.md"
