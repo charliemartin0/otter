@@ -199,20 +199,22 @@ RUN curl -fsSL https://downloads.capy.ai/stable/dock/install.sh -o /tmp/install.
  && /opt/capy/bin/capy --version >/opt/capy/dock-version \
  && chmod -R a+rX /opt/capy
 
-# --- the per-kit GitHub credentials seam (#8) -----------------------------
+# --- the per-kit credentials seam (#8) ------------------------------------
 #
 # holt mounts one host directory per kit read-only at /run/secrets/otter/, and
-# the one file in it is github-token. Nothing below reads a token at build
-# time and no token is in this image: a token in a layer would be handed to
-# every kit on the host and would travel in every `podman save`.
+# the files in it are github-token and aws-config. Nothing below reads either
+# at build time and neither is in this image: a token in a layer would be
+# handed to every kit on the host and would travel in every `podman save`.
 #
 # gh has no way to read its token from a file, so the container's start writes
 # the config file gh does read - hosts.yml, mode 0600, in gh's own config
-# directory under $HOME, gone with the container - from the mounted token. That
-# is otter-credentials' job, and the entrypoint runs it before Dock. gh's
-# default directory is used on purpose: the seam then adds *no* environment
-# variable, so there is nothing for `podman inspect` or `ps e` to show, and
-# `podman exec … gh …` works even with a stripped environment.
+# directory under $HOME, gone with the container - from the mounted token. aws
+# reads ~/.aws/config the same way, so the same start writes that file from the
+# mounted aws-config. Both are otter-credentials' job, and the entrypoint runs
+# it before Dock. The default directories are used on purpose: the seam then
+# adds *no* environment variable, so there is nothing for `podman inspect` or
+# `ps e` to show, and `podman exec … gh …` works even with a stripped
+# environment.
 COPY otter-credentials /usr/local/bin/otter-credentials
 COPY otter-entrypoint /usr/local/bin/otter-entrypoint
 

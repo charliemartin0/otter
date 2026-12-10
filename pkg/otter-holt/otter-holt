@@ -81,6 +81,13 @@ usage: $prog <verb>
             (--repo OWNER/REPO, or OTTER_HOLT_PROBE_REPO in holt.conf, or the
             first private one the token can see) - and prints prove=ok or why
             not
+  aws-config
+            store the kit's AWS CLI config, read from stdin (never from an
+            argument), or remove it with --remove; --state reports what is
+            stored and whether the running kit's ~/.aws/config is that copy,
+            with no content. The config carries profiles, not a credential: an
+            SSO profile in it still needs 'aws sso login' on the machine that
+            uses it, because the token cache is machine-local and expires
   doctor    report the health of the unit, the kit, the image and the
             credentials seam; run it as root (or as the agent user)
 
@@ -983,11 +990,168 @@ cmd_token() {
     mode=$(stat -c '%a %u:%g' -- "$tok" 2>/dev/null) || die "wrote $tok but cannot stat it"
     info "stored $tok ($mode) for kit $OTTER_HOLT_KIT"
     local extra
-    extra=$(find "$dir" -mindepth 1 -maxdepth 1 -type f ! -name github-token ! -name '.github-token.*' 2>/dev/null)
+    extra=$(find "$dir" -mindepth 1 -maxdepth 1 -type f ! -name github-token ! -name aws-config ! -name '.github-token.*' ! -name '.aws-config.*' 2>/dev/null)
     if [[ -n $extra ]]; then
-        info "warning: $dir also holds $(tr '\n' ' ' <<<"$extra"): the whole directory is mounted into the kit, and this seam carries github-token only - model keys never live on the server"
+        info "warning: $dir also holds $(tr '\n' ' ' <<<"$extra"): the whole directory is mounted into the kit, and this seam carries github-token and aws-config only - model keys never live on the server"
     fi
     info "'sudo systemctl restart $unit' so the running kit's gh config points at it"
+}
+
+# --- the kit's AWS CLI config ---------------------------------------------
+
+# An AWS config is INI text with at least one [section] header - [default],
+# [profile x] and [sso-session x] are all sections. This is a shape check only:
+# whether a profile works is a question for aws, and whether an SSO profile can
+# log in is the machine's, not the server's.
+config_shape_ok() { # FILE
+    [[ $(stat -c %s -- "$1" 2>/dev/null || printf 0) -le 65536 ]] || return 1
+    grep -Eq '^\[[^]]+\][[:space:]]*$' -- "$1"
+}
+
+# The kit's AWS config state without reading the value: what is stored, how it
+# is owned, and whether the running kit's ~/.aws/config is that copy. Same
+# key=value contract as `token --state`: no content, no size.
+cmd_aws_config_state() {
+    local f=$OTTER_HOLT_CREDENTIALS/aws-config
+    local state=absent perm= owner= dperm= unit_state= container_state=no-agent loaded=unknown
+    local uid= names= want= have=
+
+    if [[ -d $OTTER_HOLT_CREDENTIALS ]]; then
+        dperm=$(stat -c %a -- "$OTTER_HOLT_CREDENTIALS" 2>/dev/null) || dperm=unknown
+    fi
+    if [[ -e $f ]]; then
+        if [[ ! -f $f ]]; then
+            state=not-a-file
+        elif [[ ! -r $f ]]; then
+            state=unreadable
+        else
+            perm=$(stat -c %a -- "$f" 2>/dev/null) || perm=unknown
+            owner=$(stat -c %u -- "$f" 2>/dev/null) || owner=unknown
+            if [[ ! -s $f ]]; then state=empty
+            elif config_shape_ok "$f"; then state=present
+            else state=malformed; fi
+        fi
+    fi
+
+    unit_state=$(systemctl is-active "$unit" 2>/dev/null) || true
+    uid=$(agent_uid) || uid=
+    if [[ -z $uid ]]; then
+        container_state=no-agent
+    else
+        container_state=stopped
+        names=$(as_agent podman ps --filter "name=^${container}$" --format '{{.Names}}' 2>/dev/null) || names=
+        [[ $names == "$container" ]] && container_state=running
+    fi
+
+    case $state in
+        present)
+            if [[ $container_state != running ]]; then
+                loaded=no-container
+            else
+                # Compare the copy the kit wrote at start with the stored one.
+                # sha256, not the content: the value never leaves the file.
+                want=$(sha256sum -- "$f" 2>/dev/null) || want=
+                want=${want%% *}
+                have=$(as_agent timeout 30 podman exec "$container" sha256sum /home/capy/.aws/config 2>/dev/null) || have=
+                have=${have%% *}
+                if [[ -n $have && $have == "$want" ]]; then loaded=yes; else loaded=stale; fi
+            fi
+            ;;
+        absent | empty) loaded=absent ;;
+        *) loaded=broken ;;
+    esac
+
+    printf 'path=%s\n' "$f"
+    printf 'kit=%s\n' "$OTTER_HOLT_KIT"
+    printf 'agent_uid=%s\n' "${uid:-unknown}"
+    printf 'stored=%s\n' "$state"
+    printf 'mode=%s\n' "${perm:-unknown}"
+    printf 'owner=%s\n' "${owner:-unknown}"
+    printf 'dir_mode=%s\n' "${dperm:-missing}"
+    printf 'unit=%s\n' "${unit_state:-unknown}"
+    printf 'container=%s\n' "$container_state"
+    printf 'loaded=%s\n' "$loaded"
+}
+
+# Store the kit's AWS CLI config from stdin (it is multi-line, so this is the
+# one value that is not a single line), or remove it. It lands in the same
+# kit-owned 0700 directory the unit mounts read-only, and nowhere else.
+cmd_aws_config() {
+    local dir=$OTTER_HOLT_CREDENTIALS
+    local f=$dir/aws-config
+    case ${1:-} in
+        --state)
+            (($# == 1)) || die "aws-config --state takes no further arguments"
+            cmd_aws_config_state
+            return
+            ;;
+        --remove)
+            if [[ -e $f ]]; then
+                rm -f -- "$f" || die "cannot remove $f"
+                info "removed $f: aws in the kit has no profiles until a config is stored again"
+                info "a running kit keeps the ~/.aws/config it wrote at start until 'sudo systemctl restart $unit'"
+            else
+                info "no AWS config is stored: nothing to remove"
+            fi
+            return
+            ;;
+        '') ;;
+        *) die "aws-config takes --state or --remove, not '$1'" ;;
+    esac
+
+    local uid
+    uid=$(agent_uid) || die "user $OTTER_AGENT_USER does not exist: the installer (#6) creates it first"
+    if (( EUID != 0 )) && (( EUID != uid )); then
+        die "store the config as root (sudo $prog aws-config < file) or as $OTTER_AGENT_USER: it is written as that user"
+    fi
+    [[ -d $dir ]] ||
+        die "credentials directory $dir is missing: the installer (#6) creates /var/lib/otter/kits/$OTTER_HOLT_KIT/credentials as 0700 $OTTER_AGENT_USER; '$prog doctor' names it"
+    [[ ! -L $dir ]] || die "$dir is a symlink: refusing to write a config through it"
+
+    # The only place a config may land: the kit's own directory, 0700, owned by
+    # the agent user. A mistyped OTTER_HOLT_CREDENTIALS must not publish it.
+    local perm owner
+    perm=$(stat -c %a -- "$dir" 2>/dev/null) || perm=unknown
+    owner=$(stat -c %u -- "$dir" 2>/dev/null) || owner=unknown
+    [[ $perm == 700 ]] ||
+        die "$dir is mode $perm, not 0700: refusing to write a config there (the installer creates it 0700)"
+    [[ $owner == "$uid" ]] ||
+        die "$dir is owned by uid $owner, not $uid ($OTTER_AGENT_USER): refusing to write a config there"
+
+    local tmp noecho=0
+    tmp=$(as_agent mktemp -p "$dir" .aws-config.XXXXXX) ||
+        die "cannot create a temporary file in $dir as $OTTER_AGENT_USER"
+    # shellcheck disable=SC2064 # $tmp has to expand now, while it exists
+    trap "as_agent rm -f -- '$tmp' 2>/dev/null || true" EXIT
+    if [[ -t 0 ]]; then
+        printf 'AWS CLI config (paste it, then Ctrl-D; input is not echoed): ' >&2
+        stty -echo 2>/dev/null && noecho=1 || true
+    fi
+    # CRLF from a config edited on Windows is valid INI; strip it on the way in.
+    sed -e 's/\r$//' | as_agent tee -- "$tmp" >/dev/null || {
+        (( noecho )) && stty echo 2>/dev/null || true
+        die "cannot write $tmp as $OTTER_AGENT_USER"
+    }
+    if (( noecho )); then
+        stty echo 2>/dev/null || true
+        printf '\n' >&2
+    fi
+    [[ -s $tmp ]] || die "no config on stdin: nothing written"
+    config_shape_ok "$tmp" ||
+        die "that is not an AWS config (no [section] header, or larger than 64 KiB): nothing written"
+    as_agent chmod 0600 -- "$tmp" || die "cannot set $tmp to 0600"
+    as_agent mv -f -- "$tmp" "$f" || die "cannot move $tmp into place as $f"
+    trap - EXIT
+
+    local mode
+    mode=$(stat -c '%a %u:%g' -- "$f" 2>/dev/null) || die "wrote $f but cannot stat it"
+    info "stored $f ($mode) for kit $OTTER_HOLT_KIT"
+    local extra
+    extra=$(find "$dir" -mindepth 1 -maxdepth 1 -type f ! -name github-token ! -name aws-config ! -name '.github-token.*' ! -name '.aws-config.*' 2>/dev/null)
+    if [[ -n $extra ]]; then
+        info "warning: $dir also holds $(tr '\n' ' ' <<<"$extra"): the whole directory is mounted into the kit, and this seam carries github-token and aws-config only - model keys never live on the server"
+    fi
+    info "'sudo systemctl restart $unit' so the running kit writes ~/.aws/config from it"
 }
 
 report() { printf '  %-16s %s\n' "$1" "$2"; }
@@ -1064,11 +1228,67 @@ doctor_token_extra_files() {
     local names=() f
     while IFS= read -r f; do
         names+=("${f##*/}")
-    done < <(find "$OTTER_HOLT_CREDENTIALS" -mindepth 1 -maxdepth 1 ! -name github-token ! -name '.github-token.*' 2>/dev/null)
+    done < <(find "$OTTER_HOLT_CREDENTIALS" -mindepth 1 -maxdepth 1 ! -name github-token ! -name aws-config ! -name '.github-token.*' ! -name '.aws-config.*' 2>/dev/null)
     (( ${#names[@]} )) || return 0
     report credentials+ "also holds ${names[*]}"
-    hint "the whole directory is mounted into the kit: this seam carries that kit's GitHub token and nothing else, and model keys never live on the server - take the rest out"
+    hint "the whole directory is mounted into the kit: this seam carries that kit's GitHub token and AWS config and nothing else, and model keys never live on the server - take the rest out"
     problems=$((problems + 1))
+}
+
+# The kit's AWS config on the host side. Optional by design: the kit runs
+# without one and every other thing works, so a missing file is a hint rather
+# than a problem. Being present but unreadable is a problem.
+doctor_aws_config() {
+    [[ -d $OTTER_HOLT_CREDENTIALS ]] || return 0 # the directory loop reported it
+    local f=$OTTER_HOLT_CREDENTIALS/aws-config
+    local state=absent size=0 perm= owner= uid=
+    if [[ -e $f ]]; then
+        if [[ ! -f $f ]]; then
+            state=not-a-file
+        elif [[ ! -r $f ]]; then
+            state=unreadable
+        else
+            size=$(stat -c %s -- "$f" 2>/dev/null) || size=0
+            perm=$(stat -c %a -- "$f" 2>/dev/null) || perm=unknown
+            owner=$(stat -c %u -- "$f" 2>/dev/null) || owner=unknown
+            if [[ ! -s $f ]]; then state=empty
+            elif config_shape_ok "$f"; then state=present
+            else state=malformed; fi
+        fi
+    fi
+    case $state in
+        present)
+            local ownerlabel
+            ownerlabel=$(stat -c '%U:%G' -- "$f" 2>/dev/null) || ownerlabel=unknown
+            report aws-config "$perm $ownerlabel $size bytes, stored $(stat -c '%y' -- "$f" | cut -d. -f1)"
+            uid=$(agent_uid) || uid=1000
+            if [[ $perm != 600 ]]; then
+                hint "the file is mode $perm, not 0600: any OS user can read this kit's AWS config ('sudo $prog aws-config' rewrites it 0600)"
+                problems=$((problems + 1))
+            elif [[ $owner != "$uid" ]]; then
+                hint "the file is owned by uid $owner, not $uid ($OTTER_AGENT_USER): the kit will not be able to read it ('sudo $prog aws-config' rewrites it as the agent user)"
+                problems=$((problems + 1))
+            fi
+            ;;
+        absent | empty)
+            report aws-config "none stored: the kit's aws has no profiles"
+            hint "store one on the server, from stdin and never as an argument: 'sudo otter-secret set aws-config < ~/.aws/config' (an SSO profile in it still needs 'aws sso login' on the machine that uses it)"
+            ;;
+        unreadable)
+            report aws-config "MISSING a readable $f"
+            hint "store it again as the agent user: 'sudo $prog aws-config < ~/.aws/config'"
+            problems=$((problems + 1))
+            ;;
+        not-a-file)
+            report aws-config "NOT A FILE $f: this seam stores one plain file"
+            problems=$((problems + 1))
+            ;;
+        malformed)
+            report aws-config "NOT AN AWS CONFIG $f ($size bytes): no [section] header, or larger than 64 KiB"
+            hint "store it again: 'sudo otter-secret set aws-config < ~/.aws/config'"
+            problems=$((problems + 1))
+            ;;
+    esac
 }
 
 # github_auth_probe: ask the running kit's own gh whether github.com accepts
@@ -1195,6 +1415,7 @@ cmd_doctor() {
         fi
     done
     doctor_token
+    doctor_aws_config
     doctor_token_extra_files
 
     local running=
@@ -1288,6 +1509,7 @@ case ${1:-} in
     rollback) cmd_rollback ;;
     image) shift; cmd_image "$@" ;;
     token) shift; cmd_token "$@" ;;
+    aws-config) shift; cmd_aws_config "$@" ;;
     doctor) cmd_doctor ;;
     -h | --help | help) usage ;;
     '') usage >&2; exit 2 ;;

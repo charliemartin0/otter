@@ -452,7 +452,7 @@ Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   tailnet   sudo tailscale up --hostname=$HOSTNAME --advertise-tags=$(role_tag "$ROLE") --ssh
   clients   sudo otter-raft add-client    (the new machine runs the line it prints)
   secrets   sudo otter-secret list         (what this machine stores; never a value)
-  aws       aws --version                  (AWS CLI v2; it stores no credentials for you)
+  aws       aws --version                  (AWS CLI v2; the kit's profiles come from: sudo otter-secret set aws-config)
   atlassian twg doctor                     (Teamwork Graph CLI; run twg login yourself, it stores no token)
   updates   sudo otter-update apply        (packages first, then the kit image)
   health    sudo otter-holt doctor
@@ -571,7 +571,7 @@ Otter client - role: client, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   bluetooth sudo bluetoothctl        (pair from a console; no panel applet yet)
   updates   sudo otter-update apply
   github    gh auth login            (GitHub CLI; it stores no token for you)
-  aws       aws --version            (AWS CLI v2; it stores no credentials for you)
+  aws       aws --version            (AWS CLI v2; the kit's profiles come from: sudo otter-secret set aws-config)
   atlassian twg doctor               (Teamwork Graph CLI; run twg login yourself, it stores no token)
   health    otter-client doctor
   config    /etc/otter/host.conf

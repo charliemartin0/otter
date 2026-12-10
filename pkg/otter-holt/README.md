@@ -9,10 +9,10 @@ layer the installer creates. Design: `docs/design/server-role.md` (PR #20).
 | Path | What it is |
 | --- | --- |
 | `/usr/lib/systemd/system/holt.service` | System unit, `User=otter-agent`, `Restart=always`, `RestartSec=5` |
-| `/usr/bin/otter-holt` | `run`, `pair`, `pair-run`, `rebuild`, `rollback`, `image`, `token`, `doctor` |
+| `/usr/bin/otter-holt` | `run`, `pair`, `pair-run`, `rebuild`, `rollback`, `image`, `token`, `aws-config`, `doctor` |
 | `/etc/otter/holt.conf` | `EnvironmentFile` for the unit, `backup=` (so edits survive as `.pacnew`) |
 | `/usr/share/otter/holt/Containerfile` | Image build context for `capy-dock`-shaped kit image (Debian bookworm-slim, uid 1000 `capy`, Dock under `/opt/capy`) |
-| `/usr/share/otter/holt/otter-credentials` | Goes into the image at `/usr/local/bin/otter-credentials`: turns the mounted token into gh's config, and reports what the kit can see |
+| `/usr/share/otter/holt/otter-credentials` | Goes into the image at `/usr/local/bin/otter-credentials`: turns the mounted token and AWS config into gh's and aws's config, and reports what the kit can see |
 | `/usr/share/otter/holt/otter-entrypoint` | Goes into the image as `ENTRYPOINT`: runs the sync above, then `exec capy "$@"` |
 | `/usr/share/doc/otter-holt/README.md` | This file |
 
@@ -96,7 +96,8 @@ image built before the unit is started; network up before step 4.
 - `doctor` is the local workup: config, agent user, unit state, status marker,
   pairing credential and its device id, the three kit directories, the kit's
   GitHub token (host file and, inside the running container, `gh auth status`),
-  the container, the image age and the resolved Dock version, linger, and
+  its AWS config, the container, the image age and the resolved Dock version,
+  linger, and
   `capy dock doctor` inside the running container. It also states the same-uid
   limit in plain words.
 
@@ -232,13 +233,49 @@ is permitted.
 
 ### What this seam is not: model keys
 
-It carries one thing — that kit's GitHub token — and model keys are not here
-and cannot be added here. Model keys live in **Capy's web app**, where a
-session gets them from Capy, not from the server. The reason is not tidiness:
-the whole directory is mounted into the kit, so a second file in it is a second
+It carries that kit's GitHub token and its AWS CLI config, and model keys are
+not here and cannot be added here. Model keys live in **Capy's web app**, where
+a session gets them from Capy, not from the server. The reason is not tidiness:
+the whole directory is mounted into the kit, so another file in it is another
 secret every process in that container can read, on a host where rootless
 Podman fences neither the agent uid nor root. `otter-holt doctor` reports any
 other file in the directory by name, as a problem.
+
+## The kit's AWS CLI config
+
+The same seam carries the AWS CLI profile config, one file per kit:
+
+| Where | What | Who writes it |
+| --- | --- | --- |
+| `$OTTER_HOLT_CREDENTIALS/aws-config` on the host | profile text (`[default]`, `[profile x]`, `[sso-session x]`), `0600`, owned by `otter-agent`, in the kit's `0700` directory | `otter-secret set aws-config`, which runs `otter-holt aws-config` |
+| `~/.aws/config` in the kit | that same text, `0600` in a `0700` `~/.aws`, written at container start, gone with the container | `otter-credentials sync` |
+| `~/.aws/sso/cache/` in the kit | **not synced.** The SSO token cache is machine-local and expires | `aws sso login`, in the machine that uses it |
+
+```sh
+sudo otter-secret set aws-config < ~/.aws/config   # multi-line, read from stdin
+sudo otter-secret rotate aws-config                # restarts holt, waits for the kit's copy
+sudo otter-holt aws-config < ~/.aws/config         # the storage on its own
+sudo otter-holt aws-config --state                 # stored, mode, owner, and whether the kit has this copy
+sudo otter-holt aws-config --remove                # forget it
+```
+
+What the file is for is deciding **which** account and role `aws` uses. What
+it is not is a login: an SSO profile still needs `aws sso login` on the
+machine that runs the command, because the token that login writes lives in
+`~/.aws/sso/cache` on that machine and expires. Syncing that cache is out of
+scope on purpose - a copy of a short-lived token on the server, mounted into
+every kit, is a much larger blast radius than a profile name.
+
+The file is shape-checked only (INI text with a `[section]` header, at most
+64 KiB) and CRLF is stripped on the way in. Nothing here verifies an account,
+role or region, and nothing here talks to AWS. Absent is survivable: the kit
+starts, `aws` has no profiles, `otter-credentials sync` warns once in the
+journal and `doctor` names the command that stores one.
+
+There is no per-command verification for the same reason: whether it works is
+`aws sts get-caller-identity`, which needs a login this seam does not carry.
+Rotation therefore restarts `holt` and waits until the kit's `~/.aws/config`
+hashes equal to the stored file; that is the whole contract.
 
 ## Research tools in the kit image (#10)
 

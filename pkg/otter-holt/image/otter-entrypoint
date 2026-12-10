@@ -4,7 +4,8 @@
 # It wires the #8 credentials seam and then becomes Dock, unchanged:
 #
 #   1. otter-credentials sync turns /run/secrets/otter/github-token (mounted
-#      read-only by holt) into the gh config directory gh and git read.
+#      read-only by holt) into the gh config directory gh and git read, and
+#      /run/secrets/otter/aws-config into the ~/.aws/config aws reads.
 #   2. exec capy "$@" is the image's old ENTRYPOINT/CMD, byte for byte.
 #
 # A missing, empty or malformed token prints one line on stderr - which podman
