@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # What every build of otter-launcher proves before the package exists.
 #
-# The Vicinae compile is the build. These checks are the contract around it:
-# the pin, the flags that keep Node out of the runtime, the theme colours, and
-# the modules that must stay off. No display, no network, no root.
+# The engine arrives as a pinned prebuilt, so the build that matters is no
+# longer the compile: these checks are the contract around it. The pin, the
+# prebuilt's hash, the flags its build used to keep Node and local AI out of
+# the runtime, the theme colours, and the modules that must stay off. No
+# display, no network, no root.
 set -euo pipefail
 
 startdir=${startdir:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}
@@ -26,17 +28,28 @@ grep -q 'org.kde.plasma.kickoff' otter-launcher &&
 grep -q 'setForeignShortcut' otter-launcher &&
     ok "Super is bound through kglobalaccel" || bad "apply does not bind Super"
 
-echo "== pin and flags"
+echo "== pin and prebuilt"
 grep -q '41e761197ddf9d9b1d415d82094165a4531d117b' PKGBUILD &&
     ok "Vicinae commit is pinned" || bad "PKGBUILD does not pin the Vicinae commit"
-grep -q 'TYPESCRIPT_EXTENSIONS=OFF' PKGBUILD &&
-    ok "extension host is off" || bad "PKGBUILD builds the TypeScript extension host"
-grep -q 'LOCAL_AI=OFF' PKGBUILD &&
-    ok "local AI is off" || bad "PKGBUILD builds local transcription"
+grep -q 'releases/download/vicinae-${_vicinae_ver}-1/' PKGBUILD &&
+    grep -q 'vicinae-${_vicinae_ver}-linux-x86_64-otter.tar.gz::' PKGBUILD &&
+    ok "the engine comes from the pinned prebuilt" ||
+    bad "PKGBUILD does not name the pinned prebuilt"
+grep -q 'd6e8db8334579b6fb3040f438d44f3f531185ce507f9d93218f1301ac6f4a1e0' PKGBUILD &&
+    ok "prebuilt hash is pinned" || bad "PKGBUILD does not pin the prebuilt hash"
+# The ISO job must not compile the engine: no makedepends, no cmake invocation.
+grep -qE '^[[:space:]]*(makedepends|cmake )' PKGBUILD &&
+    bad "PKGBUILD builds the engine instead of installing the prebuilt" ||
+    ok "the ISO does not compile the engine"
 grep -q 'nodejs' PKGBUILD &&
     bad "PKGBUILD names nodejs" || ok "nodejs is not a dependency"
-grep -q '66c4391b4206ab176de5ad2b9c4925ea847e1a9af1a35a94e8dfa8ea1e5a39ed' PKGBUILD &&
-    ok "tarball hash is pinned" || bad "PKGBUILD does not pin the tarball hash"
+engine=../../scripts/build-vicinae-binary.sh
+[[ -f $engine ]] && ok "the engine build script is present" ||
+    bad "scripts/build-vicinae-binary.sh is missing"
+grep -q 'TYPESCRIPT_EXTENSIONS=OFF' "$engine" &&
+    ok "extension host is off in the engine build" || bad "the engine build turns the TypeScript extension host on"
+grep -q 'LOCAL_AI=OFF' "$engine" &&
+    ok "local AI is off in the engine build" || bad "the engine build turns local transcription on"
 
 echo "== theme"
 theme=files/themes/otter.toml

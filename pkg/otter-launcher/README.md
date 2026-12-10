@@ -4,9 +4,17 @@ The client command palette. Super opens it. The panel mark opens it. Kickoff
 stays installed and does not.
 
 The engine is [Vicinae](https://github.com/vicinaehq/vicinae) v0.31.0, commit
-`41e761197ddf9d9b1d415d82094165a4531d117b`, built by this package. It is not an
-AUR dependency. The AUR PKGBUILDs were the reference for the build flags, not
-a package this distro installs.
+`41e761197ddf9d9b1d415d82094165a4531d117b`, installed as a pinned prebuilt
+rather than compiled by this package. It is not an AUR dependency, and the ISO
+build does not run its cmake: that build was 30-plus minutes of every ISO run.
+
+Upstream publishes its own Linux x86_64 tarball for the tag, but it is built
+with `LOCAL_AI=ON` and the extension host at its ON default, so the artifact
+this package consumes is our build of the same tag. It comes from a release
+asset whose sha256 the PKGBUILD pins, and
+`scripts/build-vicinae-binary.sh` is what produced it, run in the ISO job's
+own archlinux container by `.github/workflows/vicinae-binary.yml`. Rebuild and
+re-pin only when the tag moves.
 
 ## What is on
 
@@ -17,9 +25,12 @@ Typing a few letters of an installed application launches it.
 
 AI chat, dictation, the extension store, and Raycast-extension compatibility
 are off. They are Vicinae's TypeScript extension host, and that host is a
-Node/React runtime this distro does not otherwise ship. The package builds
-with `-DTYPESCRIPT_EXTENSIONS=OFF` and `-DLOCAL_AI=OFF`, so the installed
-binary does not link or spawn Node to launch an application. Turning those
+Node/React runtime this distro does not otherwise ship. The prebuilt the
+package installs is built with `-DTYPESCRIPT_EXTENSIONS=OFF` and
+`-DLOCAL_AI=OFF`, and the package refuses an artifact that carries
+`vicinae-inference`, so local dictation cannot sneak back in with a pin
+change, and the installed binary does not link or spawn Node to launch an
+application. Turning those
 modules on means rebuilding with the extension host and accepting Node as a
 runtime dependency. Do not paper over that by installing `nodejs` and hoping.
 
