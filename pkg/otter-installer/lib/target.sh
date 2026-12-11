@@ -756,8 +756,13 @@ firmware_mode_for() {
     esac
 }
 
+# firmware_booted_uefi -> the kernel's own evidence, in one place: the mode the
+# install uses (firmware_mode) and the check at the end of the bootloader phase
+# (assert_boot) read the same fact, so neither can drift from it.
+firmware_booted_uefi() { [[ -d /sys/firmware/efi ]]; }
+
 firmware_mode() {
-    firmware_mode_for "$([[ -d /sys/firmware/efi ]] && echo yes || echo no)"
+    firmware_mode_for "$(firmware_booted_uefi && echo yes || echo no)"
 }
 
 # Which loader an install writes, from the same firmware mode the bootloader
@@ -1156,6 +1161,249 @@ prepare_target() {
 
 
 # ---------------------------------------------------------------------------
+# The preflight: every answer and every requirement this install can be
+# refused for, read before the first byte of the target is written.
+#
+# The partition phase is the one phase that cannot be undone. A refusal that
+# arrives after it has run leaves a machine with no system and no data, which
+# is what happened on the first whole-disk install (CHA-234): the disk was
+# erased, and then `configure` refused the account it had been given, the
+# bootloader phase found the loader requirements unmet, and a run with
+# --encrypt asked for its passphrase after `sgdisk --zap-all`.
+#
+# So the answers are validated where they are answered, and validate_install_plan
+# reads every refusal again at the top of the partition phase. Each function
+# below is read-only: the one write in this section is the passphrase file,
+# under RUN_DIR.
+
+# The shortest administrator password this installer sets. The generated one is
+# 20 characters; a supplied one below this is refused while nothing is written,
+# rather than by chpasswd after the disk is gone.
+MIN_ADMIN_PASSWORD_LENGTH=8
+
+# admin_name_problem <name> -> why that name cannot be this install's admin
+# account, or nothing when it can. Empty is a refusal, not a default: `useradd`
+# on it fails, and the run that hit it had already erased the disk (CHA-237).
+admin_name_problem() {
+    local name=${1:-}
+    if [[ -z $name ]]; then
+        printf 'the administrator account name is empty: pass one with --admin-user, or use the default'
+        return 1
+    fi
+    if ! validate_username "$name"; then
+        printf "'%s' is not a usable account name for the installed machine (lower case letters, digits, '_' and '-', and not 'root' or 'otter-agent')" "$name"
+        return 1
+    fi
+    return 0
+}
+
+# admin_password_problem [password] -> why `chpasswd` would not take it, or
+# nothing. An empty value is the generated password, so it is not a problem.
+# `chpasswd` reads one `user:password` line per account: a line break in the
+# password is read as a second account, and a password under the floor is
+# refused here rather than after the partition table is gone.
+admin_password_problem() {
+    local pw=${1:-}
+    [[ -n $pw ]] || return 0
+    if [[ $pw == *$'\n'* || $pw == *$'\r'* ]]; then
+        printf 'the administrator password carries a line break, which chpasswd would read as a second account'
+        return 1
+    fi
+    if ((${#pw} < MIN_ADMIN_PASSWORD_LENGTH)); then
+        printf 'the administrator password is %d characters; at least %d are required' \
+            "${#pw}" "$MIN_ADMIN_PASSWORD_LENGTH"
+        return 1
+    fi
+    return 0
+}
+
+# disk_layout_problem <disk> <firmware> -> why a whole-disk install cannot lay
+# its fixed layout out on that disk, or nothing. The layout is data
+# (partition_spec), so the only thing the disk decides is whether it has the
+# sectors for it: a disk that is too small fails inside sgdisk *after*
+# --zap-all today.
+disk_layout_problem() {
+    local disk=$1 fw=$2 bytes need=0 size type name size_bytes
+    if ! bytes=$(device_bytes "$disk") || [[ ! $bytes =~ ^[0-9]+$ ]]; then
+        printf 'cannot read the size of %s' "$disk"
+        return 1
+    fi
+    while IFS='|' read -r size type name; do
+        [[ -n $size ]] || continue
+        if [[ $size == 0 ]]; then
+            need=$((need + MIN_ROOT_BYTES))
+        elif size_bytes=$(size_to_bytes "$size"); then
+            need=$((need + size_bytes))
+        else
+            printf 'the %s layout names an unreadable size: %s' "$fw" "$size"
+            return 1
+        fi
+    done < <(partition_spec "$fw")
+    ((need > 0)) || { printf 'the %s layout is empty' "$fw"; return 1; }
+    if ((bytes < need)); then
+        printf '%s is %s, below the %s this layout needs (its partitions plus a %s root)' \
+            "$disk" "$(human_size "$bytes")" "$(human_size "$need")" "$(human_size "$MIN_ROOT_BYTES")"
+        return 1
+    fi
+    return 0
+}
+
+# esp_mount_problem <part> -> why that ESP cannot be mounted as FAT, or
+# nothing. Read-only (a read-only mount, removed again). An install beside an
+# existing system formats its root *and then* mounts the ESP; an ESP that is
+# not readable as FAT fails there today, with the root already formatted.
+esp_mount_problem() {
+    local part=$1 dir
+    is_block_device "$part" || { printf '%s is not a block device' "$part"; return 1; }
+    dir=$(mktemp -d "${RUN_DIR:-/tmp}/esp.XXXXXX") || return 1
+    if mount -t vfat -o ro -- "$part" "$dir" 2>/dev/null; then
+        umount -- "$dir" 2>/dev/null || true
+        rmdir -- "$dir" 2>/dev/null || true
+        return 0
+    fi
+    rmdir -- "$dir" 2>/dev/null || true
+    printf '%s cannot be mounted as FAT: the kernel, the initramfs and the loader entry would have nowhere to go' "$part"
+    return 1
+}
+
+# bootloader_problem <firmware> -> why this install could not end with a boot
+# the firmware would start, or nothing. assert_boot reads the finished disk;
+# this reads the same requirements while nothing is written, because a machine
+# that cannot boot the result is not a machine to erase first.
+bootloader_problem() {
+    local fw=$1 problem esp
+    case $fw in
+        uefi)
+            firmware_booted_uefi ||
+                { printf 'this console did not boot through UEFI firmware, so a UEFI install cannot write a loader the firmware would start'; return 1; }
+            if alongside || (( ${KEEP_ESP:-0} )); then
+                esp=${ESP_PART:-}
+                if [[ -z $esp ]] && (( ${KEEP_ESP:-0} )); then esp=$(part_path "${DISK:-}" 1); fi
+                [[ -n $esp ]] ||
+                    { printf 'an install that keeps or shares an existing system needs an EFI system partition, and none was found'; return 1; }
+                if ! problem=$(esp_problem "$esp"); then
+                    printf '%s\n' "$problem"
+                    return 1
+                fi
+                if ! problem=$(esp_room_problem "$esp"); then
+                    printf '%s cannot take this install: %s' "$esp" "$problem"
+                    return 1
+                fi
+                if ! problem=$(esp_mount_problem "$esp"); then
+                    printf '%s\n' "$problem"
+                    return 1
+                fi
+            fi
+            ;;
+        bios)
+            if firmware_booted_uefi; then
+                printf 'this console booted through UEFI, so a BIOS install would write a loader this firmware does not start'
+                return 1
+            fi
+            ;;
+        *)
+            printf 'internal: unknown firmware %s' "${fw:-?}"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# validate_admin_answer -> the admin account this run has been given, before
+# the disk question. Called as soon as the answers are known (flags, the
+# environment, or a record) and again inside validate_answers.
+validate_admin_answer() {
+    local problem
+    if ! problem=$(admin_name_problem "${ADMIN_USER:-}"); then
+        die "$problem. Nothing was changed."
+    fi
+    if ! problem=$(admin_password_problem "${ADMIN_PASSWORD:-}"); then
+        die "$problem. Nothing was changed."
+    fi
+    return 0
+}
+
+# validate_answers -> every answer an install needs, including the root
+# passphrase for a container this run creates. A resume arrives here with the
+# container already open, so needs_new_passphrase is false and nothing is asked.
+validate_answers() {
+    local problem
+    validate_admin_answer
+    if (( ${ENCRYPT:-0} )); then
+        problem=$(encryption_refusal "${FW:-}")
+        [[ -z $problem ]] || die "$problem"
+        require_cryptsetup
+        if needs_new_passphrase; then
+            luks_read_new_passphrase
+        fi
+    fi
+    return 0
+}
+
+# validate_install_plan -> every refusal a fresh install can make, read before
+# the plan screen and again at the top of the partition phase.
+#
+# A resume does not come here: its target is already partitioned, mounted and
+# waiting at a later phase, so validate_answers is the whole of its preflight.
+validate_install_plan() {
+    local problem
+    validate_answers
+    case ${TARGET_MODE:-disk} in
+        disk)
+            if ! problem=$(target_problem "${DISK:-}"); then
+                die "refusing to install onto ${DISK:-?}: $problem. Nothing was changed."
+            fi
+            if (( ${KEEP_ESP:-0} )); then
+                if ! problem=$(keeping_esp_problem "$DISK"); then
+                    die "--keep-esp cannot use $DISK: $problem. Nothing was changed."
+                fi
+            elif ! problem=$(disk_layout_problem "$DISK" "${FW:-}"); then
+                die "the layout cannot be written on $DISK: $problem. Nothing was changed."
+            fi
+            ;;
+        partition)
+            if ! problem=$(target_problem "${ROOT_PART:-}"); then
+                die "refusing to format ${ROOT_PART:-?}: $problem. Nothing was changed."
+            fi
+            ;;
+        space)
+            if ! problem=$(free_space_problem "${DISK:-}" "${FREE_SIZE:-}"); then
+                die "the free space on ${DISK:-?} cannot take this install: $problem. Nothing was changed."
+            fi
+            ;;
+        *)
+            die "internal: unknown target mode '${TARGET_MODE:-}'"
+            ;;
+    esac
+    if ! problem=$(bootloader_problem "${FW:-}"); then
+        die "$problem. Nothing was changed."
+    fi
+    return 0
+}
+
+# cleanup_target -> release the target in the only order that works: unmount
+# the root (and the ESP under it) before the mapper closes. A mounted
+# filesystem keeps /dev/mapper/otter busy, cryptsetup then refuses the close,
+# and the next run finds a mapping in use - the failed install that could not
+# be retried (CHA-239). Never fails: it runs on the way out of a failure.
+#
+# The retries are for an interrupt, not for a normal failure: a Ctrl-C or a
+# SIGTERM reaches the phase's child (pacstrap, pacman) at the same moment as
+# this shell, and that child can take a moment to finish its own interrupt
+# handling with files still open under the target. Measured in a KVM guest: one
+# attempt can land inside that window, and then the mapper cannot close.
+cleanup_target() {
+    local try
+    for try in 1 2 3 4 5; do
+        mountpoint -q "$TARGET" 2>/dev/null || break
+        umount -R -- "$TARGET" 2>/dev/null && break
+        (( try < 5 )) && sleep 0.5
+    done
+    luks_close
+}
+
+
+# ---------------------------------------------------------------------------
 # Finding an existing install, for --resume. The root filesystem carries the
 # label otter-root, so it can be found again without a device name surviving a
 # reboot - and since #81 the search is over partitions, not over disks: an
@@ -1306,6 +1554,83 @@ mount_existing_install() {
         }
     fi
 
+    return 0
+}
+
+# target_scope_problem <part> -> why the install on that partition is not the
+# one this run named as its target, or nothing when it is.
+#
+# A --target run may only continue the install on the device it named. The
+# search is already narrowed by resume_candidates, but narrowing is a filter,
+# not a decision: a root that came back from somewhere else is refused here by
+# name, because mounting it would continue another disk's install (CHA-236).
+target_scope_problem() {
+    local part=$1 disk
+    [[ -n ${TARGET_ARG:-} ]] || return 0
+    if device_attrs "$TARGET_ARG" && [[ $DEV_TYPE == part ]]; then
+        [[ $part == "$TARGET_ARG" ]] && return 0
+        printf 'the install found is on %s, not on the target partition %s' "$part" "$TARGET_ARG"
+        return 1
+    fi
+    disk=$(lsblk -no PKNAME -- "$part" 2>/dev/null | head -n1)
+    if [[ -n $disk ]]; then
+        [[ /dev/$disk == "$TARGET_ARG" ]] && return 0
+        printf 'the install found is on %s (on /dev/%s), not on the target %s' "$part" "$disk" "$TARGET_ARG"
+        return 1
+    fi
+    printf 'cannot tell which disk %s is on, so it cannot be shown to be the target %s' "$part" "$TARGET_ARG"
+    return 1
+}
+
+# probe_install -> 0 when exactly one otter root in scope carries a state file;
+# $TARGET is then mounted and the state loaded.
+#
+# The search is over partitions, not disks: an otter root may be one partition
+# among several on a disk that belongs to another system. Two otter roots are a
+# refusal, not a guess - picking one at random is how a resume would continue
+# the wrong machine. With --target the scope is the named device: a root that
+# is anywhere else is refused rather than continued.
+probe_install() {
+    local -a parts=()
+    local detail problem
+    mapfile -t parts < <(resume_candidates ${TARGET_ARG:+"$TARGET_ARG"})
+    ((${#parts[@]})) || return 1
+    if ((${#parts[@]} > 1)); then
+        detail=$(otter_root_parts | sed 's/^/    /')
+        die "$((${#parts[@]})) partitions carry an otter root, so a resume would have to guess:
+$detail
+    Pass the one to continue with: ${prog:-otter-installer} --resume --target /dev/..."
+    fi
+    if ! problem=$(target_scope_problem "${parts[0]}"); then
+        die "$problem.
+    A resume continues only the install on the target you named. Nothing was changed."
+    fi
+    mount_existing_install "${parts[0]}" || return 1
+    # The mounted install decided its own target from the device it was found
+    # on; it has to be the same answer this run gave. (mount_existing_install
+    # sets DISK from the partition's parent, ROOT_PART from the partition.)
+    if ! problem=$(target_scope_problem "${ROOT_PART:-${parts[0]}}"); then
+        die "$problem.
+    A resume continues only the install on the target you named. Nothing was changed."
+    fi
+    # The record is only this run's plan when it describes the same layout. A
+    # whole-disk --keep-esp run over an install that went into one partition of
+    # that disk is a new plan, not a resume: the takeover deletes the partition
+    # the record names. Forgetting it here is what lets the window's own command
+    # line (--auto --disk … --keep-esp --encrypt, no --force) reach a real
+    # install instead of dying on a plan it cannot continue (otter#185).
+    if recorded_plan_superseded; then
+        say ""
+        say "  ${B}Recorded plan superseded${N}"
+        say "  The install on this disk went into $ROOT_PART, beside what is on it."
+        say "  This run replaces that layout with --keep-esp: partition 1 is kept and"
+        say "  every other partition is deleted, so that record cannot be continued."
+        say "  It is dropped, and the install starts from the partition phase."
+        state_forget
+        umount -R -- "$TARGET" 2>/dev/null || true
+        luks_close
+        return 1
+    fi
     return 0
 }
 
@@ -2036,7 +2361,7 @@ assert_boot() {
                 fi
                 device_attrs "$ESP_PART" && is_esp_type "$DEV_PARTTYPE" ||
                     die "$ESP_PART is not an EFI system partition"
-                [[ -d /sys/firmware/efi ]] ||
+                firmware_booted_uefi ||
                     die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a machine whose firmware would not start what was installed"
             else
                 [[ -f $TARGET/boot/EFI/systemd/systemd-bootx64.efi ]] ||
@@ -2048,7 +2373,7 @@ assert_boot() {
                 # does not depend on how sgdisk words it.
                 sgdisk -i 1 "$DISK" 2>/dev/null | grep -qi 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' ||
                     die "partition 1 of $DISK is not an EFI system partition"
-                [[ -d /sys/firmware/efi ]] ||
+                firmware_booted_uefi ||
                     die "the install recorded UEFI but this console is not running under UEFI: refusing to leave a disk with no loader the firmware can start"
                 if ((KEEP_ESP)); then
                     [[ -f $TARGET/boot/loader/entries/otter-iso.conf ]] ||
@@ -2103,8 +2428,9 @@ assert_boot() {
             # type, by GUID rather than by sgdisk's wording for it.
             sgdisk -i 1 "$DISK" 2>/dev/null | grep -qi '21686148-6449-6E6F-744E-656564454649' ||
                 die "partition 1 of $DISK is not a BIOS boot partition: GRUB has nowhere to put its core image"
-            [[ ! -d /sys/firmware/efi ]] ||
+            if firmware_booted_uefi; then
                 die "the install recorded BIOS but this console is running under UEFI: the disk would not be what the firmware starts"
+            fi
             ;;
         *) die "internal: unknown firmware '$fw'" ;;
     esac
