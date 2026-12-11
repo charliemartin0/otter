@@ -29,7 +29,20 @@ there `otter-installer` installs on that console, and `otter-installer
 | **Disk** | the first whole disk the installer can see, offered as `1` |
 | **Role** | `server` |
 | **Host name** | `otter` for a server, `otter-client` for a client |
+| **Keyboard layout** | the **live session's own** layout (`us` on a stock ISO) |
 | **Encrypt the root** (UEFI consoles only) | **yes** on a client, **no** on a server |
+
+The keyboard layout is asked because the machine must boot on the layout the
+person can type: it is written to the console (`KEYMAP` in `vconsole.conf`), the
+desktop (`LayoutList` in `/etc/xdg/kxkbrc`), the X11 greeter
+(`/etc/X11/xorg.conf.d/00-keyboard.conf`, which the SDDM login screen reads
+instead of kxkbrc), and the initramfs (`/keymap.bin`, where an encrypted root's
+passphrase is typed) - four copies of one answer, and `otter-verify` checks that
+the first three agree. `localectl list-keymaps` prints every layout the image
+carries, and the question refuses one it does not (a typo must not become a
+machine whose passphrase nobody can type). `--keymap NAME` answers it without a
+console, and `--auto` takes the live session's layout, which is what
+`OTTER_KEYBOARD_LAYOUT` overrides for a harness.
 
 The encryption question is asked last, because it names the partition
 (`/dev/vda2`, or the partition an alongside install was given) and the plan
@@ -113,13 +126,15 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   `[otter]` packages for both roles.
 - **No pairing.** The installed server pairs at its first boot; see
   [first-boot.md](first-boot.md).
-- **The keyboard layout is one value in three places**, not a question yet:
-  `KEYMAP` in `vconsole.conf`, `LayoutList` in `/etc/xdg/kxkbrc`, and the
-  keymaps inside the initramfs (the `keyboard` and `keymap` hooks in
+- **The keyboard layout is one value in four places**, asked once:
+  `KEYMAP` in `vconsole.conf`, `LayoutList` in `/etc/xdg/kxkbrc`,
+  `XkbLayout` in `/etc/X11/xorg.conf.d/00-keyboard.conf` (the greeter is X11),
+  and the keymaps inside the initramfs (the `keyboard` and `keymap` hooks in
   `files/mkinitcpio.conf`). The initramfs is where an encrypted root's
   passphrase is typed, so the installer asserts the map is in it before it
-  finishes and refuses to leave a machine whose disk nobody could open. The
-  layout is `us` unless `OTTER_KEYBOARD_LAYOUT` names another.
+  finishes, and the configure phase asserts the desktop and the greeter got the
+  same layout - it refuses to leave a machine whose disk nobody could open or
+  whose login screen types on another layout.
 - **The bootloader** follows the firmware the ISO booted under (see below).
 
 ## Encrypted root

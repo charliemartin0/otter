@@ -97,8 +97,15 @@ case ${1:-} in
   set)
       [[ -n ${2:-} ]] || exit 2
       [[ -f $st/set_fails ]] && { echo "Failed to communicate with power-profiles-daemon: timeout" >&2; exit 1; }
-      printf '%s\n' "$2" >"$st/profile"
       printf '%s\n' "$2" >>"$st/sets"
+      # A daemon that takes the value back the way power-profiles-daemon
+      # restores its saved profile after it has claimed the bus name: the set
+      # lands, and the property reads something else a moment later.
+      if [[ -f $st/steal_to ]]; then
+          cat "$st/steal_to" >"$st/profile"
+          exit 0
+      fi
+      printf '%s\n' "$2" >"$st/profile"
       ;;
   *) echo "powerprofilesctl stub: unknown command $*" >&2; exit 3 ;;
 esac
@@ -352,6 +359,51 @@ rm -f "$ETC/power.conf"
 out=$(op status --json 2>&1)
 expect_eq 'auto: a missing policy file means on' true "$(printf '%s' "$out" | jq -r '.auto')"
 
+
+# --- the set that does not stick (CHA-241) ---------------------------------
+#
+# The daemon restores the profile it saved in /var/lib/power-profiles-daemon
+# after it claims its bus name, which is the moment otter-power.service runs: a
+# boot can end on a profile nobody asked for with nothing in the journal. --settle
+# is what closes that window, and it has to say so when it closes nothing.
+reset_machine
+add_ac 0
+add_battery 40 Discharging
+op apply --settle 1 >/dev/null 2>&1
+expect_eq "settle: a set the daemon keeps settles" 0 $?
+expect_eq "settle: and it is one set, not two" 1 "$(wc -l <"$STUB/sets")"
+# Back to a machine the rule has something to do on, so the set is attempted:
+# a machine already on the wanted profile is not touched at all.
+printf 'balanced\n' >"$STUB/profile"
+: >"$STUB/sets"
+: >"$STUB/logger"
+printf 'performance\n' >"$STUB/steal_to"
+out=$(op apply --settle 1 2>&1)
+expect_eq "settle: a set the daemon takes back fails the apply" 1 $?
+expect_in "settle: and names what the daemon shows instead" "the daemon shows 'performance'" "$out"
+expect_eq "settle: it asks twice before giving up" 2 "$(wc -l <"$STUB/sets")"
+expect_in "settle: and logs the drift, which is the evidence a boot never had" \
+    "moved off" "$(cat "$STUB/logger")"
+rm -f "$STUB/steal_to"
+# Without --settle the apply is what udev runs: one ask, no waiting, no blocking
+# of the event queue.
+reset_machine
+add_ac 0
+add_battery 40 Discharging
+printf 'performance\n' >"$STUB/steal_to"
+op apply >/dev/null 2>&1
+# one ask, no retry: the set landed and was taken back, and udev's child does
+# not wait to find out.
+expect_eq "apply: without --settle it does not wait and does not retry" 1 "$(wc -l <"$STUB/sets")"
+rm -f "$STUB/steal_to"
+# A machine already on the profile the rule asks for is not touched at all.
+reset_machine
+add_ac 0
+add_battery 40 Discharging
+printf 'power-saver\n' >"$STUB/profile"
+op apply --settle 1 >/dev/null 2>&1
+expect_eq "settle: nothing to do means no set and no wait" 0 "$(wc -l <"$STUB/sets")"
+
 # --- one owner of the state ------------------------------------------------
 
 # A fake tlp on PATH is the issue's own case: the installer must not end up with
@@ -546,6 +598,10 @@ expect_eq 'udev: one rule per adapter type' 2 "$(printf '%s\n' "$rules" | grep -
 
 unit=$(cat "$pkgdir/files/otter-power.service")
 expect_in 'unit: applies the rule' 'ExecStart=/usr/bin/otter-power apply' "$unit"
+expect_in 'unit: and waits for the daemon to have finished restoring its own state' \
+    'ExecStart=/usr/bin/otter-power apply --settle' "$unit"
+expect_in 'udev: the event path does not wait (it must not block the event queue)' \
+    'RUN+="/usr/bin/otter-power apply"' "$rules"
 expect_in 'unit: runs after the driver' 'After=power-profiles-daemon.service' "$unit"
 expect_in 'unit: starts with the driver, not with a target' \
     'WantedBy=power-profiles-daemon.service' "$unit"

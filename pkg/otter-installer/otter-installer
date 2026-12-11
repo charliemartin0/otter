@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # otter-installer - install otter from the live ISO.
 #
-# Three questions - the disk, the role, the host name - plus, on a UEFI console,
-# whether to encrypt the root, and everything else is derived: the admin account is `otter`, its password is generated, the tailnet
+# Four questions - the disk, the role, the host name, the keyboard layout - plus,
+# on a UEFI console, whether to encrypt the root, and everything else is derived:
+# the admin account is `otter`, its password is generated, the tailnet
 # is not joined here (pairing and `otter-client join` own that), and no package
 # is ever chosen at a prompt.
 #
@@ -78,6 +79,7 @@ FREE_ARG=
 WIPE_PARTITION=0
 ROLE_ARG=
 HOSTNAME_ARG=
+KEYMAP_ARG=
 ADMIN_USER_ARG=
 ADMIN_USER=${OTTER_ADMIN_USER:-otter}
 ADMIN_PASSWORD=${OTTER_ADMIN_PASSWORD:-}
@@ -95,12 +97,13 @@ declare -A PHASE_SECONDS=()
 usage() {
     cat <<EOF
 usage: $prog [--auto] [--resume] [--phase NAME] [--target DEV] [--role ROLE]
-         [--hostname NAME] [options]
+         [--hostname NAME] [--keymap NAME] [options]
 
 Installs otter from the live ISO onto one disk, or into a partition or free
 space alongside what the machine already has. On the default path it asks the
-disk, the role (server or client) and the host name, and - on a UEFI console -
-whether to encrypt the root, and every answer has a default Enter accepts. It
+disk, the role (server or client), the host name and the keyboard layout, and -
+on a UEFI console - whether to encrypt the root, and every answer has a default
+Enter accepts (the keyboard layout defaults to the live session's own). It
 installs in five recorded phases (partition, base, packages, configure,
 bootloader) and ends on a screen that says what the machine does next.
 
@@ -150,6 +153,10 @@ bootloader) and ends on a screen that says what the machine does next.
                       is somebody's data.
   --role ROLE         server or client, instead of asking.
   --hostname NAME     the machine's name, instead of asking.
+  --keymap NAME       the console/desktop/initramfs keyboard layout, instead of
+                      asking. 'localectl list-keymaps' on the live console lists
+                      every one this image carries; the question's default is
+                      the live session's own layout (us, uk, de, fr, ...).
   --wifi SSID         the Wi-Fi network to join when there is no wired link,
                       instead of the menu. With --auto it is the only way to
                       answer; the passphrase comes from OTTER_WIFI_PASSPHRASE
@@ -643,6 +650,48 @@ choose_hostname() {
     HOSTNAME=$answer
 }
 
+
+# The keyboard layout: the fourth question, and the one whose wrong default is
+# not cosmetic. The console, the desktop (Plasma's kxkbrc and the X11 keymap the
+# SDDM greeter reads) and the initramfs all type with this one value, and an
+# encrypted root's passphrase is typed in the initramfs layout before any other
+# exists - so a machine installed on the wrong layout is a machine whose
+# passphrase cannot be entered until it is repaired (CHA-172, CHA-240).
+#
+# The default is what the live session is typing on (lib/common.sh's
+# live_keymap): the person has just typed every other answer on it, so it is the
+# only layout the installer can observe, and on a UK laptop it is a better guess
+# than a constant - but it is a guess, which is why the question is asked.
+choose_keyboard() {
+    local default answer
+    default=$KEYBOARD_LAYOUT
+
+    step "Keyboard"
+    say "  The layout you are typing on, and the one the installed machine boots with:"
+    say "  the console, the desktop, and the initramfs where an encrypted root's"
+    say "  passphrase is typed. 'localectl list-keymaps' prints every layout this"
+    say "  image carries."
+    say ""
+
+    if [[ -n $KEYMAP_ARG ]]; then
+        KEYBOARD_LAYOUT=$KEYMAP_ARG
+        info "keyboard layout: $KEYBOARD_LAYOUT (--keymap)"
+        return
+    fi
+    if (( AUTO )); then
+        info "auto: keyboard layout $KEYBOARD_LAYOUT (the live session's)"
+        return
+    fi
+
+    while :; do
+        ask "Keyboard layout" "$default"
+        answer=$REPLY
+        keymap_exists "$answer" && break
+        warn "'$answer' is not a layout this image carries; 'localectl list-keymaps' lists them"
+    done
+    KEYBOARD_LAYOUT=$answer
+    info "keyboard layout: $KEYBOARD_LAYOUT"
+}
 
 # The fourth question: whether the root filesystem lives inside a LUKS2
 # container. Its default follows the role (lib/crypt.sh): a client - a laptop
@@ -1288,6 +1337,12 @@ parse_args() {
                 ROLE_ARG=${1:-}
                 [[ -n $ROLE_ARG ]] || die "--role needs 'server' or 'client'"
                 ;;
+            --keymap)
+                shift
+                KEYMAP_ARG=${1:-}
+                [[ -n $KEYMAP_ARG ]] || die "--keymap needs a layout name (us, uk, de, ...)"
+                validate_keymap "$KEYMAP_ARG"
+                ;;
             --hostname)
                 shift
                 HOSTNAME_ARG=${1:-}
@@ -1358,9 +1413,9 @@ main() {
 
     say ""
     say "${B}Otter installer${N}"
-    say "Three questions - the disk, the role, the host name - plus, on a UEFI"
-    say "console, whether to encrypt the root (yes by default on a client, no on a"
-    say "server), then five phases and a summary:"
+    say "Four questions - the disk, the role, the host name, the keyboard layout -"
+    say "plus, on a UEFI console, whether to encrypt the root (yes by default on a"
+    say "client, no on a server), then five phases and a summary:"
     say "  ${PHASES[*]}"
     say "UEFI and BIOS both install. A whole disk is erased and laid out as Otter's"
     say "own; a partition (or free space on a disk) installs alongside what is"
@@ -1398,6 +1453,11 @@ main() {
     A resume continues that plan; use --force to start again with a new one."
             fi
         fi
+        if [[ -n $KEYMAP_ARG && -n ${KEYBOARD_LAYOUT_RECORDED:-} &&
+            $KEYMAP_ARG != "$KEYBOARD_LAYOUT_RECORDED" ]]; then
+            die "the install found on $DISK was planned on the $KEYBOARD_LAYOUT_RECORDED keyboard layout, not $KEYMAP_ARG.
+    A resume continues that plan; use --force to start again from scratch."
+        fi
         if [[ -n $ADMIN_USER_ARG && $ADMIN_USER_ARG != "$ADMIN_USER" ]]; then
             die "the install found on $DISK created the admin account $ADMIN_USER, not $ADMIN_USER_ARG.
     A resume continues that plan; use --force to start again from scratch."
@@ -1428,6 +1488,10 @@ main() {
                 DISK=
                 ROLE=
                 HOSTNAME=
+                # The layout goes back to the live session's, not the record's:
+                # a reinstall that silently kept yesterday's layout is the bug
+                # the question exists to end (CHA-240).
+                KEYBOARD_LAYOUT=$(live_keymap)
                 ROOT_PART=
                 ESP_PART=
                 TARGET_MODE=disk
@@ -1473,6 +1537,13 @@ main() {
     # this run is a fresh install, so the firmware is this console's mode.
     [[ -z $FW ]] && FW=$CURRENT_FW
 
+    # A resume continues the layout its plan recorded: the question is not asked
+    # on that path, and writing the live session's layout instead would silently
+    # change a machine whose initramfs was built for another one.
+    if [[ -z $KEYMAP_ARG && -n ${KEYBOARD_LAYOUT_RECORDED:-} ]] && (( ! FORCE )); then
+        KEYBOARD_LAYOUT=$KEYBOARD_LAYOUT_RECORDED
+    fi
+
     if [[ -z $DISK ]]; then
         choose_target
     fi
@@ -1482,6 +1553,7 @@ main() {
     if [[ -z $HOSTNAME ]]; then
         choose_hostname
     fi
+    choose_keyboard
     [[ -n $ADMIN_USER_ARG ]] && ADMIN_USER=$ADMIN_USER_ARG
     choose_encryption
     show_plan

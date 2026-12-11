@@ -122,6 +122,29 @@ struct Facts {
     /// did before the fact existed.
     #[serde(default)]
     network: Option<Network>,
+    /// The keyboard layout the install will write, every layout this image
+    /// carries, and the installer's own sentence for what the answer is used
+    /// for. An installer older than the key sends nothing, and then the window
+    /// asks nothing: it never invents a keyboard question (CHA-172, CHA-240).
+    #[serde(default)]
+    keyboard: Keyboard,
+}
+
+/// The one layout the console, the desktop and the initramfs type with, and the
+/// list `localectl list-keymaps` gives.
+///
+/// `choices` is what lets the window refuse a name this image has no map for
+/// *before* a disk is touched, from data rather than from a rule of its own; a
+/// document without it (an older installer) checks nothing and lets the
+/// installer refuse the answer instead.
+#[derive(Debug, Clone, Deserialize, Default)]
+struct Keyboard {
+    #[serde(default)]
+    layout: String,
+    #[serde(default)]
+    choices: Vec<String>,
+    #[serde(default)]
+    hint: Option<String>,
 }
 
 /// The live environment's link, as the installer's own gate sees it, and the
@@ -259,6 +282,10 @@ enum Screen {
     Network,
     Plan,
     Role,
+    /// The keyboard layout, between the role and the passphrase: the passphrase
+    /// screen says which layout the encrypted root's boot prompt will type on,
+    /// so that answer has to exist before the sentence is drawn.
+    Keyboard,
     Passphrase,
     Confirm,
     Installing,
@@ -351,6 +378,9 @@ struct State {
     /// with a link is asked nothing, exactly as the console asks nothing.
     wifi_ssid: TextEdit,
     wifi_pass: TextEdit,
+    /// The layout, as the person typed it. Prefilled with the installer's own
+    /// default (the live session's layout) - never with a constant of ours.
+    layout: TextEdit,
     /// Set only by `otter-wifi` returning 0 - the tool waits for a name to
     /// resolve, so this is evidence that the install can fetch packages, not a
     /// guess from a field being non-empty.
@@ -400,12 +430,13 @@ impl State {
             .unwrap_or(0);
         let encryption = facts.encryption.clone();
         let network_up = facts.network.as_ref().map(|n| n.up).unwrap_or(true);
+        let layout = facts.keyboard.layout.clone();
         let keep_esp = facts
             .disks
             .get(selected)
             .map(|d| d.takeover.available)
             .unwrap_or(false);
-        Self {
+        let mut state = Self {
             encrypt: encryption.supported && encryption.defaults.server,
             facts,
             error: None,
@@ -420,6 +451,7 @@ impl State {
             pass_again: TextEdit::default().secure(),
             wifi_ssid: TextEdit::default(),
             wifi_pass: TextEdit::default().secure(),
+            layout: TextEdit::default(),
             wifi_joined: false,
             wifi_busy: false,
             wifi_error: None,
@@ -428,7 +460,11 @@ impl State {
             current: None,
             failed: None,
             exit: None,
+        };
+        if !layout.is_empty() {
+            state.layout.replace_text(layout);
         }
+        state
     }
 
     fn disk(&self) -> Option<&Disk> {
@@ -485,8 +521,11 @@ impl State {
         self.screen = match self.screen {
             Screen::Network => Screen::Plan,
             Screen::Plan if self.disk().is_some() => Screen::Role,
+            Screen::Role if self.keyboard_offered() => Screen::Keyboard,
             Screen::Role if self.encrypt && self.encryption_offered() => Screen::Passphrase,
             Screen::Role => Screen::Confirm,
+            Screen::Keyboard if self.encrypt && self.encryption_offered() => Screen::Passphrase,
+            Screen::Keyboard => Screen::Confirm,
             Screen::Passphrase => Screen::Confirm,
             Screen::Confirm => Screen::Installing,
             other => other,
@@ -498,8 +537,11 @@ impl State {
             Screen::Plan if self.network_missing() => Screen::Network,
             Screen::Plan => Screen::Plan,
             Screen::Role => Screen::Plan,
+            Screen::Keyboard => Screen::Role,
+            Screen::Passphrase if self.keyboard_offered() => Screen::Keyboard,
             Screen::Passphrase => Screen::Role,
             Screen::Confirm if self.encrypt && self.encryption_offered() => Screen::Passphrase,
+            Screen::Confirm if self.keyboard_offered() => Screen::Keyboard,
             Screen::Confirm => Screen::Role,
             other => other,
         };
@@ -509,10 +551,11 @@ impl State {
     /// when it is asked at all, so a machine with a link still shows the same
     /// four steps it always did.
     fn steps(&self) -> u32 {
+        let base = if self.keyboard_offered() { 5 } else { 4 };
         if self.network_missing() {
-            5
+            base + 1
         } else {
-            4
+            base
         }
     }
 
@@ -521,14 +564,52 @@ impl State {
             Screen::Network => 0,
             Screen::Plan => 1,
             Screen::Role => 2,
-            Screen::Passphrase | Screen::Confirm => 3,
-            _ => 4,
+            Screen::Keyboard => 3,
+            Screen::Passphrase | Screen::Confirm => 4,
+            _ => 5,
         };
         if self.network_missing() {
             base + 1
         } else {
             base
         }
+    }
+
+    /// Whether the document carries a keyboard fact at all. No fact, no
+    /// question: an installer older than `keyboard` is asked nothing, and its
+    /// own default is what the machine gets.
+    fn keyboard_offered(&self) -> bool {
+        !self.facts.keyboard.layout.is_empty() || !self.facts.keyboard.choices.is_empty()
+    }
+
+    /// The typed layout, or the sentence that stops the Continue button.
+    ///
+    /// The membership test runs against `choices`, the installer's own list, so
+    /// this is the installer's rule applied to data and not a second rule: a
+    /// window that would have to invent the set of layouts does not get to.
+    fn keyboard_problem(&self) -> Option<String> {
+        let layout = self.layout.text.trim().to_string();
+        if layout.is_empty() {
+            return Some(
+                "A layout is needed: the console, the desktop and the initramfs all type with it."
+                    .to_string(),
+            );
+        }
+        if !layout
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+')
+        {
+            return Some(format!(
+                "`{layout}` is not a layout name: they are letters and digits, like us or uk."
+            ));
+        }
+        let choices = &self.facts.keyboard.choices;
+        if !choices.is_empty() && !choices.iter().any(|c| c == &layout) {
+            return Some(format!(
+                "`{layout}` is not a layout this image carries. `localectl list-keymaps` on this console prints every one of them."
+            ));
+        }
+        None
     }
 
     fn encryption_offered(&self) -> bool {
@@ -668,10 +749,16 @@ impl State {
             self.role.as_str().to_string(),
             "--hostname".to_string(),
             self.hostname.clone(),
-            "--no-reboot".to_string(),
-            "--progress-fd".to_string(),
-            "3".to_string(),
         ];
+        // Only when the document carries the fact: an older installer refuses
+        // the flag, and a window does not send a question it could not ask.
+        if self.keyboard_offered() {
+            args.push("--keymap".to_string());
+            args.push(self.layout.text.trim().to_string());
+        }
+        args.push("--no-reboot".to_string());
+        args.push("--progress-fd".to_string());
+        args.push("3".to_string());
         if self.keep_esp && self.takeover().is_some() {
             args.push("--keep-esp".to_string());
         }
@@ -1463,6 +1550,55 @@ fn role(s: &State, body: El) -> El {
     )
 }
 
+/// The keyboard layout: one field, prefilled with the live session's own layout
+/// (the installer's default), checked against the layouts the installer says
+/// this image carries.
+///
+/// The sentence under the field is the one thing a person has to know: this
+/// layout is what the machine boots with, and an encrypted root's passphrase is
+/// typed on it at every boot, before any desktop exists. Getting it wrong is not
+/// cosmetic - it is a machine whose disk nobody can open (CHA-240).
+fn keyboard(s: &State, body: El) -> El {
+    let field = text_input(&s.layout, type_::BODY)
+        .key("keymap")
+        .label("keyboard layout")
+        .single_line()
+        .w_full()
+        .padding(10.0)
+        .radius(8.0)
+        .fill(rgb(SURFACE))
+        .placeholder("us, uk, de, fr, ...", rgb(MUTED))
+        .on_edit(|s: &mut State| &mut s.layout);
+    let mut body = body
+        .child(text("Keyboard layout").font(H2).color(rgb(INK)))
+        .child(
+            text(s.facts.keyboard.hint.clone().unwrap_or_else(|| {
+                "The layout the console, the desktop and the initramfs type with.".to_string()
+            }))
+            .font(type_::BODY)
+            .color(rgb(MUTED)),
+        )
+        .child(field);
+    if let Some(why) = s.keyboard_problem() {
+        body = body.child(alert("keymap-problem", "this layout cannot be used", why));
+    }
+    let ready = s.keyboard_problem().is_none();
+    body.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(action("keymap-back", "Back", false).on_press(|s: &mut State| s.back()))
+            .child(
+                action("keymap-next", "Continue", ready).on_press(|s: &mut State| {
+                    if s.keyboard_problem().is_none() {
+                        s.next()
+                    }
+                }),
+            ),
+    )
+}
+
 /// The passphrase, typed twice, masked by the field itself (`TextEdit::secure`),
 /// and compared here before the disk is touched. One line says the one thing a
 /// person has to know afterwards: the same passphrase comes back at every boot.
@@ -1495,9 +1631,12 @@ fn passphrase(s: &State, body: El) -> El {
     let mut body = body
         .child(text("Encrypt the root filesystem").font(H2).color(rgb(INK)))
         .child(
-            text("The installer asks for this passphrase again at every boot, typed on the us keymap.")
-                .font(type_::BODY)
-                .color(rgb(MUTED)),
+            text(format!(
+                "The installer asks for this passphrase again at every boot, typed on the {} keyboard layout.",
+                s.layout.text.trim()
+            ))
+            .font(type_::BODY)
+            .color(rgb(MUTED)),
         )
         .child(first)
         .child(second);
@@ -1789,6 +1928,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         Screen::Network => network(s, body),
         Screen::Plan => plan(s, body),
         Screen::Role => role(s, body),
+        Screen::Keyboard => keyboard(s, body),
         Screen::Passphrase => passphrase(s, body),
         Screen::Confirm => confirm(s, body),
         Screen::Installing => installing(s, body),
@@ -1948,6 +2088,8 @@ mod tests {
                 "client",
                 "--hostname",
                 "otter-client",
+                "--keymap",
+                "us",
                 "--no-reboot",
                 "--progress-fd",
                 "3",
@@ -2086,6 +2228,12 @@ mod tests {
         assert_eq!(s.screen, Screen::Role);
         s.select_role(Role::Client);
         s.next();
+        assert_eq!(
+            s.screen,
+            Screen::Keyboard,
+            "the layout is asked before the passphrase, which names it"
+        );
+        s.next();
         assert_eq!(s.screen, Screen::Passphrase, "an encrypted root asks for its passphrase");
         s.pass.replace_text("correct horse battery");
         s.pass_again.replace_text("correct horse battery");
@@ -2093,6 +2241,8 @@ mod tests {
         assert_eq!(s.screen, Screen::Confirm);
         s.back();
         assert_eq!(s.screen, Screen::Passphrase);
+        s.back();
+        assert_eq!(s.screen, Screen::Keyboard);
         s.back();
         assert_eq!(s.screen, Screen::Role);
     }
@@ -2180,6 +2330,79 @@ mod tests {
         assert!(s.failed.is_some(), "a non-zero exit still says why");
     }
 
+    /// The layout the field starts with is the installer's own default - the live
+    /// session's layout - never a constant of the window's. A UK laptop installed
+    /// from a us live medium is exactly the case CHA-240 reported, and the window
+    /// must not be the second thing that guesses.
+    #[test]
+    fn the_layout_field_starts_on_the_installers_default() {
+        let raw: serde_json::Value =
+            serde_json::from_str(DOCUMENT).expect("the fixture parses");
+        let mut raw = raw;
+        raw["keyboard"]["layout"] = serde_json::json!("uk");
+        let facts: Facts = serde_json::from_value(raw).expect("the document parses");
+        let s = State::with_facts(facts);
+        assert_eq!(s.layout.text, "uk", "the field is prefilled from the document");
+        assert!(s.keyboard_offered());
+        assert_eq!(s.keyboard_problem(), None, "and it is a layout this image has");
+    }
+
+    /// A name this image has no map for stops the Continue button here, before a
+    /// disk is touched: the installer would refuse it at its own question, and a
+    /// window that let it through would fail the install one screen later.
+    #[test]
+    fn a_layout_this_image_does_not_carry_blocks_continue() {
+        let mut s = State::with_facts(facts_with_blank_disk());
+        s.layout.replace_text("us");
+        assert_eq!(s.keyboard_problem(), None);
+        s.layout.replace_text("uk");
+        assert_eq!(s.keyboard_problem(), None, "a layout the installer lists");
+        s.layout.replace_text("not-a-layout");
+        let why = s.keyboard_problem().expect("an unknown layout is refused");
+        assert!(why.contains("localectl list-keymaps"), "{why}");
+        s.layout.replace_text("  ");
+        assert!(
+            s.keyboard_problem().is_some(),
+            "an empty layout is refused, not taken as a default"
+        );
+    }
+
+    /// No fact, no question: an installer older than the `keyboard` key sends a
+    /// document without it, the flow is the four steps it always was, and no
+    /// `--keymap` is sent to a program that would refuse the flag.
+    #[test]
+    fn a_document_without_a_keyboard_fact_asks_nothing() {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(DOCUMENT).expect("the fixture parses");
+        raw.as_object_mut()
+            .expect("a document is an object")
+            .remove("keyboard");
+        let parsed: Facts = serde_json::from_value(raw).expect("the document parses");
+        assert!(
+            parsed.keyboard.layout.is_empty() && parsed.keyboard.choices.is_empty(),
+            "a document without the key parses as no fact at all"
+        );
+        // The blank disk the flow needs, because a document whose disks are all
+        // refused stops on the plan screen before any question is asked.
+        let mut facts = facts_with_blank_disk();
+        facts.keyboard = Keyboard::default();
+        let mut s = State::with_facts(facts);
+        assert!(!s.keyboard_offered());
+        s.next();
+        assert_eq!(s.screen, Screen::Role);
+        s.select_role(Role::Client);
+        s.next();
+        assert_eq!(
+            s.screen,
+            Screen::Passphrase,
+            "without the fact the flow is the one this window had before"
+        );
+        assert!(
+            !s.install_args().contains(&"--keymap".to_string()),
+            "no question, no flag"
+        );
+    }
+
     #[test]
     fn a_missing_installer_is_an_error_and_not_an_empty_disk_list() {
         let err = describe("/nonexistent/otter-installer").expect_err("a missing program is an error");
@@ -2212,7 +2435,11 @@ mod tests {
     fn a_machine_with_no_link_is_asked_for_one_before_the_disk() {
         let mut s = State::with_facts(facts_without_a_link());
         assert_eq!(s.screen, Screen::Network, "the console asks the link first");
-        assert_eq!(s.steps(), 5, "the link is a step of its own when it is asked");
+        assert_eq!(
+            s.steps(),
+            6,
+            "the link is a step of its own when it is asked, and the keyboard is one too"
+        );
         assert_eq!(s.step(), 1);
         s.next();
         assert_eq!(s.screen, Screen::Plan);
@@ -2222,10 +2449,13 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_with_a_link_is_asked_nothing_and_keeps_the_four_steps() {
+    fn a_machine_with_a_link_is_asked_nothing_and_keeps_the_five_steps() {
         let s = State::with_facts(facts_with_blank_disk());
         assert_eq!(s.screen, Screen::Plan);
-        assert_eq!(s.steps(), 4);
+        // disk, role, keyboard layout, then the passphrase (or the confirm
+        // screen in its place) and the install: five since the layout is asked
+        // (CHA-172), and one more again when the machine has no link.
+        assert_eq!(s.steps(), 5);
         assert!(!s.network_missing());
         assert!(
             !s.install_args().contains(&"--wifi".to_string()),
