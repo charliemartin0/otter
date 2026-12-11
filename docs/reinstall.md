@@ -45,12 +45,13 @@ installer prints on the console, in order:
 
 ```
 usage: otter-installer [--auto] [--resume] [--phase NAME] [--target DEV] [--role ROLE]
-         [--hostname NAME] [options]
+         [--hostname NAME] [--keymap NAME] [options]
 
 Installs otter from the live ISO onto one disk, or into a partition or free
 space alongside what the machine already has. On the default path it asks the
-disk, the role (server or client) and the host name, and - on a UEFI console -
-whether to encrypt the root, and every answer has a default Enter accepts. It
+disk, the role (server or client), the host name and the keyboard layout, and -
+on a UEFI console - whether to encrypt the root, and every answer has a default
+Enter accepts (the keyboard layout defaults to the live session's own). It
 installs in five recorded phases (partition, base, packages, configure,
 bootloader) and ends on a screen that says what the machine does next.
 
@@ -100,6 +101,10 @@ bootloader) and ends on a screen that says what the machine does next.
                       is somebody's data.
   --role ROLE         server or client, instead of asking.
   --hostname NAME     the machine's name, instead of asking.
+  --keymap NAME       the console/desktop/initramfs keyboard layout, instead of
+                      asking. 'localectl list-keymaps' on the live console lists
+                      every one this image carries; the question's default is
+                      the live session's own layout (us, uk, de, fr, ...).
   --wifi SSID         the Wi-Fi network to join when there is no wired link,
                       instead of the menu. With --auto it is the only way to
                       answer; the passphrase comes from OTTER_WIFI_PASSPHRASE
