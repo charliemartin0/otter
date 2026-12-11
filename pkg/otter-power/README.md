@@ -254,6 +254,40 @@ counted as skipped rather than as a pass it did not observe.
 The real hardware path — a cable moved on a laptop, with the profile actually
 changing — is proven on Charlie's machine, not in this test.
 
+## When it is not the profile the rule asks for
+
+The rule runs at boot (`otter-power.service`) and on a power-supply `change`
+event (the udev rule). Anything else that moves the profile — the Plasma applet,
+a script, `powerprofilesctl`, another daemon — moves the *same* state, and with
+the rule on, that is a disagreement: `otter-power status` exits `1` and says
+which is which, and `otter-verify` prints
+
+    FAIL power   the rule asks for 'power-saver' and the daemon shows 'performance':
+                 the rule took at boot and something outside otter-power moved the
+                 profile since; otter-power apply puts it back now
+
+`otter-power apply` is the fix, and it is not a compromise: it is what the rule
+itself does. A choice a person wants to keep is `otter-power set <profile>` (this
+boot) or `otter-power auto off` (until they turn it back on).
+
+This is a measured case, not a hypothetical. On a client installed whole-disk on
+2026-12-11 the boot apply did nothing because the profile was already correct,
+and the machine read `performance` with the rule asking `power-saver` for the
+rest of the session: no journal line, no re-assert, and a verify failure that
+read like a broken rule (CHA-241). Two things came out of it:
+
+- **`apply --settle SECONDS`** (the boot unit uses `--settle 15`). The daemon
+  claims its bus name *before* it finishes restoring the profile it saved in
+  `/var/lib/power-profiles-daemon/state.ini`, so a set issued the instant the
+  name appears can be taken back by the daemon a moment later, with nothing in
+  the journal. `--settle` watches `ActiveProfile` for the bounded window, asks
+  once more if it moved, and then *reports* a daemon that will not hold the value
+  instead of waiting forever. The udev path stays a single ask: a `RUN` child
+  must never block the event queue.
+- **The sentence.** "the rule has not taken" described the symptom and hid the
+  cause. `status` and `otter-verify` now say that something outside otter-power
+  moved the profile since boot, and name the command that puts it back.
+
 ## What it deliberately does not do
 
 - No suspend, hibernate, lid-close or idle policy: that is the next unit, and it

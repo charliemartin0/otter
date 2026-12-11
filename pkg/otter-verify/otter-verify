@@ -379,7 +379,12 @@ check_bootchain() {
         break
     done < <(vrun lsblk -P -no NAME,LABEL,PARTUUID 2>/dev/null)
     if [[ -z $otter_iso ]]; then
-        fail bootchain "one Otter entry is intact (${entry#"$ESP_DIR"}), but no partition is labelled OTTERISO: the next reinstall needs a USB stick (otter#130)"
+        # A FAIL, because the next reinstall does need a stick - but the cause is
+        # this release's installer, not this machine: it writes the boot entry and
+        # the partition table before the ISO partition exists (otter#130). On the
+        # first whole-disk install the old sentence read as a defect of the
+        # install, so it now says which side is missing.
+        fail bootchain "one Otter entry is intact (${entry#"$ESP_DIR"}), but no partition is labelled OTTERISO: expected from this release, whose installer does not write the ISO partition yet (otter#130), so the next reinstall needs a USB stick"
         return
     fi
     if [[ -z $partuuid ]]; then
@@ -702,7 +707,11 @@ check_power() {
             return
         fi
         if [[ $profile != "$wanted" ]]; then
-            fail power "the rule asks for '$wanted' and the daemon shows '$profile': the rule has not taken${reason:+ ($reason)}"
+            # The sentence has to say what to do, not just what is wrong: on the
+            # first whole-disk install this read as a broken power rule when the
+            # rule was fine and something else had moved the profile after boot,
+            # with the rule only re-running on a cable event (CHA-241).
+            fail power "the rule asks for '$wanted' and the daemon shows '$profile': the rule took at boot and something outside otter-power moved the profile since; otter-power apply puts it back now${reason:+ (why: $reason)}"
             return
         fi
         if ((rc == 1)); then

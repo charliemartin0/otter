@@ -43,10 +43,11 @@ selected at all.
 | 0 | **Network** — asked first, and **only** when `--describe` says there is no link: the SSID and passphrase, joined with `otter-wifi`, with the installer's own `no_link_message` above the fields and the tool's own output when a join fails | `--describe`'s `network` |
 | 1 | **Plan** — every whole disk, its partitions, its refusal, the live medium greyed out, and the `--keep-esp` choice when the installer offers a takeover | `--describe` |
 | 2 | **Role** — server or client, the host-name default each role carries, and the root encryption choice (client: on, server: off) or the installer's own refusal | the installer's role defaults and `encryption.defaults` |
-| 3 | **Passphrase** — the LUKS2 passphrase twice, masked by the field itself, compared before the disk is touched | `--describe`'s `encryption` and `MIN_PASSPHRASE_LENGTH` |
-| 4 | **Confirm** — disk, role, host name, firmware, boot chain, root encryption, and the takeover sentence the install is gated on | `--describe` + the answers |
-| 5 | **Installing** — the six phases, pending/running/done with elapsed seconds, the failed phase named with its exit code | `--progress-fd` |
-| 6 | **Done / Failed** — reboot (or the phase that stopped), and the installer's own console output, which is where the generated admin password is | `--progress-fd`, the exit status, and the child's stdout |
+| 3 | **Keyboard** — one field, prefilled with the installer's own default (the live session's layout), refused here when `--describe` says this image carries no such layout | `--describe`'s `keyboard` (`layout`, `choices`, `hint`) |
+| 4 | **Passphrase** — the LUKS2 passphrase twice, masked by the field itself, compared before the disk is touched, and the screen says which layout the boot prompt will type on | `--describe`'s `encryption` and `MIN_PASSPHRASE_LENGTH`, and the keyboard answer |
+| 5 | **Confirm** — disk, role, host name, firmware, boot chain, root encryption, and the takeover sentence the install is gated on | `--describe` + the answers |
+| 6 | **Installing** — the six phases, pending/running/done with elapsed seconds, the failed phase named with its exit code | `--progress-fd` |
+| 7 | **Done / Failed** — reboot (or the phase that stopped), and the installer's own console output, which is where the generated admin password is | `--progress-fd`, the exit status, and the child's stdout |
 
 Both roles are on the role screen, side by side. They are `grow`n rather than
 `w_full`: a full-width child of a row is 100% of the row each, and Rune's base
@@ -68,11 +69,17 @@ is the explicit other choice. The passphrase is **never** in that argv: it goes
 to the child as `OTTER_LUKS_PASSPHRASE`, which `crypt.sh` writes to a 0600 file
 and hands to `cryptsetup` as `--key-file`. `cargo test` pins both facts.
 
-Deliberately not here yet, and named so nobody assumes otherwise: the **keyboard
-layout** screen (CHA-172; it will set `KEYBOARD_LAYOUT`, AGEN-60's one variable,
-and write none of the three files itself), the **host-name field** (the role's
-default is sent today; the editable field is a later change), and the **tailnet**
-step (CHA-180; it consumes `otter-tailnet`, never `tailscale`).
+The keyboard screen sets the distro's one `KEYBOARD_LAYOUT` variable and writes
+none of the four files itself: a name this image has no map for is refused
+against `keyboard.choices` before a disk is touched, and the installer refuses it
+again at its own question. A document without the `keyboard` key (an older
+installer) asks nothing and sends no `--keymap`, which is the same rule the link
+screen follows.
+
+Deliberately not here yet, and named so nobody assumes otherwise: the
+**host-name field** (the role's default is sent today; the editable field is a
+later change) and the **tailnet** step (CHA-180; it consumes `otter-tailnet`,
+never `tailscale`).
 
 ## The link
 
