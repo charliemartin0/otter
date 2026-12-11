@@ -1662,6 +1662,40 @@ out=$( ( PATH=$cryptbin:$PATH; CRYPT_OPEN=1; luks_close; printf '\nopen=%s' "$CR
 expect_in "cleanup: a close that fails keeps the fact and names the command" "cryptsetup close otter" "$out"
 expect_in "cleanup: and the mapper is still this run's to close" "open=1" "$out"
 
+# An interrupt signals the phase's child too, and it can still hold the target
+# for a moment: the release retries instead of giving up on the first EBUSY.
+: >"$log"
+: >"$tmp/umount.tries"
+( mountpoint() { return 0; }
+  umount() {
+      local n
+      n=$(($(cat "$tmp/umount.tries" 2>/dev/null || echo 0) + 1))
+      printf '%s\n' "$n" >"$tmp/umount.tries"
+      printf 'umount%s\n' "$n" >>"$log"
+      (( n >= 2 ))
+  }
+  luks_close() { printf 'close\n' >>"$log"; }
+  TARGET=/mnt cleanup_target )
+expect_eq "cleanup: an unmount that first finds the target busy is retried" "umount1
+umount2
+close" "$(cat "$log")"
+
+# And the close itself is retried for the same window.
+retrybin=$tmp/cryptretry
+install -d "$retrybin"
+cat >"$retrybin/cryptsetup" <<'STUB'
+#!/bin/sh
+n=$(($(cat "$CRYPT_TRIES" 2>/dev/null || echo 0) + 1))
+printf '%s' "$n" >"$CRYPT_TRIES"
+[ "$n" -ge 3 ]
+STUB
+chmod 0755 "$retrybin/cryptsetup"
+out=$( ( export CRYPT_TRIES=$tmp/crypt.tries; : >"$CRYPT_TRIES"; PATH=$retrybin:$PATH
+         CRYPT_OPEN=1; luks_close
+         printf '\nopen=%s tries=%s' "$CRYPT_OPEN" "$(cat "$CRYPT_TRIES")" ) 2>&1 )
+expect_in "cleanup: a close that is busy is retried until it takes" "closed and removed /dev/mapper/otter" "$out"
+expect_in "cleanup: and it took three attempts" "open=0 tries=3" "$out"
+
 # on_exit is the path every failure and signal takes; it must run the release.
 expect_in "cleanup: on_exit releases the target on the way out" "cleanup_target" \
     "$(awk '/^on_exit\(\)/,/^}/' "$here/../otter-installer")"

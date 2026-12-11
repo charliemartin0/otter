@@ -1386,10 +1386,19 @@ validate_install_plan() {
 # filesystem keeps /dev/mapper/otter busy, cryptsetup then refuses the close,
 # and the next run finds a mapping in use - the failed install that could not
 # be retried (CHA-239). Never fails: it runs on the way out of a failure.
+#
+# The retries are for an interrupt, not for a normal failure: a Ctrl-C or a
+# SIGTERM reaches the phase's child (pacstrap, pacman) at the same moment as
+# this shell, and that child can take a moment to finish its own interrupt
+# handling with files still open under the target. Measured in a KVM guest: one
+# attempt can land inside that window, and then the mapper cannot close.
 cleanup_target() {
-    if mountpoint -q "$TARGET" 2>/dev/null; then
-        umount -R -- "$TARGET" 2>/dev/null || true
-    fi
+    local try
+    for try in 1 2 3 4 5; do
+        mountpoint -q "$TARGET" 2>/dev/null || break
+        umount -R -- "$TARGET" 2>/dev/null && break
+        (( try < 5 )) && sleep 0.5
+    done
     luks_close
 }
 

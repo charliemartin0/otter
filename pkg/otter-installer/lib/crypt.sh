@@ -221,12 +221,21 @@ luks_open() {
 # Never fails: it runs where a failure would mask the real one.
 luks_close() {
     ((CRYPT_OPEN)) || return 0
-    if cryptsetup close "$CRYPT_NAME" 2>/dev/null; then
-        CRYPT_OPEN=0
+    local try
+    # A close can lose a race with the child an interrupt has just signalled:
+    # it still holds the filesystem open, so retry for a moment before saying
+    # the mapping survived (cleanup_target explains the window).
+    for try in 1 2 3 4 5; do
+        if cryptsetup close "$CRYPT_NAME" 2>/dev/null; then
+            CRYPT_OPEN=0
+            udevadm settle 2>/dev/null || true
+            info "encrypt: closed and removed /dev/mapper/$CRYPT_NAME"
+            return 0
+        fi
+        (( try < 5 )) || break
         udevadm settle 2>/dev/null || true
-        info "encrypt: closed and removed /dev/mapper/$CRYPT_NAME"
-        return 0
-    fi
+        sleep 0.5
+    done
     warn "/dev/mapper/$CRYPT_NAME is still open: something is using it (often a filesystem still mounted through it). Unmount it and run: cryptsetup close $CRYPT_NAME"
     return 0
 }
