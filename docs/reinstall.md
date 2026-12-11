@@ -36,6 +36,7 @@ installer prints on the console, in order:
 - `EFI system partition (number, or /dev/...; Enter for 1)`
 - `Role (server or client)`
 - `Host name`
+- `Keyboard layout`
 - `Encrypt the root filesystem (LUKS2)?`
 - `Root encryption passphrase: `
 - `Passphrase for the encrypted root: `

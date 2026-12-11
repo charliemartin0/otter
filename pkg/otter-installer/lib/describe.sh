@@ -142,6 +142,7 @@ describe_json() {
     local firmware loader live disks esps roots refused=''
     local enc_server=false enc_client=false
     local net_up=false net_refusal=''
+    local kb_layout kb_live kb_choices
     firmware=$(firmware_mode)
     loader=$(boot_loader)
     live=$(live_medium_disk || true)
@@ -158,6 +159,13 @@ describe_json() {
     fi
     if [[ $(encryption_default_for_role server) == y ]]; then enc_server=true; fi
     if [[ $(encryption_default_for_role client) == y ]]; then enc_client=true; fi
+    # The keyboard layout: the question's default (the live session's own, or
+    # OTTER_KEYBOARD_LAYOUT), and every layout this image carries so a window can
+    # say "no such layout" from data instead of inventing the list. An image
+    # without localectl answers nothing and the window then checks nothing.
+    kb_layout=$KEYBOARD_LAYOUT
+    kb_live=$(live_keymap)
+    kb_choices=$(list_keymaps | jq -R -s -c 'split("\n") | map(select(. != ""))')
     disks=$(_describe_disks | jq -s -c '.')
     esps=$(_describe_esps | jq -s -c '.')
     roots=$(otter_root_parts | cut -d'|' -f1 | jq -R -s -c 'split("\n") | map(select(. != ""))')
@@ -174,6 +182,9 @@ describe_json() {
         --argjson enc_client "$enc_client" \
         --argjson net_up "$net_up" \
         --arg net_refusal "$net_refusal" \
+        --arg kb_layout "$kb_layout" \
+        --arg kb_live "$kb_live" \
+        --argjson kb_choices "$kb_choices" \
         '{schema: $schema,
           firmware: $firmware,
           bootloader: $bootloader,
@@ -187,5 +198,10 @@ describe_json() {
             defaults: {server: $enc_server, client: $enc_client}},
           network: {
             up: $net_up,
-            refusal: (if $net_refusal == "" then null else $net_refusal end)}}'
+            refusal: (if $net_refusal == "" then null else $net_refusal end)},
+          keyboard: {
+            layout: $kb_layout,
+            live: $kb_live,
+            choices: $kb_choices,
+            hint: "the layout the console, the desktop and the initramfs type with; localectl list-keymaps prints every one this image carries"}}'
 }

@@ -14,7 +14,7 @@ steps are `pkg/otter-holt/README.md`'s ordered list, not a re-derivation.
 
 ## The questions
 
-The default path asks three things on any console, and on a UEFI one a fourth
+The default path asks four things on any console, and on a UEFI one a fifth
 about encryption whose default depends on the role; every one has a default
 Enter accepts:
 
@@ -23,6 +23,7 @@ Enter accepts:
 | Target (the disk list with each disk's free space, and the erase warning) | the first whole disk, `1` |
 | Role | `server` |
 | Host name | `otter` (server) / `otter-client` (client) |
+| Keyboard layout | the live session's own (`live_keymap`, `us` on a stock ISO) |
 | Encrypt the root (UEFI only) | **yes** for a client, **no** for a server |
 
 The default follows the role because the machines differ: a client is a laptop
