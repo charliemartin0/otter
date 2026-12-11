@@ -90,7 +90,10 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
   installed machine (mode 0600, root only) so a later root console or rescue can
   read it. Change it with `passwd` and delete that file.
   `--admin-user` and `--admin-password` (or `OTTER_ADMIN_PASSWORD`) override
-  them; `--ssh-key FILE` installs a public key and refuses SSH passwords.
+  them; `--ssh-key FILE` installs a public key and refuses SSH passwords. The
+  account name must be a usable one and a supplied password at least 8
+  characters with no line break: both are refused before the disk question, so
+  a run that cannot create the account never reaches a disk.
 - **The tailnet is not joined at install time** and no key is asked for. Pairing
   owns a server's first boot, and `sudo otter-client join <key>` owns a client's
   tailnet join; the installer records `OTTER_TAILSCALE_JOINED="no"` in
@@ -711,6 +714,12 @@ Use `OTTER_ADMIN_PASSWORD` rather than `--admin-password`: argv is visible in
 `ps` and lands in a shell history. It is a secret, so set it in the environment
 of the installing process only, and delete `/root/otter-initial-password` on the
 installed machine once the password has been stored properly.
+
+Every answer is validated before the first byte is written: the account, the
+password, the encrypted root's passphrase, the layout and the loader
+requirements. A failure after that point is a phase failure, and the failing
+exit path unmounts the target and closes the LUKS mapping it opened, naming the
+device, so a retry does not find `/dev/mapper/otter` still in use.
 
 ## UEFI and BIOS
 

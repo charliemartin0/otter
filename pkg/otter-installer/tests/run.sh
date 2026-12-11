@@ -1448,6 +1448,254 @@ expect_eq "record: no phase is marked done, so the install runs from the start" 
 expect_eq "record: and no failure is carried over" "" "$FAILED_PHASE"
 
 
+# --- the preflight: every refusal before the first write --------------------
+#
+# The failure these prevent: the disk is erased, and only then does the run
+# refuse an answer it was given. Each test reads the check itself, so deleting
+# the check makes its test fail rather than pass silently (CHA-235, CHA-237).
+
+# The admin name. Empty is a refusal, never a reach for the default: `useradd`
+# rejects the empty name, and the run that reached it had already erased a disk.
+out=$(admin_name_problem '' 2>&1);
+expect_rc "preflight: an empty admin name is refused" 1 $?
+expect_in "preflight: and says the name is empty" "empty" "$out"
+admin_name_problem otter-designer >/dev/null 2>&1
+expect_rc "preflight: a usable admin name passes" 0 $?
+out=$(admin_name_problem 'Not A Name' 2>&1)
+expect_rc "preflight: a name useradd would refuse is refused" 1 $?
+expect_in "preflight: and names the shape it needs" "lower case" "$out"
+for reserved in root otter-agent; do
+    ( admin_name_problem "$reserved" ) >/dev/null 2>&1
+    expect_rc "preflight: the reserved name '$reserved' is refused" 1 $?
+done
+
+# The password. chpasswd reads one `user:password` line per account, so a line
+# break is a second account, and a short one is refused at the console instead
+# of by chpasswd with the root filesystem already written.
+admin_password_problem '' >/dev/null 2>&1
+expect_rc "preflight: no password means the generated one" 0 $?
+admin_password_problem 'ottertest123' >/dev/null 2>&1
+expect_rc "preflight: a supplied password passes" 0 $?
+out=$(admin_password_problem 'short' 2>&1)
+expect_rc "preflight: a password below the floor is refused" 1 $?
+expect_in "preflight: and says how long" "at least 8" "$out"
+out=$(admin_password_problem $'long\nenough' 2>&1)
+expect_rc "preflight: a password with a line break is refused" 1 $?
+expect_in "preflight: and says why" "second account" "$out"
+
+# The answers as a whole, called before the disk question and again in the
+# resume path.
+out=$( ( ADMIN_USER= ADMIN_PASSWORD=; validate_admin_answer ) 2>&1 )
+expect_rc "preflight: the empty admin answer stops the run" 1 $?
+expect_in "preflight: with nothing changed on any disk" "Nothing was changed" "$out"
+( ADMIN_USER=otter-designer ADMIN_PASSWORD=ottertest123; validate_admin_answer ) >/dev/null 2>&1
+expect_rc "preflight: usable answers pass" 0 $?
+
+# The whole-disk layout: the partitions are data, so the disk only has to be
+# big enough for them. A 4G disk used to be erased and then refused by sgdisk.
+( device_bytes() { printf '%s' $((20 * 1024 * 1024 * 1024)); }; disk_layout_problem /dev/vda uefi ) >/dev/null 2>&1
+expect_rc "preflight: a 20G disk takes the UEFI layout" 0 $?
+( device_bytes() { printf '%s' $((20 * 1024 * 1024 * 1024)); }; disk_layout_problem /dev/vda bios ) >/dev/null 2>&1
+expect_rc "preflight: and the BIOS layout" 0 $?
+out=$( ( device_bytes() { printf '%s' $((4 * 1024 * 1024 * 1024)); }; disk_layout_problem /dev/vda uefi ) 2>&1 )
+expect_rc "preflight: a disk below the layout is refused" 1 $?
+expect_in "preflight: and says what it needs" "below the" "$out"
+out=$( ( device_bytes() { printf ''; }; disk_layout_problem /dev/vda uefi ) 2>&1 )
+expect_rc "preflight: a disk whose size cannot be read is refused" 1 $?
+expect_in "preflight: and says so" "cannot read the size" "$out"
+
+# The boot requirements assert_boot enforces at the end, read here before the
+# erasure: the firmware the console booted, and an ESP this install can mount.
+( firmware_booted_uefi() { return 0; }; TARGET_MODE=disk KEEP_ESP=0; bootloader_problem uefi ) >/dev/null 2>&1
+expect_rc "preflight: a UEFI install on a UEFI console passes" 0 $?
+out=$( ( firmware_booted_uefi() { return 1; }; TARGET_MODE=disk KEEP_ESP=0; bootloader_problem uefi ) 2>&1 )
+expect_rc "preflight: a UEFI install on a BIOS console is refused" 1 $?
+expect_in "preflight: and names the firmware" "did not boot through UEFI" "$out"
+( firmware_booted_uefi() { return 1; }; TARGET_MODE=disk KEEP_ESP=0; bootloader_problem bios ) >/dev/null 2>&1
+expect_rc "preflight: a BIOS install on a BIOS console passes" 0 $?
+out=$( ( firmware_booted_uefi() { return 0; }; TARGET_MODE=disk KEEP_ESP=0; bootloader_problem bios ) 2>&1 )
+expect_rc "preflight: a BIOS install on a UEFI console is refused" 1 $?
+expect_in "preflight: and says the loader would not start" "does not start" "$out"
+
+out=$( ( is_block_device() { return 0; }; mount() { return 1; }; RUN_DIR=$tmp; esp_mount_problem /dev/vda1 ) 2>&1 )
+expect_rc "preflight: an ESP that cannot be mounted as FAT is refused" 1 $?
+expect_in "preflight: and says the boot files would have nowhere to go" "nowhere to go" "$out"
+( is_block_device() { return 0; }; mount() { return 0; }; umount() { return 0; }; RUN_DIR=$tmp; esp_mount_problem /dev/vda1 ) >/dev/null 2>&1
+expect_rc "preflight: a readable ESP passes" 0 $?
+
+# The bootloader check has to ask about the ESP, not only the firmware.
+out=$( ( TARGET_MODE=partition ESP_PART=/dev/vda1
+         :
+         firmware_booted_uefi() { return 0; }
+         esp_problem() { return 0; }
+         esp_room_problem() { return 0; }
+         esp_mount_problem() { printf 'the ESP is not readable as FAT'; return 1; }
+         bootloader_problem uefi ) 2>&1 )
+expect_rc "preflight: bootloader_problem carries the ESP's refusal" 1 $?
+expect_in "preflight: with the ESP's own sentence" "not readable as FAT" "$out"
+
+# validate_install_plan is the one gate the partition phase reads. Each answer
+# it refuses stops before target_problem, the layout, the ESP or the partition.
+( TARGET_MODE=disk DISK=/dev/vda FW=uefi ENCRYPT=0 KEEP_ESP=0 ADMIN_USER= ADMIN_PASSWORD=
+  target_problem() { return 0; }; disk_layout_problem() { return 0; }; bootloader_problem() { return 0; }
+  validate_install_plan ) >/dev/null 2>&1
+expect_rc "preflight: validate_install_plan refuses the empty admin answer" 1 $?
+( TARGET_MODE=disk DISK=/dev/vda FW=uefi ENCRYPT=0 KEEP_ESP=0 ADMIN_USER=otter-designer ADMIN_PASSWORD=short
+  target_problem() { return 0; }; disk_layout_problem() { return 0; }; bootloader_problem() { return 0; }
+  validate_install_plan ) >/dev/null 2>&1
+expect_rc "preflight: validate_install_plan refuses the short password" 1 $?
+out=$( ( TARGET_MODE=disk DISK=/dev/vda FW=uefi ENCRYPT=0 KEEP_ESP=0 ADMIN_USER=otter-designer ADMIN_PASSWORD=ottertest123
+         target_problem() { printf 'it has partitions mounted'; return 1; }
+         disk_layout_problem() { return 0; }; bootloader_problem() { return 0; }
+         validate_install_plan ) 2>&1 )
+expect_rc "preflight: a target that cannot be written stops the run" 1 $?
+expect_in "preflight: with target_problem's sentence" "partitions mounted" "$out"
+out=$( ( TARGET_MODE=space DISK=/dev/vda FREE_SIZE=4G FW=uefi ENCRYPT=0 ADMIN_USER=otter-designer ADMIN_PASSWORD=ottertest123
+         free_space_problem() { printf 'the disk has no free space to install into'; return 1; }
+         bootloader_problem() { return 0; }
+         validate_install_plan ) 2>&1 )
+expect_rc "preflight: a free-space install is checked before the table changes" 1 $?
+expect_in "preflight: with free_space_problem's sentence" "no free space" "$out"
+( TARGET_MODE=disk DISK=/dev/vda FW=uefi ENCRYPT=0 KEEP_ESP=0 ADMIN_USER=otter-designer ADMIN_PASSWORD=ottertest123
+  target_problem() { return 0; }; disk_layout_problem() { return 0; }; bootloader_problem() { return 0; }
+  validate_install_plan ) >/dev/null 2>&1
+expect_rc "preflight: a plan with nothing wrong passes" 0 $?
+
+# And the phase reads it before it writes, not after.
+order=$(awk '/^phase_partition\(\)/,/^}/ {
+    if ($0 ~ /validate_install_plan/) print "check"
+    if ($0 ~ /WROTE_DISK=1/) print "write"
+    if ($0 ~ /prepare_target/) print "partition"
+}' "$here/../otter-installer")
+expect_eq "preflight: the partition phase validates before the first write" "check
+write
+partition" "$order"
+
+order=$(awk '/^main\(\)/,/^}/ {
+    if ($0 ~ /validate_admin_answer/) print "check"
+    if ($0 ~ /choose_target/) print "question"
+}' "$here/../otter-installer" | uniq)
+expect_eq "preflight: the admin answer is checked before the disk question" "check
+question" "$order"
+
+# --- a resume only continues the install on the target it was given ---------
+#
+# The search is over partitions, and a device name does not survive a reboot:
+# the scope is the device this run named, and a root found anywhere else is a
+# refusal instead of a continued install on the wrong disk (CHA-236).
+
+( TARGET_ARG=/dev/vda
+  device_attrs() { return 1; }
+  lsblk() { case "${*: -1}" in /dev/vda*) printf 'vda\n' ;; *) printf 'vdb\n' ;; esac; }
+  target_scope_problem /dev/vda2 ) >/dev/null 2>&1
+expect_rc "resume: a root on the named disk is in scope" 0 $?
+out=$( ( TARGET_ARG=/dev/vda
+         device_attrs() { return 1; }
+         lsblk() { printf 'vdb\n'; }
+         target_scope_problem /dev/vdb2 ) 2>&1 )
+expect_rc "resume: a root on another disk is out of scope" 1 $?
+expect_in "resume: and says where it is" "not on the target" "$out"
+( TARGET_ARG=/dev/vda3
+  device_attrs() { [[ $1 == /dev/vda3 ]] && DEV_TYPE=part
+                  [[ $1 == /dev/vda4 ]] && DEV_TYPE=part
+                  return 0; }
+  target_scope_problem /dev/vda3 ) >/dev/null 2>&1
+expect_rc "resume: the named partition is in scope" 0 $?
+( TARGET_ARG=/dev/vda3
+  device_attrs() { DEV_TYPE=part; return 0; }
+  target_scope_problem /dev/vda4 ) >/dev/null 2>&1
+expect_rc "resume: another partition is out of scope" 1 $?
+
+# probe_install refuses, and never mounts, a root that came back off-target.
+: >"$tmp/probe-mounted"
+out=$( ( TARGET_ARG=/dev/vda
+         resume_candidates() { printf '/dev/vdb2\n'; }
+         target_scope_problem() { printf 'the install found is on /dev/vdb2, not on the target /dev/vda'; return 1; }
+         mount_existing_install() { printf 'mounted\n' >>"$tmp/probe-mounted"; return 0; }
+         probe_install ) 2>&1 )
+expect_rc "resume: an off-target root refuses the resume" 1 $?
+expect_in "resume: and names the target it was given" "not on the target /dev/vda" "$out"
+expect_eq "resume: and nothing is mounted" "" "$(cat "$tmp/probe-mounted")"
+
+# The same holds after the mount: the install that was mounted is the one that
+# has to be on the target the run named.
+out=$( ( TARGET_ARG=/dev/vda
+         device_attrs() { return 1; }
+         lsblk() { case "${*: -1}" in /dev/vda*) printf 'vda\n' ;; *) printf 'vdb\n' ;; esac; }
+         resume_candidates() { printf '/dev/vda2\n'; }
+         mount_existing_install() { ROOT_PART=/dev/vdb2; DISK=/dev/vdb; return 0; }
+         KEEP_ESP_ARG=0
+         probe_install ) 2>&1 )
+expect_rc "resume: a mount that settled on another disk is refused" 1 $?
+expect_in "resume: and says where it landed" "not on the target" "$out"
+
+# --- a failed run closes what it opened ------------------------------------
+#
+# The mapping stayed open after a failure and blocked the retry. The target is
+# unmounted first - a mounted filesystem keeps the mapper busy - and the close
+# names the device it removed (CHA-239).
+
+log=$tmp/cleanup.log
+: >"$log"
+( mountpoint() { return 0; }
+  umount() { printf 'umount\n' >>"$log"; }
+  luks_close() { printf 'close\n' >>"$log"; }
+  TARGET=/mnt cleanup_target )
+expect_eq "cleanup: the target is unmounted before the mapper closes" "umount
+close" "$(cat "$log")"
+: >"$log"
+( mountpoint() { return 1; }
+  umount() { printf 'umount\n' >>"$log"; }
+  luks_close() { printf 'close\n' >>"$log"; }
+  TARGET=/mnt cleanup_target )
+expect_eq "cleanup: an unmounted target only closes the mapper" "close" "$(cat "$log")"
+
+cryptbin=$tmp/cryptbin
+install -d "$cryptbin"
+printf '#!/bin/sh\nexit 0\n' >"$cryptbin/cryptsetup"
+chmod 0755 "$cryptbin/cryptsetup"
+out=$( ( PATH=$cryptbin:$PATH; CRYPT_OPEN=1; luks_close; printf '\nopen=%s' "$CRYPT_OPEN" ) 2>&1 )
+expect_in "cleanup: the closed mapper is named" "closed and removed /dev/mapper/otter" "$out"
+expect_in "cleanup: and the run no longer holds it" "open=0" "$out"
+printf '#!/bin/sh\nexit 1\n' >"$cryptbin/cryptsetup"
+out=$( ( PATH=$cryptbin:$PATH; CRYPT_OPEN=1; luks_close; printf '\nopen=%s' "$CRYPT_OPEN" ) 2>&1 )
+expect_in "cleanup: a close that fails keeps the fact and names the command" "cryptsetup close otter" "$out"
+expect_in "cleanup: and the mapper is still this run's to close" "open=1" "$out"
+
+# on_exit is the path every failure and signal takes; it must run the release.
+expect_in "cleanup: on_exit releases the target on the way out" "cleanup_target" \
+    "$(awk '/^on_exit\(\)/,/^}/' "$here/../otter-installer")"
+
+# The passphrase for a new container is collected before the write, and the
+# partition phase reuses it instead of asking a second time.
+( ENCRYPT=0; needs_new_passphrase ) >/dev/null 2>&1
+expect_rc "encrypt: no container means no new passphrase" 1 $?
+( ENCRYPT=1 TARGET_MODE=disk; luks_mapping_open() { return 1; }; needs_new_passphrase ) >/dev/null 2>&1
+expect_rc "encrypt: a whole-disk run creates a new container" 0 $?
+( ENCRYPT=1 TARGET_MODE=disk; luks_mapping_open() { return 0; }; needs_new_passphrase ) >/dev/null 2>&1
+expect_rc "encrypt: a resumed container is already open, so nothing is asked" 1 $?
+( ENCRYPT=1 TARGET_MODE=partition ROOT_PART=/dev/vda6
+  luks_mapping_open() { return 1; }; is_otter_luks() { return 0; }
+  needs_new_passphrase ) >/dev/null 2>&1
+expect_rc "encrypt: an existing Otter container is opened with its own passphrase" 1 $?
+
+pf=$tmp/luks.passphrase
+printf 'existing-passphrase' >"$pf"
+( AUTO=1 OTTER_LUKS_PASSPHRASE= LUKS_PASSPHRASE_FILE=$pf; luks_read_new_passphrase ) >/dev/null 2>&1
+expect_rc "encrypt: a passphrase the preflight stored is reused, not asked for" 0 $?
+
+# A record that carries no admin name is repaired with the default rather than
+# resumed with an empty account (it cannot have been created: useradd refuses
+# the empty name).
+printf 'version=4\ntarget=/dev/vdb2\ntarget_mode=disk\ndisk=/dev/vdb\nesp=\nfirmware=uefi\nrole=server\nhostname=otter\nadmin_user=\nencrypted=no\nkeep_esp=no\nroot_partuuid=\ncompleted=base\nfailed=configure\nstarted=\nupdated=\n' \
+    >"$TARGET/$STATE_FILE_NAME"
+ROOT_PART='' TARGET_MODE='' DISK='' ESP_PART='' FW='' ROLE='' HOSTNAME='' ADMIN_USER='' COMPLETED=()
+state_load 2>"$tmp/state.err"
+expect_rc "state: a record with no admin name still loads" 0 $?
+expect_eq "state: and adopts the installer's default account" otter "$ADMIN_USER"
+expect_in "state: saying so" "no administrator name" "$(cat "$tmp/state.err")"
+
+
 # A kernel package's preset can build UKIs onto the ESP; a UKI is a second boot
 # entry whose command line has no cryptdevice=, so an encrypted install must not
 # leave one there.
