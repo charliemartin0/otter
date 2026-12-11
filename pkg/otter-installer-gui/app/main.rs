@@ -2377,7 +2377,15 @@ mod tests {
         raw.as_object_mut()
             .expect("a document is an object")
             .remove("keyboard");
-        let facts: Facts = serde_json::from_value(raw).expect("the document parses");
+        let parsed: Facts = serde_json::from_value(raw).expect("the document parses");
+        assert!(
+            parsed.keyboard.layout.is_empty() && parsed.keyboard.choices.is_empty(),
+            "a document without the key parses as no fact at all"
+        );
+        // The blank disk the flow needs, because a document whose disks are all
+        // refused stops on the plan screen before any question is asked.
+        let mut facts = facts_with_blank_disk();
+        facts.keyboard = Keyboard::default();
         let mut s = State::with_facts(facts);
         assert!(!s.keyboard_offered());
         s.next();
@@ -2427,7 +2435,11 @@ mod tests {
     fn a_machine_with_no_link_is_asked_for_one_before_the_disk() {
         let mut s = State::with_facts(facts_without_a_link());
         assert_eq!(s.screen, Screen::Network, "the console asks the link first");
-        assert_eq!(s.steps(), 5, "the link is a step of its own when it is asked");
+        assert_eq!(
+            s.steps(),
+            6,
+            "the link is a step of its own when it is asked, and the keyboard is one too"
+        );
         assert_eq!(s.step(), 1);
         s.next();
         assert_eq!(s.screen, Screen::Plan);
@@ -2437,10 +2449,13 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_with_a_link_is_asked_nothing_and_keeps_the_four_steps() {
+    fn a_machine_with_a_link_is_asked_nothing_and_keeps_the_five_steps() {
         let s = State::with_facts(facts_with_blank_disk());
         assert_eq!(s.screen, Screen::Plan);
-        assert_eq!(s.steps(), 4);
+        // disk, role, keyboard layout, then the passphrase (or the confirm
+        // screen in its place) and the install: five since the layout is asked
+        // (CHA-172), and one more again when the machine has no link.
+        assert_eq!(s.steps(), 5);
         assert!(!s.network_missing());
         assert!(
             !s.install_args().contains(&"--wifi".to_string()),
