@@ -289,6 +289,24 @@ expect_in "firmware: a radio-less server must not carry the Wi-Fi families" \
     "firmware that follows the hardware, not the role" \
     "$(sed -n '/^assert_server_firmware()/,/^}/p' "$here/../lib/firmware.sh")"
 
+for radio in no yes; do
+    script=$(
+        set -u
+        has_wireless_hardware() { [[ $radio == yes ]]; }
+        assert_wifi_firmware() { :; }
+        in_target() { command cat; }
+        info() { :; }
+        assert_server_firmware
+    )
+    expect_rc "server firmware: $radio radio audit expands without positional arguments" 0 $?
+    expect_in "server firmware: $radio radio audit checks target firmware at runtime" \
+        'family() { [[ -d /usr/lib/firmware/$1 ]] && [[ -n $(ls -A "/usr/lib/firmware/$1" 2>/dev/null) ]]; }' "$script"
+    expect_in "server firmware: $radio radio reaches the target" \
+        "if [[ $radio == yes ]]; then" "$script"
+    bash -n <<<"$script"
+    expect_rc "server firmware: $radio radio target script is valid" 0 $?
+done
+
 # --- the live network gate --------------------------------------------------
 # #135: the gate asked `otter-wifi status --quiet`, which needs a radio and
 # rejected the flag, so every install took the "no link" path and a wired-only

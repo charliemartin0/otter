@@ -237,7 +237,7 @@ fail() { printf 'ERROR: %s\n' "\$*" >&2; exit 3; }
 # whether the machine has a radio or not. A directory is the evidence: pacman's
 # database would say the package is there, and what nouveau and amdgpu read is
 # the file (zstd-compressed, so the family directory is the bar, as on a client).
-family() { [[ -d /usr/lib/firmware/$1 ]] && [[ -n $(ls -A "/usr/lib/firmware/$1" 2>/dev/null) ]]; }
+family() { [[ -d /usr/lib/firmware/\$1 ]] && [[ -n \$(ls -A "/usr/lib/firmware/\$1" 2>/dev/null) ]]; }
 for dir in nvidia amdgpu; do
     family "\$dir" ||
         fail "the server target has no \$dir firmware: a card of that family cannot initialise, and a machine whose only display is that card boots to a black screen"
