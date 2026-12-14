@@ -275,11 +275,23 @@ join_if_scripted() {
 # runs `push`, `pull` and `status` against them (docs/bookmarks.md). A server
 # without it could not hold a client's bookmarks; a client without it could not
 # give the runbook the two commands that survive a reinstall.
+#
+# Docker is on both role lists for the reason git, gh and aws are: a machine we
+# ship is a machine a person runs a container on, and which role it is does not
+# change that. `docker` is the engine; `docker-buildx` is an optdepend of it and
+# `docker-compose` is a package of its own, so pacman installs neither and the
+# set has to name both for `docker compose` and `docker buildx` to exist after
+# the install. docker.service is enabled in the configure phase (lib/target.sh,
+# with tailscaled) rather than started here, and nobody is added to the `docker`
+# group - the installer adds no supplementary group to anybody - so `docker` is
+# `sudo docker`. Rootless podman stays the kit's runtime
+# (docs/design/server-role.md); nothing here replaces it.
 server_role_packages() {
     printf '%s\n' \
         git ripgrep fd \
         otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-bookmarks \
-        otter-update otter-panel github-cli aws-cli-v2 otter-twg
+        otter-update otter-panel github-cli aws-cli-v2 otter-twg \
+        docker docker-buildx docker-compose
 }
 
 server_install_holt() {
@@ -462,6 +474,7 @@ Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   secrets   sudo otter-secret list         (what this machine stores; never a value)
   aws       aws --version                  (AWS CLI v2; the kit's profiles come from: sudo otter-secret set aws-config)
   atlassian twg doctor                     (Teamwork Graph CLI; run twg login yourself, it stores no token)
+  docker    sudo docker ps                 (Docker Engine, compose and buildx; docker.service is enabled at boot)
   updates   sudo otter-update apply        (packages first, then the kit image)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf
@@ -498,11 +511,18 @@ cleanup_live_mounts() {
 # Otter VM test boots UEFI, which needs OVMF from edk2-ovmf. No libvirt and no
 # virt-manager: a management layer is a separate decision, and QEMU alone boots
 # an ISO.
+#
+# docker, docker-buildx and docker-compose are the trio the server's list also
+# carries, and for the same reason: a client is a machine a person works on, and
+# that includes building and running a container. docker.service is enabled with
+# tailscaled in the configure phase; the admin is in wheel and kvm, not docker,
+# so `docker` is `sudo docker` here too.
 client_role_packages() {
     printf '%s\n' git ripgrep fd \
         otter-client otter-apps otter-bookmarks \
         otter-update otter-wifi github-cli aws-cli-v2 otter-twg \
-        qemu-desktop edk2-ovmf
+        qemu-desktop edk2-ovmf \
+        docker docker-buildx docker-compose
 }
 
 client_install_packages() {
@@ -606,6 +626,7 @@ Otter client - role: client, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   github    gh auth login            (GitHub CLI; it stores no token for you)
   aws       aws --version            (AWS CLI v2; the kit's profiles come from: sudo otter-secret set aws-config)
   atlassian twg doctor               (Teamwork Graph CLI; run twg login yourself, it stores no token)
+  docker    sudo docker ps           (Docker Engine, compose and buildx; docker.service is enabled at boot)
   health    otter-client doctor
   config    /etc/otter/host.conf
 

@@ -1,7 +1,7 @@
 # otter-branding
 
 The Otter desktop identity: a graphite UI, one copper accent used only for focus
-and selection, and thirty public-domain paintings rotating behind everything.
+and selection, and twenty-six public-domain paintings rotating behind everything.
 
 It is built **on** Breeze rather than in front of it. The palette recolours
 Breeze's own style, icons and decorations; nothing here patches a Breeze SVG, so
@@ -15,7 +15,7 @@ a Plasma upgrade is a non-event.
 | Colour scheme | **Otter** (dark) and **Otter Light** |
 | Icons, style, decoration | Breeze, recoloured by the scheme |
 | Fonts | Inter for the interface, JetBrains Mono for the terminal |
-| Wallpaper | `/usr/share/wallpapers/Otter` — 30 works, one hour each, random order, read through `/usr/share/backgrounds/otter` |
+| Wallpaper | `/usr/share/wallpapers/Otter` — 26 works, one hour each, random order, read through `/usr/share/backgrounds/otter` |
 | Login screen | the **Otter** SDDM theme (`/etc/sddm.conf.d/20-otter-theme.conf`) |
 | Lock screen | an **Otter** painting (`/etc/xdg/kscreenlockerrc`) |
 | Terminal | **kitty**, with the system-wide config this package ships |

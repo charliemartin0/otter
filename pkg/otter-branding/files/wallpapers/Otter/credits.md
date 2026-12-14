@@ -14,14 +14,12 @@ the images against, one for one.
 | 03-caspar-david-friedrich-sea-shore-in-moonlight.jpg | Sea Shore in Moonlight | Caspar David Friedrich | 1835-1836 | https://commons.wikimedia.org/wiki/File:Caspar_David_Friedrich_-_Küste_bei_Mondschein_2.jpg | Public domain (Wikimedia Commons) |
 | 04-frans-post-a-brazilian-landscape.jpg | A Brazilian Landscape | Frans Post | 1650 | https://www.metmuseum.org/art/collection/search/437323 | CC0 (Met Open Access) |
 | 05-johan-christian-dahl-view-over-hallingdal.jpg | View over Hallingdal | Johan Christian Dahl | 1844 | https://www.metmuseum.org/art/collection/search/441967 | CC0 (Met Open Access) |
-| 06-james-mcneill-whistler-nocturne-in-black-and-gol.jpg | Nocturne in Black and Gold — The Falling Rocket | James McNeill Whistler | 1875 | https://commons.wikimedia.org/wiki/File:Whistler-Nocturne_in_black_and_gold.jpg | Public domain (Wikimedia Commons) |
 | 07-joseph-vernet-harbor-scene-with-a-grotto-and-fis.jpg | Harbor Scene with a Grotto and Fishermen Hauling in Nets | Joseph Vernet | n.d. | https://www.metmuseum.org/art/collection/search/437886 | CC0 (Met Open Access) |
 | 08-ivan-konstantinovich-aivazovsky-hovhannes-aivazi.jpg | Ship by Moonlight | Ivan Konstantinovich Aivazovsky (Hovhannes Aivazian) | n.d. | https://www.metmuseum.org/art/collection/search/437979 | CC0 (Met Open Access) |
 | 09-ivan-aivazovsky-storm-at-sea-on-a-moonlit-night.jpg | Storm at Sea on a Moonlit Night | Ivan Aivazovsky | before 1866 | https://commons.wikimedia.org/wiki/File:Storm_at_Sea_on_a_Moonlit_Night_(Aivazovsky).jpg | Public domain (Wikimedia Commons) |
 | 10-edwin-austin-abbey-dirge-of-the-three-queens.jpg | Dirge of the Three Queens | Edwin Austin Abbey | 1895 | https://www.metmuseum.org/art/collection/search/10042 | CC0 (Met Open Access) |
 | 11-johan-christian-dahl-an-eruption-of-vesuvius.jpg | An Eruption of Vesuvius | Johan Christian Dahl | 1824 | https://www.metmuseum.org/art/collection/search/438159 | CC0 (Met Open Access) |
 | 12-johan-christian-dahl-view-of-dresden-by-moonligh.jpg | View of Dresden by Moonlight | Johan Christian Dahl | 1839 | https://commons.wikimedia.org/wiki/File:Johan_Christian_Dahl_-_View_of_Dresden_by_Moonlight_-_Google_Art_Project.jpg | Public domain (Wikimedia Commons) |
-| 13-giovanni-di-francesco-del-cervelliera-portrait-o.jpg | Portrait of a Woman | Giovanni di Francesco del Cervelliera | ca. 1445 | https://www.metmuseum.org/art/collection/search/437859 | CC0 (Met Open Access) |
 | 14-charles-jacque-chasse-au-cerf.jpg | Chasse au Cerf | Charles Jacque | ca. 1853 | https://www.metmuseum.org/art/collection/search/834153 | CC0 (Met Open Access) |
 | 15-winslow-homer-moonlight-on-the-water.jpg | Moonlight on the Water | Winslow Homer | early 1890s | https://commons.wikimedia.org/wiki/File:Winslow_Homer_-_Moonlight_on_the_Water_(1890s).jpg | Public domain (Wikimedia Commons) |
 | 16-georges-seurat-courbevoie-factories-by-moonlight.jpg | Courbevoie: Factories by Moonlight | Georges Seurat | 1882–83 | https://www.metmuseum.org/art/collection/search/339760 | CC0 (Met Open Access) |
@@ -35,12 +33,10 @@ the images against, one for one.
 | 24-jan-miel-landscape-with-a-battle-between-two-ram.jpg | Landscape with a Battle between Two Rams | Jan Miel | ca. 1640 | https://www.metmuseum.org/art/collection/search/437084 | CC0 (Met Open Access) |
 | 25-georges-seurat-landscape-at-saint-ouen.jpg | Landscape at Saint-Ouen | Georges Seurat | 1878 or 1879 | https://www.metmuseum.org/art/collection/search/437657 | CC0 (Met Open Access) |
 | 26-bernardo-bellotto-vaprio-d-adda.jpg | Vaprio d'Adda | Bernardo Bellotto | 1744 | https://www.metmuseum.org/art/collection/search/435647 | CC0 (Met Open Access) |
-| 27-netherlandish-painter-portrait-of-a-surgeon.jpg | Portrait of a Surgeon | Netherlandish Painter | n.d. | https://www.metmuseum.org/art/collection/search/437208 | CC0 (Met Open Access) |
 | 28-gustave-courbet-the-fishing-boat.jpg | The Fishing Boat | Gustave Courbet | 1865 | https://www.metmuseum.org/art/collection/search/436012 | CC0 (Met Open Access) |
-| 29-henri-fantin-latour-portrait-of-a-woman.jpg | Portrait of a Woman | Henri Fantin-Latour | 1885 | https://www.metmuseum.org/art/collection/search/436295 | CC0 (Met Open Access) |
 | 30-joseph-vernet-moonlight.jpg | Moonlight | Joseph Vernet | n.d. | https://www.metmuseum.org/art/collection/search/339801 | CC0 (Met Open Access) |
 
-30 works.
+26 works.
 
 ## Notes for whoever touches the wallpaper path
 
@@ -51,5 +47,7 @@ the images against, one for one.
   wallpaper; the journal only says `Unknown or unsupported background type …
   inode/directory`. The package installs a symlink from the first path to the
   second.
-- Portrait-orientation works crop badly at 16:10 with crop-to-fill (the head
-  goes off the top). Prefer landscape works next time, or letterbox them.
+- Every work is landscape: portrait-orientation works crop badly at 16:10 with
+  crop-to-fill (the head goes off the top), so the four that were portrait are
+  no longer shipped, and a build check now refuses a portrait file in this
+  directory. Size a new work against the screen before adding it.

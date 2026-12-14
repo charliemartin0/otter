@@ -28,6 +28,10 @@ data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 stamp=$config_home/otter/launcher.stamp
 version=$(cat -- "$version_file" 2>/dev/null || printf 'unknown')
 quiet=0
+# What the last apply wrote into Vicinae's settings for the palette's hibernate
+# entry. It goes in the stamp so a forced apply can tell its own answer from one
+# the person set in Vicinae's window.
+recorded_hibernate=
 
 say() { ((quiet)) || printf '%s\n' "$*"; return 0; }
 warn() { printf 'otter-launcher: %s\n' "$*" >&2; }
@@ -69,6 +73,28 @@ wait_for_branding() {
 stamped_version() {
     [[ -f $stamp ]] || return 1
     sed -n 's/^version=//p' "$stamp" | head -n1
+}
+
+stamped_hibernate() {
+    [[ -f $stamp ]] || return 1
+    sed -n 's/^hibernate=//p' "$stamp" | head -n1
+}
+
+# Whether this machine can hibernate is logind's answer, not ours: it says "yes"
+# when a swap device is large enough to hold the image, "no" when there is none,
+# "na" when the kernel cannot hibernate at all, and "challenge" when the call is
+# allowed but needs authorization. It is the same interface Vicinae's own
+# capabilities check asks, except that check treats any reply at all as a yes, so
+# the palette would offer a Hibernate that only fails with a toast. Answering
+# "cannot tell" here means the entry stays off.
+hibernate_supported() {
+    local answer
+    command -v busctl >/dev/null || return 1
+    answer=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager CanHibernate 2>/dev/null) || return 1
+    answer=${answer#s \"}
+    answer=${answer%\"}
+    [[ $answer == yes || $answer == challenge ]]
 }
 
 config_import_path() {
@@ -126,33 +152,82 @@ palette_desktop() {
 }
 
 write_settings() {
-    local import settings
+    local import settings hibernate previous answer
     import=$(config_import_path)
     [[ -f $import ]] || die "missing config import $import"
     settings=$config_home/vicinae/settings.json
     install -d -m0755 "$config_home/vicinae"
-    if [[ ! -f $settings ]]; then
-        printf '{\n  "imports": ["%s"]\n}\n' "$import" >"$settings"
-        return 0
-    fi
-    if grep -F -q -- "$import" "$settings"; then
+    hibernate=off
+    hibernate_supported && hibernate=on
+    previous=$(stamped_hibernate || true)
+    if ! command -v python3 >/dev/null; then
+        warn "python3 is not installed; leaving $settings as it is"
         return 0
     fi
     # Keep whatever the person has written. The import is the defaults; keys
     # already in this file win, which is how Vicinae merges imports.
-    python3 - "$settings" "$import" <<'PY'
-import json, sys
-path, import_path = sys.argv[1], sys.argv[2]
-text = open(path).read()
-try:
-    data = json.loads(text)
-except json.JSONDecodeError:
-    sys.exit(f"otter-launcher: {path} is not JSON; not rewriting it")
+    answer=$(python3 - "$settings" "$import" "$hibernate" "$previous" <<'PY'
+import json, os, sys
+
+path, import_path, hibernate, previous = sys.argv[1:5]
+data = {}
+if os.path.exists(path):
+    text = open(path).read()
+    if text.strip():
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            sys.exit(f"otter-launcher: {path} is not JSON; not rewriting it")
+    if not isinstance(data, dict):
+        sys.exit(f"otter-launcher: {path} is not a JSON object; not rewriting it")
+
+before = json.dumps(data, sort_keys=True)
+
 imports = data.get("imports") or []
 if import_path not in imports:
     data["imports"] = [import_path, *imports]
-open(path, "w").write(json.dumps(data, indent=2) + "\n")
+
+
+def object_at(node, *keys):
+    """The nested object at keys, an empty dict where it is absent, or None
+    when something along the way is a value and not an object."""
+    for key in keys:
+        child = node.get(key)
+        if child is None:
+            return {}
+        if not isinstance(child, dict):
+            return None
+        node = child
+    return node
+
+
+# Hibernate is offered only where this machine can do it. That is a fact about
+# the machine, not a preference: the answer goes into the person's own settings
+# (which win over the import), and is only rewritten on a forced apply, where a
+# value that is not the one the last apply wrote is left alone.
+where = ("providers", "power", "entrypoints", "hibernate")
+if object_at(data, *where) is None:
+    sys.exit(f"otter-launcher: {path}: the power entry is not an object; not rewriting it")
+entry = data.setdefault("providers", {}).setdefault("power", {})
+entry = entry.setdefault("entrypoints", {}).setdefault("hibernate", {})
+current = entry.get("enabled")
+ours = previous in ("on", "off")
+wrote = False
+if current is None or (ours and current == (previous == "on")):
+    wanted = hibernate == "on"
+    wrote = current != wanted
+    entry["enabled"] = wanted
+
+after = json.dumps(data, sort_keys=True)
+if after != before:
+    open(path, "w").write(json.dumps(data, indent=2) + "\n")
+print(("wrote:" if wrote else "kept:") + ("on" if entry["enabled"] else "off"))
 PY
+    ) || return 0
+    case $answer in
+        wrote:*) recorded_hibernate=${answer#wrote:} ;;
+        *) recorded_hibernate=${previous:-} ;;
+    esac
 }
 
 # kglobalaccel lives in kwin. Writing the rc is what a fresh login reads;
@@ -269,7 +344,8 @@ start_server() {
 
 write_stamp() {
     install -d -m0755 "$config_home/otter"
-    printf 'version=%s\napplied=%s\n' "$version" "$(date -Is)" >"$stamp"
+    printf 'version=%s\napplied=%s\nhibernate=%s\n' \
+        "$version" "$(date -Is)" "$recorded_hibernate" >"$stamp"
 }
 
 cmd_apply() {
@@ -319,6 +395,11 @@ cmd_status() {
         printf 'server up\n'
     else
         printf 'server down\n'
+    fi
+    if hibernate_supported; then
+        printf 'hibernate offered\n'
+    else
+        printf 'hibernate not offered (logind says this machine cannot hibernate)\n'
     fi
 }
 
