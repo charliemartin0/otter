@@ -82,13 +82,16 @@ and pick **Breeze** in System Settings → Login Screen (SDDM), or remove
 
 ## System defaults, not user config
 
-Three things are shipped as `/etc/xdg` defaults so a fresh user gets them and a
+Four things are shipped as `/etc/xdg` defaults so a fresh user gets them and a
 person who prefers otherwise keeps their choice (the person's own
-`~/.config/kdeglobals`, `kwinrc` or `kscreenlockerrc` wins):
+`~/.config/kdeglobals`, `kwinrc`, `kscreenlockerrc` or `mimeapps.list` wins):
 
 - `kdeglobals` — the **Otter** global theme;
 - `kwinrc` — natural scrolling, and minimize, maximize, close on the right;
-- `kscreenlockerrc` — the lock-screen painting.
+- `kscreenlockerrc` — the lock-screen painting;
+- `mimeapps.list` — folders and the archive formats Luciole opens go to
+  Luciole's own desktop file (`extra/luciole` is the client's file manager;
+  Dolphin is not installed).
 
 ## Your own wallpaper folder
 

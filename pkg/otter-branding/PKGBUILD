@@ -28,6 +28,7 @@ optdepends=(
     'inter-font: the UI font'
     'ttf-jetbrains-mono: the terminal font'
     'konsole: the Otter profile and colour scheme'
+    'luciole: the file manager /etc/xdg/mimeapps.list names for folders and archives'
     'sddm: the login screen theme'
     'qt6-svg: SVG rendering for the splash and the mark'
 )
@@ -91,12 +92,17 @@ package() {
         "$pkgdir/etc/sddm.conf.d/20-otter-theme.conf"
 
     # System-wide defaults, one layer below the person's own config: the global
-    # theme, the lock-screen wallpaper, natural scrolling and the titlebar
-    # buttons are what a fresh user gets, and picking something else in System
-    # Settings keeps it.
+    # theme, the lock-screen wallpaper, natural scrolling, the titlebar buttons
+    # and the handler a folder opens in are what a fresh user gets, and picking
+    # something else in System Settings keeps it.
     install -Dm0644 "$_pkgroot/xdg/kdeglobals" "$pkgdir/etc/xdg/kdeglobals"
     install -Dm0644 "$_pkgroot/xdg/kwinrc" "$pkgdir/etc/xdg/kwinrc"
     install -Dm0644 "$_pkgroot/xdg/kscreenlockerrc" "$pkgdir/etc/xdg/kscreenlockerrc"
+    # The file manager: folders and the archives Luciole opens go to Luciole's
+    # own desktop file. This is the layer that made the handler explicit rather
+    # than "whichever desktop file advertises inode/directory" - with Dolphin
+    # gone, that answer would have been kate or zed.
+    install -Dm0644 "$_pkgroot/xdg/mimeapps.list" "$pkgdir/etc/xdg/mimeapps.list"
 
     # First-login application: the CLI, the version stamp it reads, and the
     # autostart entry that runs it exactly once per user.

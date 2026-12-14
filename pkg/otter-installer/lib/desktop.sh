@@ -148,8 +148,19 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 3; }
     fail "/usr/share/wayland-sessions/plasma.desktop is missing: SDDM would list no Wayland session"
 [[ -f /usr/share/xsessions/plasmax11.desktop ]] ||
     printf '  note: the Plasma X11 session file is absent (only the Wayland one is listed)\n'
-pacman -Q sddm plasma-desktop plasma-workspace pipewire wireplumber plasma-nm >/dev/null ||
-    fail "one of sddm, plasma-desktop, plasma-workspace, pipewire, wireplumber, plasma-nm is not installed"
+pacman -Q sddm plasma-desktop plasma-workspace pipewire wireplumber plasma-nm luciole >/dev/null ||
+    fail "one of sddm, plasma-desktop, plasma-workspace, pipewire, wireplumber, plasma-nm, luciole is not installed"
+if pacman -Q dolphin >/dev/null 2>&1; then
+    fail "dolphin is installed: the client's file manager is Luciole, and nothing in this list should bring Dolphin back"
+fi
+# The file manager has to be the one a folder opens in, and that is two files
+# agreeing: otter-branding's /etc/xdg/mimeapps.list names Luciole's desktop
+# file. Without it, inode/directory resolves to whichever installed desktop
+# file advertises it - on this client, kate or zed, a text editor.
+[[ -f /usr/share/applications/dev.noctalia.luciole.desktop ]] ||
+    fail "Luciole's desktop file is missing: the default handler would name a file that does not exist"
+grep -qs '^inode/directory=dev.noctalia.luciole.desktop$' /etc/xdg/mimeapps.list ||
+    fail "/etc/xdg/mimeapps.list does not name dev.noctalia.luciole.desktop for inode/directory: a folder would not open in the file manager"
 [[ -L /etc/systemd/system/display-manager.service ]] ||
     fail "display-manager.service is not enabled: the machine would boot to a text console"
 [[ $(readlink -f /etc/systemd/system/display-manager.service) == /usr/lib/systemd/system/sddm.service ]] ||
