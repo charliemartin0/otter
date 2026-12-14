@@ -61,10 +61,12 @@ STUB
     cat >"$dir"/bin/otter-installer <<'STUB'
 #!/usr/bin/env bash
 printf 'console installer\n'
+exit "${CASE_INSTALLER_STATUS:-0}"
 STUB
     chmod +x "$dir"/bin/*
     : >"$dir"/cage-plan
     : >"$dir"/launcher.log
+    : >"$dir"/input
     printf '%s\n' "$dir"
 }
 
@@ -108,7 +110,7 @@ run_launcher() {
         OTTER_GUI_SEAT_WAIT_TICKS=2 \
         OTTER_GUI_DRM_WAIT_TICKS=3 \
         "$@" \
-        bash "$launcher" </dev/null >"$dir/out" 2>&1
+        bash "$launcher" <"$dir/input" >"$dir/out" 2>&1
     # The success path ends in an interactive shell, so the status is the shell's,
     # not the launcher's; every assertion below reads the log or the output.
     return 0
@@ -232,6 +234,7 @@ check 'fallback: the window failure is what was printed' \
     has "$dir" 'the window could not run (cage exit 1).'
 check 'fallback: the sentence is unchanged' has "$dir" "$fallback_sentence"
 check 'fallback: the console installer took over' has "$dir" 'console installer'
+check 'fallback: an exit leaves a root shell on tty1' has "$dir" 'You are in a root shell on the live ISO.'
 check 'fallback: every card was tried' test "$(cage_calls "$dir")" = 2
 
 # 6. No DRM device at all: wait briefly for one, then fall back with the same
@@ -243,6 +246,13 @@ check 'no device: it waited and said so' has "$dir" 'no display device appeared 
 check 'no device: the sentence is unchanged' has "$dir" "$fallback_sentence"
 check 'no device: cage was never called' test "$(cage_calls "$dir")" = 0
 check 'no device: the console installer took over' has "$dir" 'console installer'
+check 'no device: an exit leaves a root shell on tty1' has "$dir" 'You are in a root shell on the live ISO.'
+
+dir=$(case_dir console-fails)
+printf 'echo shell-ready\nexit\n' >"$dir/input"
+run_launcher "$dir" CASE_INSTALLER_STATUS=7
+check 'console failure: status is reported' has "$dir" 'console installer exited with status 7'
+check 'console failure: the shell accepts commands' has "$dir" 'shell-ready'
 
 # 7. A framebuffer with no connectors is still the display when it is the
 #    console, and simpledrm is not filtered out for having no render node.

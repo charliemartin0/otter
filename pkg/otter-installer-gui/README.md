@@ -137,9 +137,21 @@ the console installer cannot start underneath it.
 - **If the window cannot start** — no seat, no display device, no Vulkan ICD —
   `otter-live-gui` falls back to the console installer on the same tty. A live
   medium whose window cannot draw must still be able to install a machine.
+  When that installer exits, the launcher leaves a root shell on tty1.
+  This fallback requires cage to exit; it cannot detect a frozen compositor or
+  a window that is running but invisible. Use tty2 in that case.
 - **A headless machine** never sees the window: the profile's console choice
   sends the console installer to the serial console, which is why that logic is
   still one place (`.bash_profile`).
+
+For a failed live boot, before stopping the service, collect
+`systemctl status otter-gui.service seatd.service --no-pager`,
+`journalctl -b -u otter-gui.service -u seatd.service --no-pager`, and
+`journalctl -b -k --no-pager`. Note the card and driver names and whether the
+launcher printed a cage exit or fallback message on tty1. The service sends its
+output to tty1, so its journal alone may not contain cage's diagnostics.
+Kernel GPU errors alone do not establish whether cage, the seat, or the
+installer window failed; a running but invisible window is also possible.
 
 ### The seat, and which display it picks (otter#175)
 
