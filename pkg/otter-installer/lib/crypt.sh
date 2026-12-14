@@ -118,11 +118,33 @@ encryption_default_for_role() {
     esac
 }
 
+# needs_new_passphrase -> 0 when the container this run is about to create has
+# no passphrase yet. A resumed install has the mapper open already, and a
+# partition target that already carries an Otter container is opened with the
+# passphrase it has (prepare_encrypted_root asks for it before it writes), so
+# neither is a new container.
+needs_new_passphrase() {
+    (( ${ENCRYPT:-0} )) || return 1
+    luks_mapping_open && return 1
+    if [[ ${TARGET_MODE:-disk} == partition && -n ${ROOT_PART:-} ]] && is_otter_luks "$ROOT_PART"; then
+        return 1
+    fi
+    return 0
+}
+
 # luks_read_new_passphrase: the passphrase for a container this run is about to
 # create. One entry, echo off - the same thing cryptsetup itself asks for;
 # --auto reads OTTER_LUKS_PASSPHRASE, because there is no console to type at.
+#
+# It is collected by the preflight before the disk is touched, and idempotent:
+# the partition phase finds the file the preflight stored and does not ask a
+# second time. Collecting it here is what keeps a too-short --auto passphrase
+# from being discovered after partition_disk has already run (CHA-235).
 luks_read_new_passphrase() {
     local first
+    if [[ -n ${LUKS_PASSPHRASE_FILE:-} && -s $LUKS_PASSPHRASE_FILE ]]; then
+        return 0
+    fi
     if (( ${AUTO:-0} )); then
         first=${OTTER_LUKS_PASSPHRASE:-}
         [[ -n $first ]] ||
@@ -190,13 +212,32 @@ luks_open() {
 }
 
 # luks_close: close the mapping if *this* run opened it. Called from the
-# partition phase before a fresh header is written, and from the reboot path.
+# partition phase before a fresh header is written, from the reboot path, and
+# from every failing exit path (cleanup_target): a mapping left open keeps the
+# container's block device in use, so the next run cannot open it again.
+#
+# It says what it closed, because "the mapper is gone" is the difference between
+# a retry that works and one that fails on a device still in use (CHA-239).
 # Never fails: it runs where a failure would mask the real one.
 luks_close() {
     ((CRYPT_OPEN)) || return 0
-    cryptsetup close "$CRYPT_NAME" 2>/dev/null || true
-    udevadm settle 2>/dev/null || true
-    CRYPT_OPEN=0
+    local try
+    # A close can lose a race with the child an interrupt has just signalled:
+    # it still holds the filesystem open, so retry for a moment before saying
+    # the mapping survived (cleanup_target explains the window).
+    for try in 1 2 3 4 5; do
+        if cryptsetup close "$CRYPT_NAME" 2>/dev/null; then
+            CRYPT_OPEN=0
+            udevadm settle 2>/dev/null || true
+            info "encrypt: closed and removed /dev/mapper/$CRYPT_NAME"
+            return 0
+        fi
+        (( try < 5 )) || break
+        udevadm settle 2>/dev/null || true
+        sleep 0.5
+    done
+    warn "/dev/mapper/$CRYPT_NAME is still open: something is using it (often a filesystem still mounted through it). Unmount it and run: cryptsetup close $CRYPT_NAME"
+    return 0
 }
 
 # has_root_filesystem <dev> -> 0 when something on that device is a filesystem.

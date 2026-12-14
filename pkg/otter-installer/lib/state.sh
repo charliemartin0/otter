@@ -221,6 +221,16 @@ state_load() {
         *) TARGET_MODE=disk ;;
     esac
     [[ -n $DISK && -n $FW && -n $ROLE && -n $HOSTNAME ]] || return 1
+    # An empty admin_user cannot name an account: `useradd` refuses it, so a
+    # record carrying one was written by a run that never got past `configure`.
+    # The installer's default is the only account such a record can mean, so it
+    # is adopted (and the next save records it) instead of refusing a resume of
+    # a half-finished disk - or, worse, continuing with the empty name and
+    # dying in `configure` after the disk had already been written (CHA-237).
+    if [[ -z $ADMIN_USER ]]; then
+        ADMIN_USER=${ADMIN_USER_ARG:-${OTTER_ADMIN_USER:-otter}}
+        warn "the install record carries no administrator name; continuing with '$ADMIN_USER'"
+    fi
     STATE_LOADED=1
     return 0
 }

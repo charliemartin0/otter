@@ -105,10 +105,12 @@ bootloader) and ends on a screen that says what the machine does next.
                       in the environment (never argv, never echoed).
                       Without a link and without this, a console install asks
                       for the network; a wired machine is asked nothing.
-  --admin-user NAME   the human account (default: otter).
-  --admin-password V  its initial password. Default: one is generated and shown
-                      once at the end; OTTER_ADMIN_PASSWORD is the safer way to
-                      pass it (argv is visible to ps).
+  --admin-user NAME   the human account (default: otter). An empty or unusable
+                      name is refused before the disk question.
+  --admin-password V  its initial password, at least 8 characters and no line
+                      break. Default: one is generated and shown once at the
+                      end; OTTER_ADMIN_PASSWORD is the safer way to pass it
+                      (argv is visible to ps).
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
   --encrypt           put the root filesystem inside a LUKS2 container instead
@@ -132,6 +134,11 @@ bootloader) and ends on a screen that says what the machine does next.
   --takeover          take over from an installer already running on another
                       console (refused once that one has started writing).
   -h, --help          this text
+
+Every answer and every requirement is read before the first byte is written:
+the admin account and password, the root passphrase when this run creates the
+container, the layout the disk will get, and the loader the firmware has to
+start. A run that cannot finish therefore changes nothing.
 
 The escape hatch: exit this program (Ctrl-D answers the question it is on) and
 the console is a plain root shell on the live ISO; run otter-installer again from there.

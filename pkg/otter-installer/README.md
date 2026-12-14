@@ -84,6 +84,44 @@ same file - one lsblk line per device, no writes - and it is re-read by
 that changed while the questions were being answered is refused rather than
 formatted.
 
+## The preflight: nothing is written until every answer is known
+
+The partition phase is the one phase that cannot be undone, so every refusal is
+read before it: `validate_admin_answer` at the disk question, `validate_answers`
+in a resume, and `validate_install_plan` before the plan screen and again at the
+top of `phase_partition`. Together they cover
+
+- the admin account (`admin_name_problem`): an empty or invalid name, `root` or
+  `otter-agent`, is refused rather than left for `useradd` after the erasure
+  (CHA-237). `validate_username`'s returns are explicit for the same reason: a
+  bare chain of tests answered with its last one, so every name `getent` did not
+  know - the empty one included - was "valid";
+- the supplied admin password (`admin_password_problem`): at least 8 characters
+  and no line break, which `chpasswd` would read as a second account;
+- the root passphrase (`needs_new_passphrase`, `luks_read_new_passphrase`): one
+  the run creates is collected and checked here, before `sgdisk`, and the
+  partition phase reuses the file instead of asking after the erasure;
+- the layout (`disk_layout_problem`, `keeping_esp_problem`,
+  `free_space_problem`): the fixed whole-disk layout against the disk's size,
+  the takeover's own rehearsal, and the free space the new partition needs;
+- the loader (`bootloader_problem`): the firmware the console booted, an ESP
+  that can be mounted as FAT, its room, and the live medium's kernel pair for a
+  takeover. `assert_boot` still reads the finished disk; this reads the same
+  requirements while nothing has been written.
+
+A failure after that is a phase failure (a mirror, a kernel build), and the disk
+keeps the phases that finished. Every failing exit path - `die`, a signal, a
+phase failure - unmounts the target and closes the mapper it opened
+(`cleanup_target`, `luks_close`), and says which device it removed: a mapping
+left open keeps the container busy and blocks the retry (CHA-239). A finished
+install with `--no-reboot` is the one release that stays mounted, because the
+screen says it is.
+
+A `--target` run only resumes the install on the device it named
+(`probe_install`, `target_scope_problem`): the search is narrowed to that disk,
+and a root that came back from anywhere else is refused instead of continued
+(CHA-236).
+
 ## What it installs
 
 A GPT disk in the layout the firmware booted under, or - alongside - the
@@ -493,6 +531,9 @@ can drift from the phase machine, because neither of them is one.
 ## Tests
 
 `tests/run.sh` covers what can be wrong before a disk is touched: the
+preflight (the admin name and password, the layout floor, the firmware and ESP
+requirements, the passphrase collected before the write, the target scope of a
+resume, and the cleanup order on the way out), the
 firmware-to-layout decision, both loader entry formats (systemd-boot paths are
 relative to the ESP, GRUB's to the root filesystem), an encrypted root's
 command line and initramfs hooks, the client's firmware

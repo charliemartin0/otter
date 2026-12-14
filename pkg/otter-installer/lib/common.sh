@@ -109,11 +109,17 @@ validate_hostname() {
     [[ $name =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ ]]
 }
 
+# validate_username <name> -> 0 when `useradd` here would accept it.
+#
+# The returns are explicit: without them the function answered with the status
+# of its *last* test, so every name getent did not know - the empty name, an
+# upper-case one, `root` itself - was "valid", and the failure only arrived from
+# `useradd` in the configure phase, after the disk had been written (CHA-237).
 validate_username() {
     local name=$1
     [[ ${#name} -le 32 ]] || return 1
-    [[ $name =~ ^[a-z_][a-z0-9_-]*$ ]]
-    [[ $name != root && $name != otter-agent ]]
+    [[ $name =~ ^[a-z_][a-z0-9_-]*$ ]] || return 1
+    [[ $name != root && $name != otter-agent ]] || return 1
     ! getent passwd "$name" >/dev/null 2>&1
 }
 

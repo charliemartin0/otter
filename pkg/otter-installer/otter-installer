@@ -156,10 +156,12 @@ bootloader) and ends on a screen that says what the machine does next.
                       in the environment (never argv, never echoed).
                       Without a link and without this, a console install asks
                       for the network; a wired machine is asked nothing.
-  --admin-user NAME   the human account (default: otter).
-  --admin-password V  its initial password. Default: one is generated and shown
-                      once at the end; OTTER_ADMIN_PASSWORD is the safer way to
-                      pass it (argv is visible to ps).
+  --admin-user NAME   the human account (default: otter). An empty or unusable
+                      name is refused before the disk question.
+  --admin-password V  its initial password, at least 8 characters and no line
+                      break. Default: one is generated and shown once at the
+                      end; OTTER_ADMIN_PASSWORD is the safer way to pass it
+                      (argv is visible to ps).
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
   --encrypt           put the root filesystem inside a LUKS2 container instead
@@ -183,6 +185,11 @@ bootloader) and ends on a screen that says what the machine does next.
   --takeover          take over from an installer already running on another
                       console (refused once that one has started writing).
   -h, --help          this text
+
+Every answer and every requirement is read before the first byte is written:
+the admin account and password, the root passphrase when this run creates the
+container, the layout the disk will get, and the loader the firmware has to
+start. A run that cannot finish therefore changes nothing.
 
 The escape hatch: exit this program (Ctrl-D answers the question it is on) and
 the console is a plain root shell on the live ISO; run $prog again from there.
@@ -298,9 +305,18 @@ set_phase() {
 }
 
 on_exit() {
-    local rc=$?
+    local rc=$? keep_mount=0
     ts_stop
     cleanup_live_mounts
+    # Every way out of a failed run closes what it opened: the root is mounted
+    # through /dev/mapper/otter, so it is unmounted first and the mapping is
+    # closed and named. A finished install with --no-reboot is the one release
+    # that stays: the screen has just promised the system is mounted at
+    # $TARGET for the person to look at.
+    if ((rc == 0 && NO_REBOOT)) && phase_is_done 'done'; then
+        keep_mount=1
+    fi
+    ((keep_mount)) || cleanup_target
     luks_forget_passphrase
 
     if (( rc != 0 )) && [[ -n $CURRENT_PHASE ]] && mountpoint -q "$TARGET"; then
@@ -866,6 +882,10 @@ phase_title() {
 }
 
 phase_partition() {
+    # The last gate: every refusal is read again here, before the first byte is
+    # written. The partition table is the one thing this installer cannot put
+    # back (CHA-235).
+    validate_install_plan
     WROTE_DISK=1
     say "  $DISK: $(plan_firmware_summary "$FW")"
     prepare_target "$FW"
@@ -1129,7 +1149,7 @@ maybe_reboot() {
     if [[ -t 0 ]]; then
         trap 'cancelled=1' INT
         sleep 30 || true
-        trap - INT
+        trap 'exit 130' INT
     fi
     if (( cancelled )); then
         say ""
@@ -1204,44 +1224,8 @@ resume_screen() {
 # ---------------------------------------------------------------------------
 # Finding an install that is already there.
 
-# probe_install -> 0 when exactly one otter root in scope carries a state file;
-# $TARGET is then mounted and the state loaded.
-#
-# The search is over partitions, not disks: an otter root may be one partition
-# among several on a disk that belongs to another system. Two otter roots are a
-# refusal, not a guess - picking one at random is how a resume would continue
-# the wrong machine.
-probe_install() {
-    local -a parts=()
-    local detail
-    mapfile -t parts < <(resume_candidates ${TARGET_ARG:+"$TARGET_ARG"})
-    ((${#parts[@]})) || return 1
-    if ((${#parts[@]} > 1)); then
-        detail=$(otter_root_parts | sed 's/^/    /')
-        die "$((${#parts[@]})) partitions carry an otter root, so a resume would have to guess:
-$detail
-    Pass the one to continue with: $prog --resume --target /dev/..."
-    fi
-    mount_existing_install "${parts[0]}" || return 1
-    # The record is only this run's plan when it describes the same layout. A
-    # whole-disk --keep-esp run over an install that went into one partition of
-    # that disk is a new plan, not a resume: the takeover deletes the partition
-    # the record names. Forgetting it here is what lets the window's own command
-    # line (--auto --disk … --keep-esp --encrypt, no --force) reach a real
-    # install instead of dying on a plan it cannot continue (otter#185).
-    if recorded_plan_superseded; then
-        say ""
-        say "  ${B}Recorded plan superseded${N}"
-        say "  The install on this disk went into $ROOT_PART, beside what is on it."
-        say "  This run replaces that layout with --keep-esp: partition 1 is kept and"
-        say "  every other partition is deleted, so that record cannot be continued."
-        say "  It is dropped, and the install starts from the partition phase."
-        state_forget
-        umount -R -- "$TARGET" 2>/dev/null || true
-        return 1
-    fi
-    return 0
-}
+# Finding an install is lib/target.sh's (probe_install), next to the partition
+# search and mount it uses, so the target scope is one rule a test can read.
 
 # ---------------------------------------------------------------------------
 
@@ -1345,12 +1329,26 @@ main() {
         return 0
     fi
 
+    # The admin answer is the one the console never asks: it comes from a flag,
+    # the environment or a record. It is refused here, before the disk question
+    # and before --auto can reach a disk, because an account that cannot be
+    # created is a run that cannot finish (CHA-237).
+    if [[ -n $ADMIN_USER_ARG ]]; then
+        ADMIN_USER=$ADMIN_USER_ARG
+        validate_admin_answer
+    fi
+
     if (( ! AUTO )) && [[ ! -t 0 ]]; then
         die "no console is attached, so there is nobody to answer the questions.
     Run '$prog --auto' for an unattended install (same defaults, same code path)."
     fi
 
     trap on_exit EXIT
+    # A signal is an exit path too: die's status or the signal's, the EXIT trap
+    # above still releases the target and the mapper it opened (CHA-239).
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
     require_root
     require_tools
@@ -1410,6 +1408,7 @@ main() {
         if [[ -z $(phase_next) && -z $ONLY_PHASE ]] && (( ! FORCE )); then
             already_installed_screen
             umount -R -- "$TARGET" 2>/dev/null || true
+            luks_close
             exit 0
         fi
 
@@ -1436,6 +1435,7 @@ main() {
             fi
             state_drop
             umount -R -- "$TARGET" 2>/dev/null || true
+            luks_close
             FW=$CURRENT_FW
             COMPLETED=()
             FAILED_PHASE=
@@ -1444,6 +1444,10 @@ main() {
             # Everything the finished phases wrote is on this disk already: a
             # later failure must not claim nothing was changed.
             WROTE_DISK=1
+            # A resume has no disk question and no layout left to rehearse, but
+            # the account it continues with is still an answer worth refusing
+            # before `configure` runs it (CHA-237).
+            validate_answers
             resume_screen
             run_phases
             return 0
@@ -1472,6 +1476,13 @@ main() {
     # A probe that found an otter root with no usable state file resets these;
     # this run is a fresh install, so the firmware is this console's mode.
     [[ -z $FW ]] && FW=$CURRENT_FW
+    # The probe clears every global it loads, so a run that fell through to a
+    # fresh install takes the installer's default account back rather than an
+    # empty name.
+    [[ -n $ADMIN_USER ]] || ADMIN_USER=${ADMIN_USER_ARG:-${OTTER_ADMIN_USER:-otter}}
+    # The admin answer is read before the disk question: a run that cannot
+    # create its account is not offered a disk to erase (CHA-237).
+    validate_admin_answer
 
     if [[ -z $DISK ]]; then
         choose_target
@@ -1484,6 +1495,11 @@ main() {
     fi
     [[ -n $ADMIN_USER_ARG ]] && ADMIN_USER=$ADMIN_USER_ARG
     choose_encryption
+    # Everything the questions have not settled yet, before the plan screen and
+    # before the first write: the password shape, the root passphrase for a
+    # container this run creates, the layout, and the loader requirements
+    # (CHA-235). phase_partition reads them again.
+    validate_install_plan
     show_plan
 
     run_phases
