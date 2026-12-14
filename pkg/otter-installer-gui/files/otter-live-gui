@@ -169,14 +169,23 @@ wait_for_display() {
     return 1
 }
 
+console_fallback() {
+    printf 'Falling back to the console installer on this console.\n\n'
+    if otter-installer; then :; else
+        log "console installer exited with status $?"
+    fi
+    printf '\notter-installer exited. You are in a root shell on the live ISO.\n'
+    printf 'Run otter-installer to try again, or poweroff/reboot.\n'
+    exec /bin/bash --noprofile --norc -i
+}
+
 # --- the window ------------------------------------------------------------
 
 seat
 
 if ! devices=$(wait_for_display); then
     printf '\notter-live-gui: the window could not run (no display device appeared in %s).\n' "$drm_dir"
-    printf 'Falling back to the console installer on this console.\n\n'
-    exec otter-installer
+    console_fallback
 fi
 
 if console=$(tty 2>/dev/null); then :; else console='this console'; fi
@@ -208,8 +217,7 @@ done
 
 if ((status != 0)); then
     printf '\notter-live-gui: the window could not run (cage exit %d).\n' "$status"
-    printf 'Falling back to the console installer on this console.\n\n'
-    exec otter-installer
+    console_fallback
 fi
 
 printf '\notter-live-gui: the window closed. You are in a root shell on the live ISO.\n'
