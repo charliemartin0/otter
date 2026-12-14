@@ -27,11 +27,13 @@ machine looks like.
 
 ## What the installer asks
 
-Every question has a default that Enter accepts. This is the list the
+Most questions have a default that Enter accepts; passwords require an answer. This is the list the
 installer prints on the console, in order:
 
 - `Install again with these answers?`
 - `Try Wi-Fi again (y), or stop here (n)`
+- `Choose an administrator password: `
+- `Confirm administrator password: `
 - `Disk (number, or /dev/...; Enter for 1)`
 - `EFI system partition (number, or /dev/...; Enter for 1)`
 - `Role (server or client)`
@@ -114,9 +116,8 @@ bootloader) and ends on a screen that says what the machine does next.
   --admin-user NAME   the human account (default: otter). An empty or unusable
                       name is refused before the disk question.
   --admin-password V  its initial password, at least 8 characters and no line
-                      break. Default: one is generated and shown once at the
-                      end; OTTER_ADMIN_PASSWORD is the safer way to pass it
-                      (argv is visible to ps).
+                      break. The console asks if omitted; --auto requires
+                      OTTER_ADMIN_PASSWORD (safer than argv, visible to ps).
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
   --encrypt           put the root filesystem inside a LUKS2 container instead
@@ -169,18 +170,13 @@ Measured on this machine when this page was written:
 
 | what | where | size | why it is not on the other side |
 | --- | --- | --- | --- |
-| `Projects/otter` | `/home/otter/Projects/otter` | 53M | the main checkout: unpushed branches and stashes live only here |
-| `.capy/worktrees` | `/home/otter/.capy/worktrees` | 6.6G | one worktree per crew thread: uncommitted work is not in any remote |
-| `.capy/drive` | `/home/otter/.capy/drive` | 107M | the crew drive: every report, plan and handoff the crew has written |
-| `.ssh` | `/home/otter/.ssh` | 28K | this machine keys; a key that is not backed up is a key to revoke |
-| `.config/gh` | `/home/otter/.config/gh` | 12K | gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token |
-| `.config/Capy` | `/home/otter/.config/Capy` | 84M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
-| `.config/chromium` | `/home/otter/.config/chromium` | 169M | browser profile: bookmarks, sessions, passwords if you let it save them |
-| `.config/mozilla` | `/home/otter/.config/mozilla` | 81M | browser profile: bookmarks, sessions, passwords if you let it save them |
-| `.config/net.imput.helium` | `/home/otter/.config/net.imput.helium` | 704M | browser profile: sessions and passwords if you let it save them; bookmarks have a server copy (otter-bookmarks) |
-| `lvp.png` | `/home/otter/lvp.png` | 108K | a file in the home directory: nothing regenerates it |
-| `otter-target.png` | `/home/otter/otter-target.png` | 112K | a file in the home directory: nothing regenerates it |
-| `settings.stripped` | `/home/otter/settings.stripped` | 45M | a file in the home directory: nothing regenerates it |
+| `Projects/otter` | `/home/charlie/Projects/otter` | 4.0K | the main checkout: unpushed branches and stashes live only here |
+| `.capy/worktrees` | `/home/charlie/.capy/worktrees` | 232G | one worktree per crew thread: uncommitted work is not in any remote |
+| `.capy/drive` | `/home/charlie/.capy/drive` | 38M | the crew drive: every report, plan and handoff the crew has written |
+| `.config/gh` | `/home/charlie/.config/gh` | 12K | gh auth for both GitHub accounts: re-login after the reinstall, do not copy the token |
+| `.config/Capy` | `/home/charlie/.config/Capy` | 181M | the Capy app config and its cache; the AppImage itself is at /opt/capy |
+| `.config/chromium` | `/home/charlie/.config/chromium` | 167M | browser profile: bookmarks, sessions, passwords if you let it save them |
+| `.config/net.imput.helium` | `/home/charlie/.config/net.imput.helium` | 300M | browser profile: sessions and passwords if you let it save them; bookmarks have a server copy (otter-bookmarks) |
 
 **Bookmarks are the one exception in that table.** Helium's bookmarks have a
 copy on the server, so a reinstall can get them back: once the new machine is
@@ -211,12 +207,11 @@ the Capy app's own sign-in.
 This machine, as the installer will see it:
 
 ```
-NAME          SIZE TYPE FSTYPE      LABEL      MOUNTPOINTS
+NAME          SIZE TYPE  FSTYPE      LABEL      MOUNTPOINTS
 nvme0n1     953.9G disk
-├─nvme0n1p1     2G part vfat                   /boot
-├─nvme0n1p2 881.9G part crypto_LUKS
-├─nvme0n1p3     2G part vfat        OTTERISO
-└─nvme0n1p4    60G part ext4        otter-root /
+├─nvme0n1p1     1G part  vfat        OTTER_ESP  /boot
+└─nvme0n1p2 952.9G part  crypto_LUKS otter-root
+  └─otter   952.9G crypt ext4        otter-root /
 ```
 
 The milestone layout it leaves behind is one disk with three partitions, and
@@ -288,8 +283,8 @@ with everything unchanged.
 ## While it runs
 
 Five recorded phases (partition, base, packages, configure, bootloader), each
-printed as it starts, then a summary screen with the generated admin password.
-The password is also at `/root/otter-initial-password` on the installed machine.
+printed as it starts, then a summary screen. The admin password is chosen before
+disk writes and kept at `/root/otter-initial-password` (root only) for resume.
 The machine reboots into itself; the ISO is not needed again.
 
 ## When it does not come back

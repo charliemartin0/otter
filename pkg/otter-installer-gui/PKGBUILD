@@ -2,7 +2,7 @@
 
 pkgname=otter-installer-gui
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Otter graphical installer: a window over the same installer program the console runs'
 arch=('x86_64')
 url='https://github.com/charliemartin0/otter'

@@ -1198,7 +1198,7 @@ admin_name_problem() {
 }
 
 # admin_password_problem [password] -> why `chpasswd` would not take it, or
-# nothing. An empty value is the generated password, so it is not a problem.
+# nothing. An empty value is allowed here until password selection takes place.
 # `chpasswd` reads one `user:password` line per account: a line break in the
 # password is read as a second account, and a password under the floor is
 # refused here rather than after the partition table is gone.
@@ -2568,6 +2568,46 @@ initial_password_file() {
     printf '%s/root/otter-initial-password' "$TARGET"
 }
 
+preserve_resume_password() {
+    if [[ -s $(initial_password_file) ]]; then
+        if [[ -n ${ADMIN_PASSWORD:-} && $ADMIN_PASSWORD != "$(<"$(initial_password_file)")" ]]; then
+            die "this install already has a different administrator password recorded. Resume with the original password; to change it, use passwd after installation."
+        fi
+        ADMIN_PASSWORD=
+    fi
+}
+
+choose_admin_password() {
+    local first confirm problem
+    [[ -n ${ADMIN_PASSWORD:-} ]] && return 0
+    if (( ${1:-0} )) && [[ -s $(initial_password_file) ]]; then
+        return 0
+    fi
+    if ((AUTO)); then
+        die "--auto needs an administrator password in OTTER_ADMIN_PASSWORD before installation can continue"
+    fi
+    while :; do
+        ask_secret "Choose an administrator password: "
+        first=$REPLY
+        if [[ -z $first ]]; then
+            warn "the administrator password cannot be empty"
+            continue
+        fi
+        if ! problem=$(admin_password_problem "$first"); then
+            warn "$problem"
+            continue
+        fi
+        ask_secret "Confirm administrator password: "
+        confirm=$REPLY
+        if [[ $first != "$confirm" ]]; then
+            warn "the passwords do not match; try again"
+            continue
+        fi
+        ADMIN_PASSWORD=$first
+        return 0
+    done
+}
+
 # The password is recorded on the installed machine (0600, root only) rather
 # than in the state file: a resume reads it back and sets the same password
 # again instead of inventing a second one, which is what makes the configure
@@ -2580,7 +2620,7 @@ record_initial_password() {
     elif [[ -s $file ]]; then
         pw=$(<"$file")
     else
-        pw=$(generate_password)
+        die "no administrator password is available; supply OTTER_ADMIN_PASSWORD or choose one at the console"
     fi
     install -d -m 0700 "$TARGET/root"
     printf '%s\n' "$pw" >"$file"
