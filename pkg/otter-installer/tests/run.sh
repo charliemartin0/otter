@@ -31,6 +31,8 @@ trap cleanup EXIT
 # shellcheck source=/dev/null
 . "$lib/firmware.sh"
 # shellcheck source=/dev/null
+. "$lib/desktop.sh"
+# shellcheck source=/dev/null
 . "$lib/describe.sh"
 
 # The installer reads its package lists from /usr/share/otter/installer on an
@@ -180,6 +182,40 @@ otter-panel
 github-cli
 aws-cli-v2
 otter-twg" "$(server_role_packages)"
+
+# --- the terminal and the shell -------------------------------------------
+# The desktop's terminal is kitty and its shell is fish: the two names have to
+# be in the package list, and konsole - which nothing requires - has to be gone
+# from it, or the image installs two terminals and defaults to the old one.
+desktop_list=$(desktop_packages)
+expect_in "desktop packages: kitty is the terminal" "kitty" "$(printf '%s\n' "$desktop_list" | grep -x kitty)"
+expect_in "desktop packages: fish is installed" "fish" "$(printf '%s\n' "$desktop_list" | grep -x fish)"
+expect_in "desktop packages: the prompt is installed" "otter-oh-my-posh" \
+    "$(printf '%s\n' "$desktop_list" | grep -x otter-oh-my-posh)"
+expect_eq "desktop packages: konsole is not installed" "" \
+    "$(printf '%s\n' "$desktop_list" | grep -x konsole || true)"
+expect_eq "desktop packages: dolphin is still the file manager" "dolphin" \
+    "$(printf '%s\n' "$desktop_list" | grep -x dolphin)"
+
+# The account's shell is the one kitty will start. A client gets fish, a server
+# keeps bash, and both are written where the assertion can see them.
+expect_in "admin user: a client's login shell is fish" "login_shell=/usr/bin/fish" \
+    "$(cat "$here/../lib/target.sh")"
+expect_in "admin user: the shell is written to /etc/shells" 'grep -qx "$login_shell" /etc/shells' \
+    "$(cat "$here/../lib/target.sh")"
+expect_in "admin user: the shell comes from one variable" \
+    'useradd -m -U -G wheel -s "$login_shell" "$user"' \
+    "$(cat "$here/../lib/target.sh")"
+
+# The configure phase refuses a machine whose terminal, shell or prompt did not
+# land: these are the assertions, by name.
+expect_in "client assert: kitty is executable" "test -x /usr/bin/kitty" "$(cat "$here/../lib/role.sh")"
+expect_in "client assert: the login shell is fish" \
+    "cut -d: -f7 | grep -qx /usr/bin/fish" "$(cat "$here/../lib/role.sh")"
+expect_in "client assert: oh-my-posh is the pinned release" \
+    "grep -qx 33.4.2" "$(cat "$here/../lib/role.sh")"
+expect_in "client assert: kitty is the default terminal" \
+    "grep -qx TerminalApplication=kitty /etc/xdg/kdeglobals" "$(cat "$here/../lib/role.sh")"
 
 # --- the server's firmware (#74, #177) -------------------------------------
 # #74: a server is headless, and the installer read that as "no firmware at all"

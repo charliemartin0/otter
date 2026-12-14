@@ -45,7 +45,7 @@ vivid colour.
 ## Type
 
 - UI: **Inter** 10pt (`inter-font`), semibold for headers.
-- Fixed width: **JetBrains Mono** 10.5pt (`ttf-jetbrains-mono`), Konsole's font.
+- Fixed width: **JetBrains Mono** (`ttf-jetbrains-mono`), the terminal's font.
 - Wordmark: lowercase `otter` in Inter SemiBold, -2% tracking, shipped as
   outlines so no viewer needs the font. Lowercase because the product is a
   companion, not a corporation.
@@ -121,8 +121,10 @@ on Electron and Chromium apps, which is exactly what this desktop runs.
   user is recorded (a fresh install), the card also asks for a user name
   instead of presenting a password box for nobody.
 - **Splash**: graphite, the raft mark, one thin copper progress line.
-- **Konsole**: profile `Otter` — JetBrains Mono 10.5, the ANSI palette derived
-  from the brand, 8px terminal margin, dim when inactive.
+- **kitty**: JetBrains Mono 11pt, 0.98 opacity, no window-close question. The
+  ANSI palette is kitty's own; the prompt is oh-my-posh's `1_shell`, so the
+  terminal is the one surface whose colours this package does not derive from
+  the brand.
 - **GTK / Electron / Chromium**: `breeze-gtk` plus `kde-gtk-config`, so Slack,
   Helium and the Capy AppImage are themed like everything else instead of being
   grey rectangles. This is the detail that separates "riced" from "finished".

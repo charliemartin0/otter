@@ -551,6 +551,28 @@ client_assert_install() {
         die "twg --version does not report 1.5.0: the target's otter-twg is not the pinned release"
     in_target_sh "id -nG $(printf %q "$ADMIN_USER") | grep -qw kvm" ||
         die "the admin is not in the kvm group: /dev/kvm would need sudo for every VM test"
+    # The desktop's terminal is kitty, the account's shell is fish, and the
+    # prompt is otter-oh-my-posh's 1_shell. Each one is asserted by
+    # the thing it would fail as: a missing binary, a shell the login does not
+    # use, or a kdeglobals that still names a terminal the image does not ship.
+    in_target_sh 'test -x /usr/bin/kitty' ||
+        die "kitty is not executable in the target: the desktop would have no terminal"
+    in_target_sh 'test -x /usr/bin/fish' ||
+        die "fish is not executable in the target: the desktop set did not install the shell"
+    in_target_sh 'grep -qx /usr/bin/fish /etc/shells' ||
+        die "/etc/shells does not list /usr/bin/fish: chsh would refuse the shell this machine uses"
+    in_target_sh "getent passwd $(printf %q "$ADMIN_USER") | cut -d: -f7 | grep -qx /usr/bin/fish" ||
+        die "the admin's login shell is not /usr/bin/fish: kitty would start the old shell"
+    in_target_sh 'test -x /usr/bin/oh-my-posh' ||
+        die "oh-my-posh is not executable in the target: fish would have no prompt"
+    in_target_sh 'oh-my-posh --version 2>&1 | grep -qx 33.4.2' ||
+        die "oh-my-posh is not 33.4.2: the target's otter-oh-my-posh is not the pinned release"
+    in_target_sh 'test -f /usr/share/oh-my-posh/themes/1_shell.omp.json' ||
+        die "the 1_shell theme is missing: /etc/fish/config.fish sources it on every prompt"
+    in_target_sh 'test -f /etc/fish/config.fish' ||
+        die "/etc/fish/config.fish is missing: a fresh user would get fish with no prompt"
+    in_target_sh 'grep -qx TerminalApplication=kitty /etc/xdg/kdeglobals' ||
+        die "/etc/xdg/kdeglobals does not make kitty the terminal: everything would open konsole"
     in_target_sh 'test -x /usr/bin/qemu-system-x86_64' ||
         die "qemu-system-x86_64 is not in the target: this client could not boot the ISO it came from"
     [[ -f $TARGET/etc/ssh/ssh_config.d/50-otter.conf ]] ||

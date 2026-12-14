@@ -2587,15 +2587,28 @@ record_initial_password() {
 # 1000 on a client, which has no agent user and keeps the ordinary first-user
 # uid.
 create_admin_user() {
-    local user=$1 password=$2 min_uid=$3 keyfile=${4-} uid gid
+    local user=$1 password=$2 min_uid=$3 keyfile=${4-} uid gid login_shell
     validate_username "$user" || die "'$user' is not a usable account name for this machine"
 
-    in_target "$user" "$min_uid" <<'EOF'
+    # The client's shell is fish (kitty runs $SHELL, and /etc/fish/config.fish
+    # gives it the 1_shell prompt); the server's stays bash, because everything
+    # a server runs - the kit, holt, the first-boot wizard - is written for a
+    # POSIX shell and a person on that console is debugging it.
+    login_shell=/bin/bash
+    [[ ${ROLE:-} == client ]] && login_shell=/usr/bin/fish
+
+    in_target "$user" "$min_uid" "$login_shell" <<'EOF'
 set -euo pipefail
 user=$1
 min_uid=$2
+login_shell=$3
+# /etc/shells is the list chsh, sshd and every "is this a login shell" check
+# read. The fish package adds its own entry today; writing it here as well
+# makes a client whose fish did not a working install rather than a shell
+# nobody can change to.
+grep -qx "$login_shell" /etc/shells || printf '%s\n' "$login_shell" >>/etc/shells
 if ! getent passwd "$user" >/dev/null; then
-    useradd -m -U -G wheel -s /bin/bash "$user"
+    useradd -m -U -G wheel -s "$login_shell" "$user"
 fi
 if (( $(id -u "$user") < min_uid )); then
     echo "ERROR: admin $user got uid $(id -u "$user"), below the minimum $min_uid for this role" >&2

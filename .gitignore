@@ -13,3 +13,10 @@ pkg/*/tests/.run/
 pkg/*/tests/.state/
 __pycache__/
 *.pyc
+
+# makepkg leaves a package's downloaded sources in the package directory (the
+# files named on the source=() line); the built copies live in pkg/*/src/.
+/pkg/otter-oh-my-posh/posh-linux-amd64
+/pkg/otter-oh-my-posh/checksums.txt
+/pkg/otter-oh-my-posh/1_shell.omp.json
+/pkg/otter-oh-my-posh/COPYING

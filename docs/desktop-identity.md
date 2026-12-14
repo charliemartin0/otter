@@ -17,7 +17,8 @@ in [docs/design/desktop-identity.md](design/desktop-identity.md).
 | `/usr/share/wallpapers/Otter/` | 30 public-domain works and their credits |
 | `/usr/share/backgrounds/otter` | the folder the slideshow reads (a symlink into the package above) |
 | `/usr/share/sddm/themes/otter/` + `/etc/sddm.conf.d/10-otter.conf` | the login screen |
-| `/usr/share/konsole/Otter.colorscheme`, `Otter.profile` | the terminal |
+| `/etc/fish/config.fish` | the shell: fish, with the oh-my-posh **1_shell** prompt |
+| `/etc/xdg/kitty/kitty.conf` | the terminal: kitty, JetBrains Mono, a hair of transparency |
 | `/usr/share/otter/brand/` | the raft mark and the wordmark, SVG and PNG |
 | `/usr/bin/otter-branding` | `apply`, `status`, the apply-once logic |
 | `/etc/xdg/autostart/otter-branding.desktop` | runs `apply` at every login, a no-op after the first |
@@ -43,8 +44,8 @@ otter-branding apply --force
 
 `otter-branding status` prints the stamp and what the **running session**
 actually reports (`LookAndFeelPackage`, `ColorScheme`, `font`, `fixed`, icons,
-Plasma style, Konsole profile) read back with `kreadconfig6` — not what the
-package intends.
+Plasma style, and the default terminal) read back with `kreadconfig6` — not
+what the package intends.
 
 ## Going back to plain Breeze
 
@@ -98,9 +99,11 @@ The palette lives in two files and nowhere else:
 
 Then `plasma-apply-colorscheme Otter` to see it without logging out, and
 `cd pkg/otter-branding && python3 tools/brand.py --png` to re-render the mark.
-The splash, the login card's focus ring and the Konsole cursor take their colour
-from the same value; they are three literal `#C98A5E`s in `Splash.qml`,
-`Main.qml`/`Field.qml` and `Otter.colorscheme`.
+The splash and the login card's focus ring take their colour from the same
+value; they are two literal `#C98A5E`s in `Splash.qml` and
+`Main.qml`/`Field.qml`. The terminal is no longer part of the identity: kitty
+keeps its own colours and the prompt is oh-my-posh's, not a palette this
+package ships.
 
 ## Where the artwork came from
 

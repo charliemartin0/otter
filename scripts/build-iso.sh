@@ -55,9 +55,10 @@ mkdir -p -- "$work_dir" "$out_dir"
 # profile in the source tree stays clean.
 repo_dir=${REPO_DIR:-$repo_root/repo}
 "$repo_root/scripts/build-repo.sh"
-# otter-twg is the one package whose whole point is that nothing compiled it:
-# the file in the artifact has to be the pinned release, byte for byte, before
-# mkarchiso carries it into an image (#182).
+# The pinned binaries are the packages whose whole point is that nothing
+# compiled them (#182): otter-twg for Atlassian's CLI, otter-oh-my-posh for the
+# prompt. For each, the file in the artifact has to be the pinned release, byte
+# for byte, before mkarchiso carries it into an image.
 bash "$repo_root/scripts/tests/binary-packages.sh"
 staged_profile=$work_dir/profile
 cp -a -- "$profile_dir" "$staged_profile"

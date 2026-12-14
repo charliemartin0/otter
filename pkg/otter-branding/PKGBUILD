@@ -2,7 +2,7 @@
 
 pkgname=otter-branding
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Otter desktop identity: graphite palette, copper accent, rotating public-domain art'
 arch=('any')
 url='https://github.com/charliemartin0/otter'
@@ -27,7 +27,9 @@ optdepends=(
     'plasma-integration: Qt/Plasma integration for the daily apps'
     'inter-font: the UI font'
     'ttf-jetbrains-mono: the terminal font'
-    'konsole: the Otter profile and colour scheme'
+    'kitty: the terminal, with its system-wide config from this package'
+    'fish: the login shell, with its system-wide config from this package'
+    'otter-oh-my-posh: the prompt the fish config sources (1_shell)'
     'sddm: the login screen theme'
     'qt6-svg: SVG rendering for the splash and the mark'
 )
@@ -73,11 +75,12 @@ package() {
     cp -a "$_pkgroot/brand/." "$pkgdir/usr/share/otter/brand/"
     chmod -R a+rX "$pkgdir/usr/share/otter/brand"
 
-    # Konsole: one profile, one colour scheme, both named Otter.
-    install -Dm0644 "$_pkgroot/konsole/Otter.colorscheme" \
-        "$pkgdir/usr/share/konsole/Otter.colorscheme"
-    install -Dm0644 "$_pkgroot/konsole/Otter.profile" \
-        "$pkgdir/usr/share/konsole/Otter.profile"
+    # The terminal and the shell, as system-wide configuration rather than
+    # somebody's dotfiles: fish reads /etc/fish/config.fish and kitty reads
+    # /etc/xdg/kitty/kitty.conf, so a fresh account gets the 1_shell prompt and
+    # the Otter terminal without a single file written into its home.
+    install -Dm0644 "$_pkgroot/fish/config.fish" "$pkgdir/etc/fish/config.fish"
+    install -Dm0644 "$_pkgroot/kitty/kitty.conf" "$pkgdir/etc/xdg/kitty/kitty.conf"
 
     # The login screen: our own small QML theme, and the drop-in that selects it.
     install -d -m0755 "$pkgdir/usr/share/sddm/themes/otter"

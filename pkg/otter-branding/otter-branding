@@ -223,12 +223,6 @@ cmd_apply() {
         say "layout applied" ||
         warn "the panel layout could not be applied; check plasmashell"
 
-    # Konsole opens with the Otter profile by name; a colour scheme alone would
-    # leave the default profile's own colours in place.
-    if command -v kwriteconfig6 >/dev/null; then
-        kwriteconfig6 --file konsolerc --group 'Desktop Entry' --key DefaultProfile Otter.profile
-    fi
-
     # GTK, Electron and Chromium apps are themed by kde-gtk-config's kded
     # module, which reacts to a config change signal. A first apply is a burst
     # of writes and the module can miss the last one, so ask it to re-read.
@@ -280,7 +274,7 @@ cmd_status() {
     printf '%-9s %s\n' 'icons' "$(kreadconfig6 --file kdeglobals --group Icons --key Theme 2>/dev/null || true)"
     printf '%-9s %s\n' 'plasma' "$(kreadconfig6 --file plasmarc --group Theme --key name 2>/dev/null || true)"
     printf '%-9s %s\n' 'terminal' \
-        "$(kreadconfig6 --file konsolerc --group 'Desktop Entry' --key DefaultProfile 2>/dev/null || true)"
+        "$(kreadconfig6 --file kdeglobals --group General --key TerminalApplication 2>/dev/null || true)"
 }
 
 main() {
