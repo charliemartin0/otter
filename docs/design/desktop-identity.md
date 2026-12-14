@@ -81,14 +81,16 @@ on Electron and Chromium apps, which is exactly what this desktop runs.
 
 ## Wallpaper: rotating fine art
 
-- **30 works**, public domain or CC0, at most 2560x1600, JPEG quality 88, about
-  10 MB in total, from the Met's Open Access API and Wikimedia Commons' PD
-  files. Every file has a row in `/usr/share/wallpapers/Otter/credits.md` with
-  title, artist, date, collection link and licence, and a build check asserts
-  the credits and the directory agree one for one.
-- Curation is tonal on purpose: water, rivers, night, harbours, quiet
-  landscapes and portraits. High-chroma poster art fights a graphite UI, so it
-  is not in the set.
+- **26 works**, public domain or CC0, all landscape, at most 2560x1600, JPEG
+  quality 88, about 10 MB in total, from the Met's Open Access API and
+  Wikimedia Commons' PD files. Every file has a row in
+  `/usr/share/wallpapers/Otter/credits.md` with title, artist, date, collection
+  link and licence, and a build check asserts the credits and the directory
+  agree one for one.
+- Curation is tonal on purpose: water, rivers, night, harbours and quiet
+  landscapes. High-chroma poster art fights a graphite UI, so it is not in the
+  set, and neither is a portrait-orientation work: crop-to-fill at 16:10 cuts
+  its head off.
 - Rotation: Plasma's `org.kde.slideshow` plugin, `SlideInterval` 3600 seconds
   (the key is in seconds — verified against the plugin's `config/main.xml`),
   `SlideshowMode` 0 (random), `FillMode` 2 (crop).

@@ -250,8 +250,33 @@ PY
 
 echo "== artwork"
 python3 - <<'PY' || fail=1
-import re, sys
+import re, struct, sys
 from pathlib import Path
+
+
+def dimensions(path):
+    """Width and height from a JPEG frame header, without an image library:
+    this runs in makepkg's check(), where Pillow is not a dependency."""
+    data = path.read_bytes()
+    i = 2
+    while i < len(data) - 9:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:  # standalone
+            i += 2
+            continue
+        if marker == 0xDA:  # start of scan: the frame header came earlier
+            break
+        length = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            height, width = struct.unpack(">HH", data[i + 5:i + 9])
+            return width, height
+        i += 2 + length
+    raise ValueError(f"{path.name}: no JPEG frame header")
+
 
 root = Path("files/wallpapers/Otter")
 images = sorted((root / "contents/images").glob("*.jpg"))
@@ -268,10 +293,20 @@ for line in credits.splitlines():
 bad = []
 names = {p.name for p in images}
 listed = {c[0] for c in rows}
-if len(images) != 30:
-    bad.append(f"expected 30 shipped works, found {len(images)}")
+if len(images) != 26:
+    bad.append(f"expected 26 shipped works, found {len(images)}")
 if names != listed:
     bad.append(f"credits.md and the images disagree: {sorted(names ^ listed)[:4]}")
+# The set is landscape-only: crop-to-fill at 16:10 cuts a portrait work's head
+# off, which is why the portraits were dropped rather than letterboxed.
+for p in images:
+    try:
+        width, height = dimensions(p)
+    except (ValueError, struct.error) as e:
+        bad.append(str(e))
+        continue
+    if height > width:
+        bad.append(f"{p.name} is portrait ({width}x{height}); the set is landscape-only")
 for cells in rows:
     if len(cells) < 6:
         bad.append(f"credit row for {cells[0]} has {len(cells)} cells, expected 6")

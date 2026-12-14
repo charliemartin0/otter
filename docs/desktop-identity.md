@@ -14,7 +14,7 @@ in [docs/design/desktop-identity.md](design/desktop-identity.md).
 | --- | --- |
 | `/usr/share/plasma/look-and-feel/org.otter.desktop/` | the global theme: defaults, the panel layout, the splash |
 | `/usr/share/color-schemes/Otter.colors`, `Otter-Light.colors` | the palette, dark and light |
-| `/usr/share/wallpapers/Otter/` | 30 public-domain works and their credits |
+| `/usr/share/wallpapers/Otter/` | 26 public-domain works and their credits |
 | `/usr/share/backgrounds/otter` | the folder the slideshow reads (a symlink into the package above) |
 | `/usr/share/sddm/themes/otter/` + `/etc/sddm.conf.d/10-otter.conf` | the login screen |
 | `/usr/share/konsole/Otter.colorscheme`, `Otter.profile` | the terminal |
@@ -112,4 +112,5 @@ APIs (the Met's Open Access API and Wikimedia Commons — the Art Institute's
 IIIF refuses anonymous clients, which is documented in the design note).
 
 Curation note: crop-to-fill is right for a landscape set, but portrait works
-lose their heads at 16:10 — prefer landscape works, or letterbox them.
+lose their heads at 16:10, so the set is landscape-only and a build check
+refuses a portrait file.
