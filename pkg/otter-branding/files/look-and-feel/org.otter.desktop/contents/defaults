@@ -14,6 +14,11 @@ smallestReadableFont=Inter,8,-1,5,50,0,0,0,0,0
 toolBarFont=Inter,10,-1,5,50,0,0,0,0,0
 fixed=JetBrains Mono,10.5,-1,5,50,0,0,0,0,0
 contrast=4
+# The terminal is kitty (see /etc/xdg/kdeglobals for both keys and why). Written
+# here too, so `otter-branding apply` sets it for the first user instead of
+# leaving it to a session that already read the system file.
+TerminalApplication=kitty
+TerminalService=kitty.desktop
 
 [kdeglobals][Icons]
 Theme=breeze

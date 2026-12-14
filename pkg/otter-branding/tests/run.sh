@@ -45,6 +45,14 @@ grep -q 'ensure_notification_config' otter-branding &&
     grep -q 'org.otter.desktop.notifications' otter-branding &&
     ok "notification position and style are applied even when the stamp exists" ||
     bad "apply does not keep notification position and style on a stamped upgrade"
+# The terminal moved from Konsole to kitty: a profile written into konsolerc
+# would now configure a program the image no longer installs.
+grep -q 'konsolerc' otter-branding &&
+    bad "the CLI still writes konsolerc: konsole is not in the image" ||
+    ok "the CLI writes no Konsole profile"
+grep -q "group General --key TerminalApplication" otter-branding &&
+    ok "status reads the terminal back from kdeglobals" ||
+    bad "status does not report the default terminal"
 
 echo "== theme files"
 for path in \
@@ -59,8 +67,8 @@ for path in \
     files/look-and-feel/org.otter.desktop/contents/splash/images/otter-mark.png \
     files/color-schemes/Otter.colors \
     files/color-schemes/Otter-Light.colors \
-    files/konsole/Otter.colorscheme \
-    files/konsole/Otter.profile \
+    files/fish/config.fish \
+    files/kitty/kitty.conf \
     files/sddm-theme/Main.qml \
     files/sddm-theme/Field.qml \
     files/sddm-theme/backgrounds.js \
@@ -161,6 +169,26 @@ check("LookAndFeelPackage=org.otter.desktop" in defaults,
 kdeglobals = Path("files/xdg/kdeglobals").read_text()
 check("[KDE]" in kdeglobals and "LookAndFeelPackage=org.otter.desktop" in kdeglobals,
       "the system default must select the Otter global theme")
+check("[General]" in kdeglobals and "TerminalApplication=kitty" in kdeglobals,
+      "the system default must make kitty the terminal")
+check("TerminalService=kitty.desktop" in kdeglobals,
+      "Plasma launches the terminal by service: TerminalService must name kitty.desktop")
+check("TerminalApplication=konsole" not in kdeglobals and "TerminalService=konsole" not in kdeglobals,
+      "the system default must not still point at konsole")
+check("TerminalApplication=kitty" in defaults and "TerminalService=kitty.desktop" in defaults,
+      "the theme's own defaults must set the terminal, or first login never applies it")
+
+fish = Path("files/fish/config.fish").read_text()
+check("oh-my-posh init fish" in fish, "the fish config must initialise oh-my-posh")
+check("/usr/share/oh-my-posh/themes/1_shell.omp.json" in fish,
+      "the fish config must point at the 1_shell theme otter-oh-my-posh installs")
+check("status is-interactive" in fish,
+      "the prompt must be interactive-only: a script sourcing this file must not pay for it")
+
+kitty = Path("files/kitty/kitty.conf").read_text()
+check("font_family JetBrains Mono" in kitty, "kitty must use the fixed font the theme ships")
+check(not [l for l in kitty.splitlines() if l.strip().startswith("shell")],
+      "kitty.conf must not force a shell: kitty runs the account's login shell")
 
 lock = Path("files/xdg/kscreenlockerrc").read_text()
 check("[Greeter]" in lock and "WallpaperPlugin=org.kde.image" in lock,

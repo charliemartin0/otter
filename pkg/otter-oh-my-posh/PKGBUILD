@@ -1,0 +1,73 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-oh-my-posh
+pkgver=33.4.2
+pkgrel=1
+pkgdesc='oh-my-posh prompt engine, as the executable its author publishes, with the 1_shell theme'
+arch=('x86_64')
+url='https://ohmyposh.dev/'
+license=('MIT')
+depends=('glibc')
+provides=('oh-my-posh')
+conflicts=('oh-my-posh' 'oh-my-posh-bin')
+# The release is one self-contained executable: nothing to compile, so this
+# package follows otter-twg (#182) - a binary that ships prebuilt is not a build
+# the ISO pays for on every run.
+#
+# !strip and !debug are not cosmetic here either: oh-my-posh embeds its own
+# theme defaults and the shell init scripts it prints, and stripping rewrites
+# the sections they live in.
+options=('!strip' '!debug')
+
+# Every input is pinned. The binary and the release's own checksums.txt come
+# from the versioned release assets; the theme and the licence come from the
+# same tag, because `main` is not a fixed input and a theme that quietly changes
+# would change a prompt on a machine nobody touched. A re-published release
+# fails the ISO build here instead of changing the bytes an image carries.
+_omp_tag="v${pkgver}"
+_omp_repo='https://github.com/JanDeDobbeleer/oh-my-posh'
+_omp_release="${_omp_repo}/releases/download/${_omp_tag}"
+_omp_raw="${_omp_repo}/raw/${_omp_tag}"
+theme=1_shell
+
+source=("posh-linux-amd64::${_omp_release}/posh-linux-amd64"
+        "checksums.txt::${_omp_release}/checksums.txt"
+        "${theme}.omp.json::${_omp_raw}/themes/${theme}.omp.json"
+        "COPYING::${_omp_raw}/COPYING")
+sha256sums=('87817a0cdc77ebb8d037784bc13544966e4a3010dd4f18ebf0ebcb306e284aa2'
+            'd00d5395b43abc9bfe11fbf01a20fb12c8d65fa15177e00d25b4fe6c955522ac'
+            'a447caf6e175ecc606a9fe268db8645eeee669ff4167b7bda54279ddd989d4c3'
+            'a5308c4e51268229a039ec4ec9a251a4cdb89d9380383e6e13aeba64a74f19ad')
+
+build() {
+    # Empty on purpose. The source is the executable; a build step here would be
+    # the thing this package exists not to have (tests/run.sh fails if one
+    # appears).
+    :
+}
+
+# Runs on every ISO build (makepkg's check). The theme in the package and the
+# hash the release publishes are the two things a machine cannot show you
+# afterwards.
+check() {
+    cd "$startdir"
+    bash tests/run.sh "$srcdir"
+}
+
+package() {
+    install -Dm0755 "$srcdir/posh-linux-amd64" "$pkgdir/usr/bin/oh-my-posh"
+
+    # The theme is installed where every user can read it: the fish
+    # configuration /etc/fish/config.fish names this exact path, so a fresh
+    # client gets the 1_shell prompt with nothing written into anyone's home.
+    install -Dm0644 "$srcdir/${theme}.omp.json" \
+        "$pkgdir/usr/share/oh-my-posh/themes/${theme}.omp.json"
+
+    install -Dm0644 "$srcdir/COPYING" "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+
+    # Nothing here writes a config, a cache or a prompt into a home directory.
+    # `oh-my-posh` reads the theme it is told to read, and that is all.
+    install -d -m 0755 "$pkgdir/usr/share/otter/oh-my-posh"
+    printf '%s\n' "$pkgver" >"$pkgdir/usr/share/otter/oh-my-posh/VERSION"
+}

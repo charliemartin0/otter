@@ -18,7 +18,8 @@ a Plasma upgrade is a non-event.
 | Wallpaper | `/usr/share/wallpapers/Otter` — 26 works, one hour each, random order, read through `/usr/share/backgrounds/otter` |
 | Login screen | the **Otter** SDDM theme (`/etc/sddm.conf.d/20-otter-theme.conf`) |
 | Lock screen | an **Otter** painting (`/etc/xdg/kscreenlockerrc`) |
-| Terminal | Konsole profile and colour scheme **Otter** |
+| Terminal | **kitty**, with the system-wide config this package ships |
+| Shell | **fish**, with the oh-my-posh **1_shell** prompt (`otter-oh-my-posh`) |
 | Scrolling | natural (two fingers down moves the content down) |
 | Titlebar | minimize, maximize and close, on the right |
 | Notifications | Plasma's own daemon. Popup top-right, 5 seconds. Critical stays until dismissed. |
@@ -82,13 +83,16 @@ and pick **Breeze** in System Settings → Login Screen (SDDM), or remove
 
 ## System defaults, not user config
 
-Three things are shipped as `/etc/xdg` defaults so a fresh user gets them and a
+These are shipped as system-wide defaults so a fresh user gets them and a
 person who prefers otherwise keeps their choice (the person's own
-`~/.config/kdeglobals`, `kwinrc` or `kscreenlockerrc` wins):
+`~/.config/kdeglobals`, `kwinrc`, `kscreenlockerrc`, `kitty/kitty.conf` or
+`fish/config.fish` wins):
 
-- `kdeglobals` — the **Otter** global theme;
+- `kdeglobals` — the **Otter** global theme, and kitty as the default terminal;
 - `kwinrc` — natural scrolling, and minimize, maximize, close on the right;
-- `kscreenlockerrc` — the lock-screen painting.
+- `kscreenlockerrc` — the lock-screen painting;
+- `/etc/xdg/kitty/kitty.conf` — the terminal's font and transparency;
+- `/etc/fish/config.fish` — the oh-my-posh prompt every interactive fish gets.
 
 ## Your own wallpaper folder
 

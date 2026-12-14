@@ -485,6 +485,44 @@ supplementary group to any account - so the command is `sudo docker ps`.
 Docker is a tool on the machine, not the kit's runtime: `otter-holt` still
 builds and runs its image with rootless podman (design D1).
 
+## The terminal and the shell (client role)
+
+A client's terminal is **kitty** and its shell is **fish**, with the
+**oh-my-posh** prompt engine and its `1_shell` theme. All three are in the
+client's desktop package set (`files/desktop.packages`); the server role installs
+none of them, because a server is reached over SSH or `tailscale ssh` and its
+console is where a person debugs a POSIX shell.
+
+| What | Where it comes from | What it does |
+| --- | --- | --- |
+| `kitty` | `extra` | the terminal; Plasma opens it for every "open a terminal" |
+| `fish` | `extra` | the admin account's login shell |
+| `otter-oh-my-posh` | `[otter]`, a pinned release binary | `oh-my-posh` plus `/usr/share/oh-my-posh/themes/1_shell.omp.json` |
+| `/etc/xdg/kitty/kitty.conf` | `otter-branding` | JetBrains Mono, 11pt, 0.98 opacity |
+| `/etc/fish/config.fish` | `otter-branding` | the prompt, in interactive sessions only |
+| `kdeglobals` `[General]` | `otter-branding` | `TerminalApplication=kitty`, `TerminalService=kitty.desktop` |
+
+Three things are worth knowing:
+
+- **The login shell is the account's, not kitty's setting.** The installer
+  creates the admin with `-s /usr/bin/fish` and lists `/usr/bin/fish` in
+  `/etc/shells`, so `chsh` works and kitty - which runs `$SHELL` - starts fish.
+  A client whose account got the old shell is stopped by the configure phase's
+  assertion, not discovered later by a person looking at a bash prompt.
+- **Autosuggestions and completion need no plugin.** They are built into fish
+  and on by default: history suggestions appear as you type, `Ctrl-F` (or the
+  right arrow) accepts one, and Tab completes from fish's own completion set.
+  Nothing in this image installs or configures a completion package for it.
+- **Konsole is not installed.** Nothing required it (`pacman -Qi konsole` lists
+  no required-by), and the image no longer ships an Otter Konsole profile. The
+  one thing that misses it is Kate's embedded terminal view, which needs
+  KonsolePart: `pacman -S konsole` brings that panel back, and it does not
+  change the default terminal.
+
+Going back is two commands on the installed machine: `chsh -s /bin/bash` for the
+shell, and `sudo pacman -S konsole` (then set it in System Settings → Default
+Applications → Terminal emulator) for the terminal.
+
 ## Device firmware (client role)
 
 A real machine does not run on the kernel alone: its Wi-Fi, graphics and

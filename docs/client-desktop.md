@@ -16,7 +16,8 @@ which is data so CI can resolve it against the same repos the install uses.
 | --- | --- |
 | **KDE Plasma on Wayland** | `plasma-desktop`, `plasma-workspace`, `kwin`; the Wayland session is selected by default |
 | **SDDM** | the display manager, enabled on the client only; it starts the session at boot |
-| **Konsole, Dolphin, Kate** | a terminal, a file manager, a text editor |
+| **kitty, Dolphin, Kate** | a terminal (`kitty`, the default for every "open a terminal"), a file manager, a text editor |
+| **fish + oh-my-posh** | the login shell, with the oh-my-posh **1_shell** prompt, autosuggestions and completions; see [install.md](install.md#the-terminal-and-the-shell-client-role) |
 | **NetworkManager + plasma-nm** | the client's network stack; the Plasma applet and settings page drive the same daemon |
 | **PipeWire + WirePlumber** | audio, with the PulseAudio and ALSA compatibility layers |
 | **Mesa, vulkan-radeon, vulkan-intel** | the graphics stack: Mesa's drivers plus hardware Vulkan for AMD and Intel |
@@ -53,7 +54,7 @@ a fresh machine does not fall into the X11 session on its second boot.
 ## From the login screen to a joined client
 
 1. The machine boots to SDDM. Log in as the admin account the installer created.
-2. Plasma starts. Open **Konsole** from the launcher.
+2. Plasma starts. Open **kitty** from the launcher (or the panel's terminal entry).
 3. Join the tailnet. One command:
 
    ```sh
@@ -74,7 +75,7 @@ a fresh machine does not fall into the X11 session on its second boot.
    ```
 
 The desktop itself needs no configuration: `otter-client find` and
-`otter-client ssh` run from Konsole as they do from a text console, and
+`otter-client ssh` run from kitty as they do from a text console, and
 `/etc/ssh/ssh_config.d/50-otter.conf` bounds ssh for every application.
 
 ## When SDDM does not start

@@ -7,3 +7,15 @@
 # on Breeze anyway, because "which theme" is a config value nobody set (#110).
 [KDE]
 LookAndFeelPackage=org.otter.desktop
+
+# The terminal is kitty, not Konsole. Plasma reads this pair for every "open a
+# terminal" a person reaches: Kickoff's menu entry, Dolphin's action, the
+# "Terminal" item on an application's menu. Both keys are needed - the service
+# is what Plasma launches, and the application name is what a program that
+# starts a terminal itself looks for.
+#
+# The shell inside it is the account's login shell, which the installer sets to
+# fish: kitty runs $SHELL and nothing here overrides that.
+[General]
+TerminalApplication=kitty
+TerminalService=kitty.desktop

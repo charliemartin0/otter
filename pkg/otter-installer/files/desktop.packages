@@ -14,7 +14,7 @@
 # keeps SDDM out of the picture, and its optional 294 MB wallpapers package is
 # not what "one sane wallpaper" means. This list is the working session and
 # nothing else: plasma-desktop + kwin + plasma-workspace + SDDM, the two
-# applications a person lands in (konsole, dolphin), a text editor (kate), the
+# applications a person lands in (kitty, dolphin), a text editor (kate), the
 # Plasma settings pages that make the machine usable (kscreen, kinfocenter),
 # NetworkManager with the Plasma front end, PipeWire with WirePlumber, Mesa
 # with both Vulkan drivers, the portal, and fonts.
@@ -27,9 +27,15 @@ kwin
 # Plasma on Wayland, which is what the desktop runs.
 sddm
 
-konsole
-dolphin
+# The terminal and the shell: kitty draws, fish is the login shell, and
+# otter-oh-my-posh (with otter-branding's /etc/fish/config.fish) is the 1_shell
+# prompt. Konsole is not installed: nothing requires it, and Kate's embedded
+# terminal view is the one thing that misses it (pacman -S konsole brings that
+# panel back).
+kitty
+fish
 kate
+dolphin
 kio-extras
 kscreen
 kinfocenter
@@ -84,6 +90,10 @@ xdg-utils
 # like every other Otter package; the CI preflight checks it is built here
 # rather than looked for in a remote repo.
 otter-branding
+# The prompt otter-branding's /etc/fish/config.fish sources. A pinned release
+# binary (pkg/otter-oh-my-posh), for the same reason otter-twg is: nothing here
+# compiles what its author publishes.
+otter-oh-my-posh
 
 # The command palette. Super and the panel mark open it; Kickoff stays
 # installed and unbound. Built from pkg/, same as otter-branding, so a fresh
