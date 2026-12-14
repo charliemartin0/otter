@@ -85,6 +85,13 @@ def main():
             tmp = HERE / f"full-{key[0]}-{key[1]}.img"
             tmp.write_bytes(r.content)
             im = Image.open(tmp).convert("RGB")
+            if im.height > im.width:
+                tmp.unlink()
+                raise SystemExit(
+                    f"{name} is portrait ({im.width}x{im.height}). The shipped set is "
+                    "landscape-only: crop-to-fill at 16:10 cuts a portrait work's head "
+                    "off. Pick a landscape work in chosen.json."
+                )
             im.thumbnail(MAX, Image.LANCZOS)
             im = vignette(im)
             # Quality 88 where the artwork carries it, stepped down only for
