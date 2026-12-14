@@ -13,8 +13,8 @@
 # plasma-login-manager (a second display manager with its own boot unit) and
 # keeps SDDM out of the picture, and its optional 294 MB wallpapers package is
 # not what "one sane wallpaper" means. This list is the working session and
-# nothing else: plasma-desktop + kwin + plasma-workspace + SDDM, the two
-# applications a person lands in (konsole, dolphin), a text editor (kate), the
+# nothing else: plasma-desktop + kwin + plasma-workspace + SDDM, the
+# applications a person lands in (konsole, luciole, kate), the
 # Plasma settings pages that make the machine usable (kscreen, kinfocenter),
 # NetworkManager with the Plasma front end, PipeWire with WirePlumber, Mesa
 # with both Vulkan drivers, the portal, and fonts.
@@ -27,8 +27,15 @@ kwin
 # Plasma on Wayland, which is what the desktop runs.
 sddm
 
+# The file manager is Luciole (extra/luciole, MIT): a native Wayland binary
+# with no Qt or KIO, which is the session this desktop runs. Dolphin is not in
+# this list and nothing in Plasma requires it (on a Plasma 6.8 client, dolphin
+# reports neither a required-by nor an optional-for). kio-extras stays,
+# because the KDE applications that are here - kate, kinfocenter, plasma-nm -
+# still use KIO. Luciole's own desktop file is what /etc/xdg/mimeapps.list
+# names for folders and for the archives it browses (pkg/otter-branding).
 konsole
-dolphin
+luciole
 kate
 kio-extras
 kscreen

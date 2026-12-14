@@ -1,0 +1,33 @@
+# /etc/xdg/mimeapps.list - the system-wide handler for folders, below the
+# person's own ~/.config/mimeapps.list. This is a fallback, not a lock: pick
+# another application in System Settings > Applications > File Associations
+# and the person's file wins from then on (that is where xdg-mime writes).
+#
+# The desktop's file manager is Luciole (extra/luciole), not Dolphin, so the
+# handler named here is Luciole's own desktop file. inode/directory is the
+# folder case; the types after it are the archive formats Luciole's desktop
+# entry claims, so a double-clicked .zip opens in the file manager that can
+# browse and extract it.
+#
+# This file matters because Dolphin is gone: with no entry here, "open this
+# folder" resolves to whichever installed desktop file advertises
+# inode/directory with the highest preference, and the candidates on a client
+# are kate and zed - a text editor, not a file manager.
+
+[Default Applications]
+inode/directory=dev.noctalia.luciole.desktop
+application/zip=dev.noctalia.luciole.desktop
+application/x-tar=dev.noctalia.luciole.desktop
+application/x-7z-compressed=dev.noctalia.luciole.desktop
+application/vnd.rar=dev.noctalia.luciole.desktop
+application/x-rar=dev.noctalia.luciole.desktop
+application/x-rar-compressed=dev.noctalia.luciole.desktop
+application/x-compressed-tar=dev.noctalia.luciole.desktop
+application/x-bzip2-compressed-tar=dev.noctalia.luciole.desktop
+application/x-bzip-compressed-tar=dev.noctalia.luciole.desktop
+application/x-xz-compressed-tar=dev.noctalia.luciole.desktop
+application/x-zstd-compressed-tar=dev.noctalia.luciole.desktop
+application/gzip=dev.noctalia.luciole.desktop
+application/x-bzip2=dev.noctalia.luciole.desktop
+application/x-xz=dev.noctalia.luciole.desktop
+application/zstd=dev.noctalia.luciole.desktop

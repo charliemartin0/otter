@@ -16,7 +16,7 @@ which is data so CI can resolve it against the same repos the install uses.
 | --- | --- |
 | **KDE Plasma on Wayland** | `plasma-desktop`, `plasma-workspace`, `kwin`; the Wayland session is selected by default |
 | **SDDM** | the display manager, enabled on the client only; it starts the session at boot |
-| **Konsole, Dolphin, Kate** | a terminal, a file manager, a text editor |
+| **Konsole, Luciole, Kate** | a terminal, a file manager, a text editor |
 | **NetworkManager + plasma-nm** | the client's network stack; the Plasma applet and settings page drive the same daemon |
 | **PipeWire + WirePlumber** | audio, with the PulseAudio and ALSA compatibility layers |
 | **Mesa, vulkan-radeon, vulkan-intel** | the graphics stack: Mesa's drivers plus hardware Vulkan for AMD and Intel |
@@ -37,6 +37,37 @@ the KDE Bluetooth applet (`bluedevil`) - `bluez` and `bluez-utils` are
 installed and `bluetooth.service` is enabled, so a client pairs from a console
 with `bluetoothctl` today and from the panel once `bluedevil` is in the
 desktop list.
+
+## The file manager is Luciole
+
+Folders open in **Luciole** (`extra/luciole`, MIT), a native Wayland file
+manager with no Qt or KIO behind it. Dolphin is not installed: nothing in
+Plasma requires it, and `kio-extras` stays because the KDE applications that
+are here (Kate, the settings pages) still use KIO.
+
+The handler is explicit rather than "whichever desktop file advertises
+`inode/directory`": `/etc/xdg/mimeapps.list`, shipped by `otter-branding`,
+names `dev.noctalia.luciole.desktop` for folders and for the archive formats
+Luciole browses. A person's own `~/.config/mimeapps.list` wins over it, which
+is what `xdg-mime default` and System Settings → Applications → File
+Associations write.
+
+Three consequences worth knowing:
+
+- **Open and Save dialogs are unchanged.** They come from
+  `xdg-desktop-portal-kde`, which draws its own KIO-based chooser and never
+  needed Dolphin. Luciole also ships a FileChooser portal backend
+  (`/usr/share/xdg-desktop-portal/portals/luciole.portal`); it is installed but
+  not selected, because KDE's portal claims every interface with `UseIn=KDE`,
+  file chooser included. Selecting it means a `portals.conf` entry and
+  replacing the chooser for *every* application, not just the file manager's.
+- **"Show in folder" still works.** That path is the
+  `org.freedesktop.FileManager1` D-Bus name, which Dolphin provided and Luciole
+  provides now (`dev.noctalia.luciole.FileManager1.service`).
+- **There is no `Meta+E`.** Dolphin's desktop file carried
+  `X-KDE-Shortcuts=Meta+E`; Luciole's carries nothing, so the key does nothing
+  on a client. Open Luciole from the launcher, or bind it in System Settings →
+  Shortcuts.
 
 ## The greeter is X11, the session is Wayland
 

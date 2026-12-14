@@ -70,6 +70,7 @@ for path in \
     files/xdg/kdeglobals \
     files/xdg/kwinrc \
     files/xdg/kscreenlockerrc \
+    files/xdg/mimeapps.list \
     files/brand/otter-mark.svg \
     files/brand/otter-wordmark.svg \
     files/xdg/autostart/otter-branding.desktop; do
@@ -161,6 +162,27 @@ check("LookAndFeelPackage=org.otter.desktop" in defaults,
 kdeglobals = Path("files/xdg/kdeglobals").read_text()
 check("[KDE]" in kdeglobals and "LookAndFeelPackage=org.otter.desktop" in kdeglobals,
       "the system default must select the Otter global theme")
+
+# The file manager: folders open in Luciole, which is the client desktop's
+# package and not Dolphin. Every value in the group is asserted, because one
+# line naming a file manager the image does not install is a broken
+# double-click that only the person at the machine would find.
+mimeapps = Path("files/xdg/mimeapps.list").read_text()
+check("[Default Applications]" in mimeapps,
+      "the system default must have a [Default Applications] group")
+check("inode/directory=dev.noctalia.luciole.desktop" in mimeapps,
+      "a folder must open in Luciole's desktop file")
+handlers = {
+    line.split("=", 1)[1]
+    for line in mimeapps.splitlines()
+    if "=" in line and not line.startswith("#")
+}
+check(handlers == {"dev.noctalia.luciole.desktop"},
+      f"every handler must be Luciole's desktop file, found {sorted(handlers)}")
+check(not any("dolphin" in handler.lower() for handler in handlers),
+      "no handler may name Dolphin: the image does not install it")
+check('"$pkgdir/etc/xdg/mimeapps.list"' in pkgbuild,
+      "the package must install the file associations as a /etc/xdg default")
 
 lock = Path("files/xdg/kscreenlockerrc").read_text()
 check("[Greeter]" in lock and "WallpaperPlugin=org.kde.image" in lock,

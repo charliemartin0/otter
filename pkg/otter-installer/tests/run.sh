@@ -32,6 +32,10 @@ trap cleanup EXIT
 . "$lib/firmware.sh"
 # shellcheck source=/dev/null
 . "$lib/describe.sh"
+# desktop_packages is data-reading and touches no disk, so the client desktop's
+# package list is asserted below like the role sets are.
+# shellcheck source=/dev/null
+. "$lib/desktop.sh"
 
 # The installer reads its package lists from /usr/share/otter/installer on an
 # ISO; the tests read the same files from the source tree.
@@ -191,6 +195,21 @@ otter-twg
 docker
 docker-buildx
 docker-compose" "$(server_role_packages)"
+
+# --- the client desktop: a file manager, and not Dolphin -------------------
+# #190-onward: the desktop's file manager is Luciole, not Dolphin. Two lines
+# decide what "open this folder" does - the package, and the /etc/xdg default
+# that names its desktop file - so both are asserted, by name. With Dolphin
+# gone and no default, inode/directory resolves to whichever installed desktop
+# file advertises it (kate, zed): a text editor where a file manager belongs.
+expect_eq "desktop: the file manager is Luciole, not Dolphin" "luciole" \
+    "$(desktop_packages | grep -xE 'luciole|dolphin' || true)"
+expect_eq "desktop: KIO stays for the KDE applications that use it" "kio-extras" \
+    "$(desktop_packages | grep -x kio-extras || true)"
+mimeapps=$here/../../otter-branding/files/xdg/mimeapps.list
+expect_eq "desktop: the system default names Luciole's own desktop file" \
+    "dev.noctalia.luciole.desktop" \
+    "$(sed -n 's/^inode\/directory=//p' "$mimeapps" 2>/dev/null)"
 
 # --- the server's firmware (#74, #177) -------------------------------------
 # #74: a server is headless, and the installer read that as "no firmware at all"
