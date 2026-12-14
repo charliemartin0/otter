@@ -69,11 +69,15 @@ def _set_env(serial, key=None, admin_password=None):
         serial.note("TAILSCALE_AUTHKEY is in the live environment; the installer reads it, it is never written")
 
 
-def _answer(serial, hostname, role, encrypt=False, luks_passphrase=None):
+def _answer(serial, hostname, role, encrypt=False, luks_passphrase=None, keymap="us"):
     questions = [
         (DISK_PROMPT, "1", False, 300),
         (r"Role \(server or client\) \[", role, False, 120),
         (r"Host name \[", hostname, False, 120),
+        # Cha-172/CHA-240: the layout question sits between the host name and
+        # encryption. A prompt the harness does not know neither matches nor is
+        # answered, so the run would hang to its timeout instead of failing.
+        (r"Keyboard layout \[", keymap, False, 120),
         (ENCRYPT_PROMPT, "y" if encrypt else "n", False, 120),
     ]
     if encrypt:

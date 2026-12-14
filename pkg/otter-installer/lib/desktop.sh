@@ -68,6 +68,24 @@ KEYBOARD_LAYOUT=$1
 install -d -m 0755 /etc/xdg
 printf '[Layout]\nLayoutList=%s\nUse=true\n' "$KEYBOARD_LAYOUT" >/etc/xdg/kxkbrc
 
+# And a fourth place, because this installer puts the greeter on X11 (below):
+# an X11 keyboard takes its layout from X, not from kxkbrc. Without this file,
+# a person who chose uk types their password at the SDDM login screen on the
+# ISO's us layout and cannot log in - the machine boots, and looks broken.
+# This is the file `localectl set-x11-keymap` writes; kxkbrc is what Plasma
+# reads once the session is up, so both are needed and neither replaces the
+# other.
+install -d -m 0755 /etc/X11/xorg.conf.d
+cat >/etc/X11/xorg.conf.d/00-keyboard.conf <<CONF
+# Written by otter-installer: the same layout as /etc/vconsole.conf and
+# /etc/xdg/kxkbrc. Change it with 'localectl set-x11-keymap', or reinstall.
+Section "InputClass"
+        Identifier "system-keyboard"
+        MatchIsKeyboard "on"
+        Option "XkbLayout" "$KEYBOARD_LAYOUT"
+EndSection
+CONF
+
 # NetworkManager owns the client's network - but it is not the client's alone:
 # configure_network_manager (lib/network.sh) configures it for both roles since
 # #74, so what is left here is what only a desktop has.
@@ -119,8 +137,9 @@ EOF
 # failure here, where the console is still root on the live ISO and the message
 # can name the missing piece, instead of a black screen after the reboot.
 assert_client_desktop() {
-    in_target <<'EOF'
+    in_target "$KEYBOARD_LAYOUT" <<'EOF'
 set -euo pipefail
+KEYBOARD_LAYOUT=$1
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 3; }
 
 [[ -x /usr/bin/startplasma-wayland ]] ||
@@ -155,8 +174,14 @@ grep -qs '/usr/share/wallpapers/Otter/' /etc/xdg/kscreenlockerrc ||
     fail "the lock-screen config does not name an Otter painting"
 grep -qs '^NaturalScroll=true$' /etc/xdg/kwinrc ||
     fail "natural scrolling is not the system default"
-grep -qs '^LayoutList=us$' /etc/xdg/kxkbrc ||
-    fail "the desktop keyboard layout is not written in /etc/xdg/kxkbrc: the console and the desktop would type different characters"
+# The layout is the one the question was answered with, not a constant: this
+# asserted the literal 'us' until CHA-240, so every install on any other layout
+# died here and was reported as a broken desktop.
+grep -qsF "LayoutList=$KEYBOARD_LAYOUT" /etc/xdg/kxkbrc ||
+    fail "the desktop keyboard layout in /etc/xdg/kxkbrc is not $KEYBOARD_LAYOUT: the console and the desktop would type different characters"
+# And the greeter's own copy: an X11 login screen does not read kxkbrc.
+grep -qsF "XkbLayout\" \"$KEYBOARD_LAYOUT\"" /etc/X11/xorg.conf.d/00-keyboard.conf ||
+    fail "the X11 keyboard layout is not $KEYBOARD_LAYOUT: the SDDM login screen would type on another layout than the session"
 EOF
 }
 

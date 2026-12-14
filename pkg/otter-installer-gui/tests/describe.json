@@ -92,5 +92,28 @@
   "network": {
     "up": true,
     "refusal": null
+  },
+  "keyboard": {
+    "layout": "us",
+    "live": "us",
+    "choices": [
+      "us",
+      "uk",
+      "de",
+      "fr",
+      "es",
+      "it",
+      "nl",
+      "dk",
+      "no",
+      "se",
+      "fi",
+      "pl",
+      "pt",
+      "br",
+      "ch",
+      "cz"
+    ],
+    "hint": "the layout the console, the desktop and the initramfs type with; localectl list-keymaps prints every one this image carries"
   }
 }

@@ -12,12 +12,72 @@ RUN_DIR=/run/otter
 TARGET=/mnt
 
 # The keyboard layout, in the one place the installer reads it. It goes to the
-# console (vconsole.conf), the desktop (/etc/xdg/kxkbrc) and the initramfs (the
-# mkinitcpio keymap hook), because an encrypted root's passphrase is typed in
-# the initramfs layout before any of the others exist. A question that changes
-# it sets this variable; nothing writes a layout of its own (AGEN-48 owns the
-# GUI screen, otter#121 owns the encrypted boot path).
-KEYBOARD_LAYOUT=${OTTER_KEYBOARD_LAYOUT:-us}
+# console (vconsole.conf), the desktop (/etc/xdg/kxkbrc, and the X11 keymap the
+# SDDM greeter reads) and the initramfs (the mkinitcpio keymap hook), because an
+# encrypted root's passphrase is typed in the initramfs layout before any of the
+# others exist. `choose_keyboard` (otter-installer) asks for it and defaults to
+# the live session's own; nothing writes a layout of its own (otter#121 owns the
+# encrypted boot path, CHA-172 the question, CHA-240 the wrong-layout report).
+#
+# live_keymap -> the layout this live session is typing on, or us.
+#
+# A person installing a laptop in Europe is typing on whatever layout the live
+# ISO booted with, which is not necessarily the one the installed machine should
+# have - but it is the only layout the installer can observe, it is what the
+# person has already been typing on for the whole install, and it beats a
+# constant. /etc/vconsole.conf is the file setlocalectl and the console read.
+live_keymap() {
+    local k= conf=${OTTER_VCONSOLE_CONF:-/etc/vconsole.conf}
+    if [[ -r $conf ]]; then
+        k=$(sed -nE 's/^[[:space:]]*KEYMAP="?([A-Za-z0-9_-]+)"?[[:space:]]*$/\1/p' \
+            "$conf" | tail -n 1)
+    fi
+    printf '%s\n' "${k:-us}"
+}
+
+# keymap_exists <layout> -> 0 when this image carries that layout
+#
+# The list is `localectl list-keymaps` (systemd's own view; the target gets the
+# keymaps from the same kbd package) and, where localectl cannot answer, the
+# image's own keymap files. OTTER_KBD_DIR exists so the tests point it at a
+# fixture instead of the live ISO's /usr/share/kbd.
+keymap_exists() {
+    local layout=$1 dir=${OTTER_KBD_DIR:-/usr/share/kbd/keymaps}
+    [[ $layout =~ ^[A-Za-z0-9_+-]+$ ]] || return 1
+    if command -v localectl >/dev/null 2>&1 &&
+        localectl list-keymaps 2>/dev/null | grep -qxF -- "$layout"; then
+        return 0
+    fi
+    [[ -d $dir ]] || return 1
+    [[ -n $(find "$dir" -type f -name "$layout.map*" -print -quit 2>/dev/null) ]]
+}
+
+# list_keymaps -> one layout name per line, in the image's own order (nothing
+# when localectl cannot answer, which is a live environment without systemd and
+# never an ISO this installer runs on).
+list_keymaps() {
+    command -v localectl >/dev/null 2>&1 || return 0
+    localectl list-keymaps 2>/dev/null || true
+}
+
+# validate_keymap <layout> -> die with the sentence when the image has none
+#
+# "The keyboard was wrong" with no way to find the right one is half of what
+# CHA-240 reported; the command that lists them is in the message.
+validate_keymap() {
+    local layout=${1:-}
+    [[ -n $layout ]] ||
+        die "the keyboard layout cannot be empty: it is what the console, the desktop and the initramfs type with"
+    keymap_exists "$layout" && return 0
+    die "'$layout' is not a keyboard layout this image carries.
+    'localectl list-keymaps' prints every one of them (us, uk, de, fr, ...), and
+    the layout goes to the console, the desktop and the initramfs alike."
+}
+
+# The value every writer reads. OTTER_KEYBOARD_LAYOUT is a caller's answer (a
+# harness, --keymap's environment twin); otherwise it is the live session's own.
+KEYBOARD_LAYOUT=${OTTER_KEYBOARD_LAYOUT:-$(live_keymap)}
+
 SHARE=/usr/share/otter/installer
 
 REPLY=

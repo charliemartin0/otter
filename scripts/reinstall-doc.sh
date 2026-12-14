@@ -101,7 +101,8 @@ installer_questions() {
     # The order the console sees: the network comes before a disk is offered,
     # and the ESP question only exists when the machine has more than one.
     for fn in confirm_recorded_plan ensure_network choose_target choose_esp choose_role \
-              choose_hostname choose_encryption luks_read_new_passphrase luks_ask_passphrase; do
+              choose_hostname choose_keyboard choose_encryption luks_read_new_passphrase \
+              luks_ask_passphrase; do
         case $fn in
             confirm_recorded_plan) file=$repo_root/pkg/otter-installer/lib/state.sh ;;
             ensure_network) file=$repo_root/pkg/otter-installer/lib/network.sh ;;

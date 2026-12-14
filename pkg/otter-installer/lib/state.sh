@@ -152,6 +152,7 @@ state_save() {
         printf 'firmware=%s\n' "${FW:-}"
         printf 'role=%s\n' "${ROLE:-}"
         printf 'hostname=%s\n' "${HOSTNAME:-}"
+        printf 'keyboard=%s\n' "${KEYBOARD_LAYOUT:-}"
         printf 'admin_user=%s\n' "${ADMIN_USER:-}"
         printf 'encrypted=%s\n' "$( (( ${ENCRYPT:-0} )) && printf yes || printf no )"
         printf 'keep_esp=%s\n' "$( (( ${KEEP_ESP:-0} )) && printf yes || printf no )"
@@ -180,6 +181,9 @@ state_load() {
     FW=
     ROLE=
     HOSTNAME=
+    # The recorded layout, kept apart from KEYBOARD_LAYOUT: a fresh run's layout
+    # is the live session's (or --keymap's) and only a resume adopts the record.
+    KEYBOARD_LAYOUT_RECORDED=
     ADMIN_USER=
     ENCRYPT=0
     KEEP_ESP=0
@@ -199,6 +203,7 @@ state_load() {
             firmware) FW=$value ;;
             role) ROLE=$value ;;
             hostname) HOSTNAME=$value ;;
+            keyboard) KEYBOARD_LAYOUT_RECORDED=$value ;;
             admin_user) ADMIN_USER=$value ;;
             encrypted) [[ $value == yes ]] && ENCRYPT=1 || ENCRYPT=0 ;;
             keep_esp) [[ $value == yes ]] && KEEP_ESP=1 || KEEP_ESP=0 ;;

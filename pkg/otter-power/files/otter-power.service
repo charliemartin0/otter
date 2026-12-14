@@ -24,7 +24,13 @@ Type=oneshot
 # would delete the override moments after creating it.
 ExecStartPre=/usr/bin/install -d -m 0755 /run/otter/power
 ExecStartPre=/usr/bin/install -m 0666 /dev/null /run/otter/power/manual
-ExecStart=/usr/bin/otter-power apply
+# --settle: the daemon claims its bus name before it finishes restoring the
+# profile it saved in /var/lib/power-profiles-daemon, so a set issued the instant
+# the name appears can be taken back a moment later - a boot that ends on a
+# profile nobody asked for, with an empty journal (CHA-241). The window is bounded
+# (15 s, once), and a daemon that will not hold the value is reported rather than
+# waited on.
+ExecStart=/usr/bin/otter-power apply --settle 15
 
 [Install]
 WantedBy=power-profiles-daemon.service

@@ -871,8 +871,52 @@ grep -q '^KEYBOARD_LAYOUT=\$' "$pkgdir/lib/common.sh"
 expect_rc "keymap: the variable is defined once" 0 $?
 grep -q 'assert_initramfs_keymap' "$pkgdir/otter-installer"
 expect_rc "keymap: the bootloader phase asserts the initramfs carries it" 0 $?
-grep -q 'LayoutList=us' "$pkgdir/lib/desktop.sh"
-expect_rc "keymap: the desktop's own assertion exists too" 0 $?
+grep -qF 'LayoutList=$KEYBOARD_LAYOUT' "$pkgdir/lib/desktop.sh" &&
+    grep -qF 'XkbLayout" "$KEYBOARD_LAYOUT"' "$pkgdir/lib/desktop.sh"
+expect_rc "keymap: the desktop's own assertion follows the answered layout" 0 $?
+grep -qF '00-keyboard.conf' "$pkgdir/lib/desktop.sh"
+expect_rc "keymap: the X11 greeter's layout is written too (it does not read kxkbrc)" 0 $?
+
+# --- the question, and the layouts this image carries ----------------------
+#
+# The layout is the one thing whose wrong default cannot be seen until a
+# passphrase will not type or a login will not go in (CHA-240). What is testable
+# without a live ISO: the default comes from the live session, an image that has
+# no such layout is refused with a sentence naming the list, and
+# OTTER_KEYBOARD_LAYOUT is the caller's answer.
+vc=$tmp/vconsole.conf
+printf 'KEYMAP=uk\n' >"$vc"
+OTTER_VCONSOLE_CONF=$vc
+expect_eq "keymap: the default is the live session's own layout" uk "$(live_keymap)"
+OTTER_VCONSOLE_CONF=$tmp/none
+expect_eq "keymap: a live session with no vconsole.conf is us" us "$(live_keymap)"
+OTTER_VCONSOLE_CONF=
+# Sourced fresh, because the env var is read where the value is defined.
+expect_eq "keymap: OTTER_KEYBOARD_LAYOUT is the caller's answer" de \
+    "$(OTTER_KEYBOARD_LAYOUT=de ${BASH:-bash} -c ". $lib/common.sh; printf %s \"\$KEYBOARD_LAYOUT\"")"
+
+# A stubbed localectl, so the answer does not depend on this host's kbd package.
+keys=$tmp/keys
+mkdir -p "$keys"
+printf 'us\nuk\nde\n' >"$keys/keymaps.txt"
+cat >"$keys/localectl" <<'STUB'
+#!/usr/bin/env bash
+[[ ${1:-} == list-keymaps ]] && { cat "${KEYMAP_LIST:?}"; exit 0; }
+exit 1
+STUB
+chmod +x "$keys/localectl"
+PATH=$keys:$PATH
+export KEYMAP_LIST=$keys/keymaps.txt
+expect_eq "keymap: a layout the image carries is accepted" 0 \
+    "$(keymap_exists us >/dev/null 2>&1; echo $?)"
+keymap_exists qwerty-nonsense >/dev/null 2>&1
+expect_rc "keymap: one it does not carry is refused" 1 $?
+out=$( ( validate_keymap qwerty-nonsense ) 2>&1 )
+expect_rc "keymap: the refusal exits 1" 1 $?
+expect_in "keymap: and names the command that lists them" "localectl list-keymaps" "$out"
+expect_in "keymap: and quotes the layout that was typed" "qwerty-nonsense" "$out"
+out=$( ( validate_keymap ) 2>&1 )
+expect_in "keymap: an empty layout is refused" "cannot be empty" "$out"
 
 km=$tmp/keymap-bin
 mkdir -p "$km"

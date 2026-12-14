@@ -88,11 +88,14 @@ command decides which one it should be.
         root because it is machine policy. `on` clears any override and applies
         the rule now.
 
-  apply
+  apply [--settle SECONDS]
         Internal: what the udev rule and otter-power.service run. It is not
         meant to be typed; it does nothing when the rule is off, when a manual
         override is in force, or when the driver already shows the right
-        profile.
+        profile. --settle watches the property for SECONDS after asking (the
+        boot unit uses it): the daemon claims its bus name before it finishes
+        restoring its saved profile, so a set issued the instant the name
+        appears can be taken back by the daemon a moment later.
 
 Exit codes follow otter-status: 0 healthy, 1 degraded, 2 broken or misuse.
 
@@ -395,6 +398,27 @@ policy_reason() {
 # ---------------------------------------------------------------------------
 # Commands.
 
+# profile_settles <want> <seconds> -> 0 when the daemon still shows <want> after
+# watching it once a second.
+#
+# The window exists because the daemon restores the profile it saved in
+# /var/lib/power-profiles-daemon/state.ini at its own pace, and it claims its
+# bus name - which is when a unit ordered After= it starts, and when
+# otter-power.service therefore runs - before that restore completes. A set
+# issued the instant the name appears can be overwritten moments later by the
+# daemon itself, which is a machine that boots on a profile nobody asked for
+# with nothing in the journal to say why (CHA-241, measured on a fresh client on
+# 2026-12-11). Watching the property for a few seconds after the set is the
+# difference between "we asked" and "it took".
+profile_settles() {
+    local want=$1 seconds=$2 i=0
+    while ((i < seconds)); do
+        [[ $(ppd_profile) == "$want" ]] || return 1
+        sleep 1
+        i=$((i + 1))
+    done
+    [[ $(ppd_profile) == "$want" ]]
+}
 log_change() {
     if has logger; then
         logger -t "$prog" -p daemon.info "$*" || true
@@ -402,7 +426,15 @@ log_change() {
 }
 
 cmd_apply() {
-    local want cur c
+    local want cur c settle=0 attempt=1 seen=
+    case ${1:-} in
+        '') ;;
+        --settle)
+            settle=${2:-10}
+            [[ $settle =~ ^[0-9]+$ ]] || die "usage: $prog apply [--settle SECONDS]"
+            ;;
+        *) die "usage: $prog apply [--settle SECONDS]" ;;
+    esac
     c=$(conflict_owner)
     if [[ -n $c ]]; then
         log_change "not touching the profile: $c owns power profiles on this machine"
@@ -412,23 +444,48 @@ cmd_apply() {
     want=$(policy_profile)
     [[ -n $want ]] || return 0
     cur=$(ppd_profile)
-    [[ $cur != "$want" ]] || return 0
+    [[ $cur != "$want" ]] || settle=0
 
-    # udev's RUN child must never block the event queue: a driver that is not
-    # answering is a fact to report, not a reason to hang the boot.
-    if has timeout; then
-        timeout 20 "$PPDCTL" set "$want" || {
-            warn "could not set '$want' (powerprofilesctl set failed): the driver is not answering"
-            log_change "failed to move the profile from '${cur:-unknown}' to '$want'"
-            return 1
-        }
-    else
-        "$PPDCTL" set "$want" || {
-            warn "could not set '$want' (powerprofilesctl set failed)"
-            return 1
-        }
+    if [[ $cur != "$want" ]]; then
+        # udev's RUN child must never block the event queue: a driver that is not
+        # answering is a fact to report, not a reason to hang the boot.
+        if has timeout; then
+            timeout 20 "$PPDCTL" set "$want" || {
+                warn "could not set '$want' (powerprofilesctl set failed): the driver is not answering"
+                log_change "failed to move the profile from '${cur:-unknown}' to '$want'"
+                return 1
+            }
+        else
+            "$PPDCTL" set "$want" || {
+                warn "could not set '$want' (powerprofilesctl set failed)"
+                return 1
+            }
+        fi
+        log_change "profile ${cur:-unknown} -> $want ($(policy_reason))"
     fi
-    log_change "profile ${cur:-unknown} -> $want ($(policy_reason))"
+
+    # The driver can move it back under us; profile_settles explains how. Ask
+    # once more, and then say what happened instead of pretending the rule held.
+    while ((settle > 0 && attempt <= 2)); do
+        if profile_settles "$want" "$settle"; then
+            ((attempt == 1)) || log_change "the daemon took '$want' on the second ask"
+            return 0
+        fi
+        seen=$(ppd_profile)
+        log_change "the daemon moved off '$want' to ${seen:-nothing} within ${settle}s; asking again"
+        ((attempt == 1)) || break
+        if has timeout; then
+            timeout 20 "$PPDCTL" set "$want" >/dev/null 2>&1 || true
+        else
+            "$PPDCTL" set "$want" >/dev/null 2>&1 || true
+        fi
+        attempt=$((attempt + 1))
+    done
+    if ((settle > 0)); then
+        warn "'$want' did not stick: the daemon shows '${seen:-nothing}' after ${settle}s"
+        log_change "'$want' did not stick: the daemon shows '${seen:-nothing}'"
+        return 1
+    fi
     return 0
 }
 
@@ -598,7 +655,15 @@ cmd_status() {
     if [[ -n $profile && -z $dbus ]]; then
         printf 'disagree: the D-Bus ActiveProfile could not be read, so UI and console agreement was not checked\n'
     fi
-    printf 'exit %s: %s\n' "$rc" "$(case $rc in 0) printf healthy ;; 1) printf 'degraded: something above wants attention' ;; *) printf 'broken: there is no working driver' ;; esac)"
+    if [[ $rc == 1 && -n $wanted && -n $profile && $profile != "$wanted" && -z $(manual_profile) ]] && auto_enabled; then
+        # The sentence a person needs: with the rule on, a profile it did not ask
+        # for was set by something else, and the rule only re-runs on a boot or a
+        # cable event - which is how a laptop sat on performance for an afternoon
+        # on a fresh install (CHA-241).
+        printf 'exit 1: degraded: the rule asks for %s and the daemon shows %s, because something outside otter-power moved it; otter-power apply puts it back now, and the rule re-asserts at the next cable event or reboot\n' "$wanted" "$profile"
+    else
+        printf 'exit %s: %s\n' "$rc" "$(case $rc in 0) printf healthy ;; 1) printf 'degraded: something above wants attention' ;; *) printf 'broken: there is no working driver' ;; esac)"
+    fi
     return "$rc"
 }
 
@@ -675,7 +740,7 @@ main() {
         status) cmd_status "${1:-}" ;;
         set) cmd_set "${1:-}" ;;
         auto) cmd_auto "${1:-}" ;;
-        apply) cmd_apply ;;
+        apply) cmd_apply "${1:-}" "${2:-}" ;;
         version) printf '%s %s\n' "$prog" "$version" ;;
         help|-h|--help) usage ;;
         *) die "unknown command '$cmd' (try: $prog help)" ;;
