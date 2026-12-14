@@ -98,10 +98,10 @@ The host name is `/etc/hostname` and the name the machine gets on the tailnet
 
 ## What is derived, not asked
 
-- **The admin account** is `otter`. A 20-character password is generated, shown
-  once on the final screen, and written to `/root/otter-initial-password` on the
-  installed machine (mode 0600, root only) so a later root console or rescue can
-  read it. Change it with `passwd` and delete that file.
+- **The admin account** is `otter`. Choose and confirm its password before the
+  disk is changed. It is written to `/root/otter-initial-password` on the
+  installed machine (mode 0600, root only) so configure can resume. Delete that
+  file after installation and change the password with `passwd` if needed.
   `--admin-user` and `--admin-password` (or `OTTER_ADMIN_PASSWORD`) override
   them; `--ssh-key FILE` installs a public key and refuses SSH passwords. The
   account name must be a usable one and a supplied password at least 8
@@ -156,7 +156,7 @@ What happens to the disk:
 
 The ESP cannot be encrypted: the firmware, the loader and the kernel have to be
 readable before anybody can type a passphrase. Everything else - `/home`,
-`/var/lib/otter/kits`, the admin account, the generated password file - is on
+`/var/lib/otter/kits`, the admin account, the initial password file - is on
 the encrypted root.
 
 At boot the kernel's `encrypt` hook asks for the passphrase on the console

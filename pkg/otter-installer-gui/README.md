@@ -26,7 +26,7 @@ otter-installer --auto --disk <disk> --role <role> --hostname <name> \
 `--wifi` is added only when the window joined a network (see **The link**, below).
 
 `--keep-esp` and `--encrypt` are the disk's takeover and the root's encryption,
-both read from the document; the passphrase is not in this line at all (see
+both read from the document; neither password is in this line at all (see
 below). `--progress-fd 3` is how the phase list is the installer's own phase machine
 rather than a parse of prose, and `--no-reboot` keeps the finish screen in the
 window instead of on a console nobody is looking at.
@@ -45,9 +45,10 @@ selected at all.
 | 2 | **Role** — server or client, the host-name default each role carries, and the root encryption choice (client: on, server: off) or the installer's own refusal | the installer's role defaults and `encryption.defaults` |
 | 3 | **Keyboard** — one field, prefilled with the installer's own default (the live session's layout), refused here when `--describe` says this image carries no such layout | `--describe`'s `keyboard` (`layout`, `choices`, `hint`) |
 | 4 | **Passphrase** — the LUKS2 passphrase twice, masked by the field itself, compared before the disk is touched, and the screen says which layout the boot prompt will type on | `--describe`'s `encryption` and `MIN_PASSPHRASE_LENGTH`, and the keyboard answer |
-| 5 | **Confirm** — disk, role, host name, firmware, boot chain, root encryption, and the takeover sentence the install is gated on | `--describe` + the answers |
-| 6 | **Installing** — the six phases, pending/running/done with elapsed seconds, the failed phase named with its exit code | `--progress-fd` |
-| 7 | **Done / Failed** — reboot (or the phase that stopped), and the installer's own console output, which is where the generated admin password is | `--progress-fd`, the exit status, and the child's stdout |
+| 5 | **Administrator password** — the machine's own account, typed twice and masked, refused against `admin_password_problem`'s rules (8 characters, no line break) before the disk is touched | `lib/target.sh`'s `MIN_ADMIN_PASSWORD_LENGTH`, and `admin_password_problem` |
+| 6 | **Confirm** — disk, role, host name, firmware, boot chain, root encryption, that the admin password is set (never the password), and the takeover sentence the install is gated on | `--describe` + the answers |
+| 7 | **Installing** — the six phases, pending/running/done with elapsed seconds, the failed phase named with its exit code | `--progress-fd` |
+| 8 | **Done / Failed** — reboot (or the phase that stopped), and the installer's own console output | `--progress-fd`, the exit status, and the child's stdout |
 
 Both roles are on the role screen, side by side. They are `grow`n rather than
 `w_full`: a full-width child of a row is 100% of the row each, and Rune's base
@@ -65,9 +66,12 @@ otter-installer --auto --disk <disk> --role <role> --hostname <name> \
 
 `--keep-esp` is on wherever the document offers a takeover, because a disk whose
 partition 1 is an ESP is the one a person is installing over; recreating the ESP
-is the explicit other choice. The passphrase is **never** in that argv: it goes
-to the child as `OTTER_LUKS_PASSPHRASE`, which `crypt.sh` writes to a 0600 file
-and hands to `cryptsetup` as `--key-file`. `cargo test` pins both facts.
+is the explicit other choice. Neither password is **ever** in that argv: the LUKS
+passphrase goes to the child as `OTTER_LUKS_PASSPHRASE`, which `crypt.sh` writes
+to a 0600 file and hands to `cryptsetup` as `--key-file`, and the administrator
+password goes as `OTTER_ADMIN_PASSWORD`, the seam the console's own scripted
+install reads (`ADMIN_PASSWORD=${OTTER_ADMIN_PASSWORD:-}`). `cargo test` pins
+both facts.
 
 The keyboard screen sets the distro's one `KEYBOARD_LAYOUT` variable and writes
 none of the four files itself: a name this image has no map for is refused
@@ -99,7 +103,7 @@ So the window asks where the console asks, and only when the console would:
   window shows that sentence; it does not write its own.
 - A document without the key (an installer older than it) asks nothing: no fact,
   no question. A machine with a cable is asked nothing either, and its flow is
-  still the four steps it always was.
+  still the steps it always was.
 - **Join** runs `otter-wifi connect --ssid <name> --passphrase-file <0600 file>`
   — the console's tool, on a thread of its own, because a scan, an activation and
   a DNS answer take long enough that a frozen kiosk reads as a broken image. The
@@ -117,9 +121,27 @@ So the window asks where the console asks, and only when the console would:
   comes up on that network by itself.
 
 The passphrase is typed again at every boot, on the us keymap; the passphrase
-screen says so in one line. The admin password is not a field here - the
-installer generates it, prints it in its own summary, and the Done screen shows
-that summary verbatim.
+screen says so in one line.
+
+## The administrator password
+
+The machine's administrator account is the one a person signs in with, and sudo
+asks for it. The window asks for it on its own screen, twice, masked.
+The field's rules are `lib/target.sh`'s `admin_password_problem`
+applied before a disk is touched: at least `MIN_ADMIN_PASSWORD_LENGTH` (8)
+characters, no line break (`chpasswd` reads `user:password` lines, so a break
+would be a second account), and both fields the same.
+
+It reaches the child in its environment as `OTTER_ADMIN_PASSWORD` and never in
+argv, where `/proc` shows a process's arguments to every user on the box. The
+window clears it as soon as the child has it, and the confirm screen says the
+password is set without ever redrawing it. The installer's end summary does not
+print it either.
+
+The window does not yet detect a **resume** before asking. If the installer
+finds an existing recorded password on the target, it retains that password
+and refuses a different answer. If configure has not recorded one yet, it uses
+the answer supplied by the window.
 
 ## On the live medium
 
@@ -202,15 +224,17 @@ delete it afterwards — a Rune cache filled this device's root filesystem once.
 `--describe` document parses and carries the boot chain, the encryption defaults
 and the takeover sentence, a refused disk cannot be selected, the flags sent to
 the installer are exactly the decisions (`--keep-esp --encrypt` for a client on
-a takeover disk), the passphrase reaches the child in its environment and never
-in argv, the install does not start without the installer's own takeover
-sentence, the flow walks plan → role → passphrase → confirm and back, progress
-events build the phase list (including a phase a newer installer adds), and a
-failure names its phase and exit code.
+a takeover disk), the LUKS passphrase and the administrator password reach the
+child in its environment and never in argv, a password the installer would
+refuse stops the screen that asks for it, a resume sends no password at all, the
+install does not start without the installer's own takeover sentence, the flow
+walks plan → role → keyboard → passphrase → administrator password → confirm and
+back, progress events build the phase list (including a phase a newer installer
+adds), and a failure names its phase and exit code.
 
 The link has its own tests: the document carries `network`, a machine with no
 link starts on the network screen and a machine with one is asked nothing and
-keeps four steps, a document without the key asks nothing, the Wi-Fi passphrase
+keeps its link-free flow, a document without the key asks nothing, the Wi-Fi passphrase
 reaches the child as `OTTER_WIFI_PASSPHRASE` and never argv, `--wifi` is added
 only after a join rather than from a typed field, and the join's own output is
 kept as its last lines.

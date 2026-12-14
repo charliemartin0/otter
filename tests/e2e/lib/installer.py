@@ -56,7 +56,7 @@ def _set_secret(serial, var, value):
 def _set_env(serial, key=None, admin_password=None):
     """Hand the installer its two secrets through the live environment.
 
-    The installer generates the admin password when it is given nothing, so the
+    The installer requires an admin password for unattended installs, so the
     harness supplies one it can log in with; `OTTER_ADMIN_PASSWORD` is the
     documented way, and typed after `stty -echo` it never reaches the
     transcript. A client role gets no tailnet key at all.

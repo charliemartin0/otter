@@ -100,12 +100,13 @@ installer_questions() {
     local fn file body
     # The order the console sees: the network comes before a disk is offered,
     # and the ESP question only exists when the machine has more than one.
-    for fn in confirm_recorded_plan ensure_network choose_target choose_esp choose_role \
+    for fn in confirm_recorded_plan ensure_network choose_admin_password choose_target choose_esp choose_role \
               choose_hostname choose_keyboard choose_encryption luks_read_new_passphrase \
               luks_ask_passphrase; do
         case $fn in
             confirm_recorded_plan) file=$repo_root/pkg/otter-installer/lib/state.sh ;;
             ensure_network) file=$repo_root/pkg/otter-installer/lib/network.sh ;;
+            choose_admin_password) file=$repo_root/pkg/otter-installer/lib/target.sh ;;
             luks_read_new_passphrase | luks_ask_passphrase) file=$repo_root/pkg/otter-installer/lib/crypt.sh ;;
             *) file=$repo_root/pkg/otter-installer/otter-installer ;;
         esac
@@ -205,7 +206,7 @@ contract() {
     fi
     echo '## What the installer asks'
     echo
-    echo 'Every question has a default that Enter accepts. This is the list the'
+    echo 'Most questions have a default that Enter accepts; passwords require an answer. This is the list the'
     echo 'installer prints on the console, in order:'
     echo
     while IFS= read -r question; do
@@ -418,8 +419,8 @@ with everything unchanged.
 ## While it runs
 
 Five recorded phases (partition, base, packages, configure, bootloader), each
-printed as it starts, then a summary screen with the generated admin password.
-The password is also at `/root/otter-initial-password` on the installed machine.
+printed as it starts, then a summary screen. The admin password is chosen before
+disk writes and kept at `/root/otter-initial-password` (root only) for resume.
 The machine reboots into itself; the ISO is not needed again.
 
 ## When it does not come back

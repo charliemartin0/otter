@@ -68,9 +68,13 @@ const DEFAULT_INSTALLER: &str = "/usr/bin/otter-installer";
 /// so the window refuses it before the disk is touched rather than after.
 const MIN_PASSPHRASE: usize = 8;
 
+/// `lib/target.sh`'s MIN_ADMIN_PASSWORD_LENGTH. `admin_password_problem`
+/// refuses a shorter administrator password before the first write, so the
+/// window refuses it on its own screen rather than one phase later.
+const MIN_ADMIN_PASSWORD: usize = 8;
+
 /// How much of the installer's own console output the end screens keep. The
-/// console prints the generated admin password near the top of its summary and
-/// the phase list below it, so the tail has to be long enough to hold both.
+/// console prints its summary and phase list there.
 const OUTPUT_TAIL: usize = 80;
 
 /// How much of `otter-wifi`'s own output the link screen keeps. It names the
@@ -287,6 +291,10 @@ enum Screen {
     /// so that answer has to exist before the sentence is drawn.
     Keyboard,
     Passphrase,
+    /// The machine's administrator password, chosen by the person and typed
+    /// twice. It is asked of every fresh install - an encrypted root or not -
+    /// and not of a resume, whose password is already recorded on the target.
+    Admin,
     Confirm,
     Installing,
     Done,
@@ -373,6 +381,18 @@ struct State {
     encrypt: bool,
     pass: TextEdit,
     pass_again: TextEdit,
+    /// The administrator account's password, typed twice and compared here.
+    /// It leaves the window as `OTTER_ADMIN_PASSWORD` in the child's
+    /// environment, never as an argument.
+    admin_pass: TextEdit,
+    admin_pass_again: TextEdit,
+    /// Whether this run continues an install that is already on a disk. A
+    /// resume reuses the password `record_initial_password` wrote to the
+    /// target's `/root/otter-initial-password`, so the window asks nothing -
+    /// a second answer here would be a second password for the same account.
+    /// The window has no resume flow of its own yet; the flag is what keeps the
+    /// question off that path when one lands.
+    resume: bool,
     /// The Wi-Fi network the window joined, and its passphrase while the window
     /// still needs it. They exist only when `network.up` was false: a machine
     /// with a link is asked nothing, exactly as the console asks nothing.
@@ -393,7 +413,7 @@ struct State {
     /// sentence this window could write.
     wifi_error: Option<String>,
     /// The installer's own console output, kept for the end screens: the
-    /// generated admin password is printed there and nowhere else.
+    /// installer summary is printed there.
     output: Vec<String>,
     phases: Vec<PhaseRow>,
     current: Option<usize>,
@@ -449,6 +469,9 @@ impl State {
             hostname: Role::Server.hostname().to_string(),
             pass: TextEdit::default().secure(),
             pass_again: TextEdit::default().secure(),
+            admin_pass: TextEdit::default().secure(),
+            admin_pass_again: TextEdit::default().secure(),
+            resume: false,
             wifi_ssid: TextEdit::default(),
             wifi_pass: TextEdit::default().secure(),
             layout: TextEdit::default(),
@@ -523,10 +546,14 @@ impl State {
             Screen::Plan if self.disk().is_some() => Screen::Role,
             Screen::Role if self.keyboard_offered() => Screen::Keyboard,
             Screen::Role if self.encrypt && self.encryption_offered() => Screen::Passphrase,
+            Screen::Role if self.admin_password_offered() => Screen::Admin,
             Screen::Role => Screen::Confirm,
             Screen::Keyboard if self.encrypt && self.encryption_offered() => Screen::Passphrase,
+            Screen::Keyboard if self.admin_password_offered() => Screen::Admin,
             Screen::Keyboard => Screen::Confirm,
+            Screen::Passphrase if self.admin_password_offered() => Screen::Admin,
             Screen::Passphrase => Screen::Confirm,
+            Screen::Admin => Screen::Confirm,
             Screen::Confirm => Screen::Installing,
             other => other,
         };
@@ -540,6 +567,10 @@ impl State {
             Screen::Keyboard => Screen::Role,
             Screen::Passphrase if self.keyboard_offered() => Screen::Keyboard,
             Screen::Passphrase => Screen::Role,
+            Screen::Admin if self.encrypt && self.encryption_offered() => Screen::Passphrase,
+            Screen::Admin if self.keyboard_offered() => Screen::Keyboard,
+            Screen::Admin => Screen::Role,
+            Screen::Confirm if self.admin_password_offered() => Screen::Admin,
             Screen::Confirm if self.encrypt && self.encryption_offered() => Screen::Passphrase,
             Screen::Confirm if self.keyboard_offered() => Screen::Keyboard,
             Screen::Confirm => Screen::Role,
@@ -547,31 +578,42 @@ impl State {
         };
     }
 
-    /// How many steps the header draws. The link question is a step of its own
-    /// when it is asked at all, so a machine with a link still shows the same
-    /// four steps it always did.
-    fn steps(&self) -> u32 {
-        let base = if self.keyboard_offered() { 5 } else { 4 };
+    /// The questions this run asks, in the order it asks them. The header's
+    /// step count and its current step both come from this one list, so a
+    /// screen cannot be numbered differently from the order a person meets it.
+    ///
+    /// The link is a step of its own only when it is asked at all, and a resume
+    /// asks nothing about the password it already has.
+    fn flow(&self) -> Vec<Screen> {
+        let mut flow = Vec::new();
         if self.network_missing() {
-            base + 1
-        } else {
-            base
+            flow.push(Screen::Network);
         }
+        flow.push(Screen::Plan);
+        flow.push(Screen::Role);
+        if self.keyboard_offered() {
+            flow.push(Screen::Keyboard);
+        }
+        if self.encrypt && self.encryption_offered() {
+            flow.push(Screen::Passphrase);
+        }
+        if self.admin_password_offered() {
+            flow.push(Screen::Admin);
+        }
+        flow.push(Screen::Confirm);
+        flow
+    }
+
+    fn steps(&self) -> u32 {
+        self.flow().len() as u32
     }
 
     fn step(&self) -> u32 {
-        let base = match self.screen {
-            Screen::Network => 0,
-            Screen::Plan => 1,
-            Screen::Role => 2,
-            Screen::Keyboard => 3,
-            Screen::Passphrase | Screen::Confirm => 4,
-            _ => 5,
-        };
-        if self.network_missing() {
-            base + 1
-        } else {
-            base
+        let flow = self.flow();
+        match flow.iter().position(|screen| *screen == self.screen) {
+            Some(i) => i as u32 + 1,
+            // The install and its end screens sit on the last question's step.
+            None => flow.len() as u32,
         }
     }
 
@@ -661,6 +703,7 @@ impl State {
             }
         }
         self.passphrase_problem()
+            .or_else(|| self.admin_password_problem())
     }
 
     fn passphrase_problem(&self) -> Option<String> {
@@ -679,15 +722,64 @@ impl State {
         None
     }
 
+    /// Whether the window asks for the administrator password at all.
+    ///
+    /// A fresh install asks: the password is the person's, not one to write down
+    /// off a console screen, and the answer reaches the child as
+    /// `OTTER_ADMIN_PASSWORD`. A resume does not ask: the install it continues
+    /// recorded its password on the target (`/root/otter-initial-password`, read
+    /// back by `record_initial_password`), so a second question would set a
+    /// second password and quietly replace the one already chosen there.
+    fn admin_password_offered(&self) -> bool {
+        !self.resume
+    }
+
+    /// The typed administrator password, or the sentence that stops Continue.
+    /// The rules are `admin_password_problem`'s: `chpasswd` takes one
+    /// `user:password` line, so a line break would be read as a second account,
+    /// and a password under the floor is refused here rather than after the
+    /// partition table is gone.
+    fn admin_password_problem(&self) -> Option<String> {
+        if !self.admin_password_offered() {
+            return None;
+        }
+        let pw = self.admin_pass.text.as_str();
+        if pw.chars().any(|c| c == '\n' || c == '\r') {
+            return Some(
+                "No line breaks: the installer hands it to chpasswd, which would read a second line as another account."
+                    .to_string(),
+            );
+        }
+        if pw.chars().count() < MIN_ADMIN_PASSWORD {
+            return Some(format!(
+                "At least {MIN_ADMIN_PASSWORD} characters: the installer refuses a shorter administrator password."
+            ));
+        }
+        if pw != self.admin_pass_again.text.as_str() {
+            return Some("The two passwords do not match.".to_string());
+        }
+        None
+    }
+
     /// The passphrase leaves the window in the child's environment and nowhere
     /// else: `--auto --encrypt` takes it from `OTTER_LUKS_PASSPHRASE`, which
     /// crypt.sh writes to a 0600 file under its run directory and hands to
     /// cryptsetup as `--key-file`. Never argv (visible in `ps`), never the
     /// progress stream (that is a log), never a transcript.
+    ///
+    /// The administrator password travels the same way, on the seam the
+    /// console's own scripted install uses (`ADMIN_PASSWORD=${OTTER_ADMIN_PASSWORD:-}`):
+    /// the environment, never `--admin-password`, and not at all on a resume.
     fn install_env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
         if self.encrypt && !self.pass.text.is_empty() {
             env.push(("OTTER_LUKS_PASSPHRASE".to_string(), self.pass.text.clone()));
+        }
+        if self.admin_password_offered() && !self.admin_pass.text.is_empty() {
+            env.push((
+                "OTTER_ADMIN_PASSWORD".to_string(),
+                self.admin_pass.text.clone(),
+            ));
         }
         // The Wi-Fi passphrase travels the same way the console's unattended path
         // sends it (`OTTER_WIFI_PASSPHRASE`, read by `wifi_from_environment`), so
@@ -728,11 +820,13 @@ impl State {
         }
     }
 
-    /// Drop the passphrase as soon as the child has it, without leaving the old
+    /// Drop every secret as soon as the child has it, without leaving the old
     /// allocation in the window's heap.
     fn clear_passphrase(&mut self) {
         self.pass.replace_text(String::new());
         self.pass_again.replace_text(String::new());
+        self.admin_pass.replace_text(String::new());
+        self.admin_pass_again.replace_text(String::new());
         self.wifi_pass.replace_text(String::new());
     }
 
@@ -922,7 +1016,7 @@ fn spawn_install(
 
         // The console output is drained as it arrives: a piped stdout nobody
         // reads fills its pipe and stops the installer mid-install, and the
-        // generated admin password is printed there at the end.
+        // installer summary is printed there at the end.
         let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let mut readers = Vec::new();
         if let Some(out) = child.stdout.take() {
@@ -1662,6 +1756,70 @@ fn passphrase(s: &State, body: El) -> El {
     )
 }
 
+/// The machine's administrator password, typed twice and masked by the fields
+/// themselves. It is the password the person signs in with and sudo asks for, so
+/// the window asks for it rather than leaving them to copy one off the console's
+/// summary - and it is compared here, before the disk is touched, against the
+/// rules the installer applies at its own question.
+///
+/// The field says where it goes and where it does not: the child's environment,
+/// never its arguments, where `/proc` would show it to every user on the box.
+fn admin_password(s: &State, body: El) -> El {
+    let first = text_input(&s.admin_pass, type_::BODY)
+        .key("admin-pass")
+        .label("administrator password")
+        .single_line()
+        .w_full()
+        .padding(10.0)
+        .radius(8.0)
+        .fill(rgb(SURFACE))
+        .placeholder("the password to sign in with, at least 8 characters", rgb(MUTED))
+        .on_edit(|s: &mut State| &mut s.admin_pass);
+    let second = text_input(&s.admin_pass_again, type_::BODY)
+        .key("admin-pass-again")
+        .label("administrator password again")
+        .single_line()
+        .w_full()
+        .padding(10.0)
+        .radius(8.0)
+        .fill(rgb(SURFACE))
+        .placeholder("the same password again", rgb(MUTED))
+        .on_edit(|s: &mut State| &mut s.admin_pass_again);
+    let mut body = body
+        .child(text("The administrator password").font(H2).color(rgb(INK)))
+        .child(
+            text("The account this machine is signed in to, and the one sudo asks for. It is typed at the login screen after the first boot.")
+                .font(type_::BODY)
+                .color(rgb(MUTED)),
+        )
+        .child(first)
+        .child(second);
+    if !s.admin_pass.text.is_empty() {
+        if let Some(why) = s.admin_password_problem() {
+            body = body.child(alert(
+                "admin-pass-problem",
+                "this password cannot be used yet",
+                why,
+            ));
+        }
+    }
+    let ready = s.admin_password_problem().is_none();
+    body.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(action("admin-back", "Back", false).on_press(|s: &mut State| s.back()))
+            .child(
+                action("admin-next", "Continue", ready).on_press(|s: &mut State| {
+                    if s.admin_password_problem().is_none() {
+                        s.next()
+                    }
+                }),
+            ),
+    )
+}
+
 fn summary_row(key: &str, label: &str, value: String, warn: bool) -> El {
     row()
         .key(key.to_string())
@@ -1716,7 +1874,17 @@ fn confirm(s: &State, body: El) -> El {
             format!("{bootloader} on {esp}"),
             false,
         ))
-        .child(summary_row("sum-root", "root", root, false));
+        .child(summary_row("sum-root", "root", root, false))
+        .child(summary_row(
+            "sum-admin",
+            "admin",
+            if s.admin_password_offered() {
+                "the password you chose (not shown)".to_string()
+            } else {
+                "the password this install already has".to_string()
+            },
+            false,
+        ));
     if let Some(kept) = s.takeover().and_then(|t| t.keeps.clone()) {
         if s.keep_esp {
             rows = rows.child(summary_row(
@@ -1795,7 +1963,7 @@ fn confirm(s: &State, body: El) -> El {
 }
 
 /// The installer's own console output, as it printed it. It is what the console
-/// ends with - including the generated admin password - so the window shows it
+/// ends with, so the window shows it
 /// rather than keeping a second copy of the one secret in it.
 fn output_block(s: &State) -> Option<El> {
     if s.output.is_empty() {
@@ -1930,6 +2098,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         Screen::Role => role(s, body),
         Screen::Keyboard => keyboard(s, body),
         Screen::Passphrase => passphrase(s, body),
+        Screen::Admin => admin_password(s, body),
         Screen::Confirm => confirm(s, body),
         Screen::Installing => installing(s, body),
         Screen::Done => done(s, body),
@@ -1962,6 +2131,14 @@ mod tests {
 
     fn facts() -> Facts {
         serde_json::from_str(DOCUMENT).expect("the fixture is a real --describe document")
+    }
+
+    /// The password a fresh install asks for, typed twice as a person would.
+    /// Tests that only care about what else lies on the confirm screen use it so
+    /// the admin question is answered rather than left to stop the install.
+    fn choose_admin_password(s: &mut State) {
+        s.admin_pass.replace_text("otter-admin-pass");
+        s.admin_pass_again.replace_text("otter-admin-pass");
     }
 
     /// The same document with one blank disk appended: the shape stays the
@@ -2113,7 +2290,7 @@ mod tests {
         s.select_role(Role::Client);
         s.pass.replace_text(secret);
         s.pass_again.replace_text(secret);
-        assert_eq!(s.plan_problem(), None, "a matching passphrase clears the plan");
+        assert_eq!(s.passphrase_problem(), None, "a matching passphrase is accepted");
         assert_eq!(
             s.install_env(),
             vec![("OTTER_LUKS_PASSPHRASE".to_string(), secret.to_string())],
@@ -2153,6 +2330,7 @@ mod tests {
     #[test]
     fn keep_esp_defaults_on_and_recreating_the_esp_is_the_explicit_other_choice() {
         let mut s = State::with_facts(facts_with_blank_disk());
+        choose_admin_password(&mut s);
         assert!(
             s.keep_esp,
             "a disk whose partition 1 is an ESP is taken over, not wiped back to bare metal"
@@ -2199,7 +2377,7 @@ mod tests {
 
     #[test]
     fn the_installers_output_is_kept_for_the_end_screens() {
-        // The generated admin password is printed in the console summary, which
+        // The installer prints its console summary, which
         // is why the tail is worth showing at all - and why it must be long
         // enough to still hold the password after the phase list has printed.
         let mut text = String::new();
@@ -2221,7 +2399,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flow_walks_plan_role_passphrase_confirm_and_back() {
+    fn the_flow_walks_plan_role_passphrase_admin_confirm_and_back() {
         let mut s = State::with_facts(facts_with_blank_disk());
         assert_eq!(s.screen, Screen::Plan);
         s.next();
@@ -2238,13 +2416,124 @@ mod tests {
         s.pass.replace_text("correct horse battery");
         s.pass_again.replace_text("correct horse battery");
         s.next();
+        assert_eq!(
+            s.screen,
+            Screen::Admin,
+            "the administrator password is asked of every fresh install, encrypted or not"
+        );
+        choose_admin_password(&mut s);
+        s.next();
         assert_eq!(s.screen, Screen::Confirm);
+        s.back();
+        assert_eq!(s.screen, Screen::Admin, "a person can go back and change the password");
         s.back();
         assert_eq!(s.screen, Screen::Passphrase);
         s.back();
         assert_eq!(s.screen, Screen::Keyboard);
         s.back();
         assert_eq!(s.screen, Screen::Role);
+    }
+
+    /// The password is the person's, so the window takes it twice, refuses what
+    /// the installer would refuse, and sends it on the installer's own
+    /// environment seam (`OTTER_ADMIN_PASSWORD`) rather than an argument.
+    #[test]
+    fn the_admin_password_is_asked_of_a_fresh_install_and_sent_in_its_environment() {
+        let secret = "otter-admin-pass";
+        let mut s = State::with_facts(facts_with_blank_disk());
+        s.select_role(Role::Client);
+        s.pass.replace_text("correct horse battery");
+        s.pass_again.replace_text("correct horse battery");
+        s.admin_pass.replace_text(secret);
+        s.admin_pass_again.replace_text(secret);
+        assert_eq!(s.plan_problem(), None, "a matching pair clears the plan");
+        assert_eq!(
+            s.install_env(),
+            vec![
+                ("OTTER_LUKS_PASSPHRASE".to_string(), "correct horse battery".to_string()),
+                ("OTTER_ADMIN_PASSWORD".to_string(), secret.to_string()),
+            ],
+            "the console's own scripted seam, and never --admin-password"
+        );
+        let args = s.install_args();
+        assert!(!args.contains(&"--admin-password".to_string()));
+        for arg in &args {
+            assert!(
+                !arg.contains(secret),
+                "the password must never be an argument (it is visible in ps): {arg}"
+            );
+        }
+        s.clear_passphrase();
+        assert!(
+            s.install_env().is_empty(),
+            "the window keeps no copy of any password once the child has it"
+        );
+    }
+
+    /// Every rule `admin_password_problem` applies, refused on the screen that
+    /// asks the question rather than by the installer after the partition table
+    /// is gone.
+    #[test]
+    fn a_password_the_installer_would_refuse_stops_the_install() {
+        let mut s = State::with_facts(facts_with_blank_disk());
+        assert!(
+            s.plan_problem().is_some(),
+            "no answer is not an answer: a fresh install starts with a chosen password"
+        );
+        s.admin_pass.replace_text("short");
+        let why = s.admin_password_problem().expect("a short password is refused");
+        assert!(why.contains("At least 8"), "{why}");
+        s.admin_pass_again.replace_text("short");
+        assert!(s.plan_problem().is_some(), "the install cannot start on it");
+
+        s.admin_pass.replace_text("long enough");
+        s.admin_pass_again.replace_text("long enough!");
+        let why = s.admin_password_problem().expect("the two fields must agree");
+        assert!(why.contains("do not match"), "{why}");
+
+        s.admin_pass.replace_text("long\nenough");
+        s.admin_pass_again.replace_text("long\nenough");
+        let why = s.admin_password_problem().expect("a line break is refused");
+        assert!(why.contains("chpasswd"), "{why}");
+
+        s.admin_pass.replace_text("long enough");
+        s.admin_pass_again.replace_text("long enough");
+        assert_eq!(s.admin_password_problem(), None, "eight characters is enough");
+        assert_eq!(s.plan_problem(), None);
+    }
+
+    /// A resume continues an install that already recorded its administrator
+    /// password on the target (`/root/otter-initial-password`). Sending
+    /// `OTTER_ADMIN_PASSWORD` again would silently replace it - `record_initial_password`
+    /// prefers the environment over the recorded file - so the window asks
+    /// nothing and sends nothing. The window does not yet detect resume; an
+    /// interrupted install without a recorded password must supply one.
+    #[test]
+    fn a_resume_asks_nothing_and_never_replaces_the_recorded_password() {
+        let mut s = State::with_facts(facts_with_blank_disk());
+        s.resume = true;
+        // A value left in the field is not a value the window sends.
+        s.admin_pass.replace_text("a-different-password");
+        s.admin_pass_again.replace_text("a-different-password");
+        assert!(!s.admin_password_offered());
+        assert_eq!(s.admin_password_problem(), None);
+        assert_eq!(s.plan_problem(), None, "a resume has its answers already");
+        assert!(
+            !s.install_env().iter().any(|(k, _)| k == "OTTER_ADMIN_PASSWORD"),
+            "the recorded password is the one the install keeps"
+        );
+        assert!(!s.flow().contains(&Screen::Admin), "no question, no step");
+        s.next();
+        assert_eq!(s.screen, Screen::Role, "the flow keeps its own order");
+        s.select_role(Role::Server);
+        s.next();
+        assert_eq!(s.screen, Screen::Keyboard);
+        s.next();
+        assert_eq!(
+            s.screen,
+            Screen::Confirm,
+            "an unencrypted resume goes from the layout straight to the confirm screen"
+        );
     }
 
     #[test]

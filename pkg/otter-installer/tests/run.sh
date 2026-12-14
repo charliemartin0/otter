@@ -1527,6 +1527,32 @@ done
 # The password. chpasswd reads one `user:password` line per account, so a line
 # break is a second account, and a short one is refused at the console instead
 # of by chpasswd with the root filesystem already written.
+out=$( ( AUTO=1 ADMIN_PASSWORD=; choose_admin_password ) 2>&1 )
+expect_rc "password: unattended fresh install refuses a missing password" 1 $?
+expect_in "password: unattended error names the environment variable" "OTTER_ADMIN_PASSWORD" "$out"
+( AUTO=1 ADMIN_PASSWORD=ottertest123; choose_admin_password ) >/dev/null 2>&1
+expect_rc "password: unattended supplied password is accepted" 0 $?
+mkdir -p "$TARGET/root"
+printf '%s\n' saved-password >"$TARGET/root/otter-initial-password"
+( AUTO=1 ADMIN_PASSWORD=; choose_admin_password 1 ) >/dev/null 2>&1
+expect_rc "password: resume accepts a previously recorded password" 0 $?
+( ADMIN_PASSWORD=different-password; preserve_resume_password ) >/dev/null 2>&1
+expect_rc "password: resume refuses a different supplied password" 1 $?
+( ADMIN_PASSWORD=saved-password; preserve_resume_password; [[ -z $ADMIN_PASSWORD ]] ) >/dev/null 2>&1
+expect_rc "password: resume keeps its matching recorded password" 0 $?
+rm "$TARGET/root/otter-initial-password"
+out=$( ( AUTO=0 ADMIN_PASSWORD=; ask_secret() { IFS= read -r REPLY; }; choose_admin_password; printf 'result=%s' "$ADMIN_PASSWORD" ) <<'EOF'
+short
+long-enough
+different-password
+chosen-password
+chosen-password
+EOF
+)
+expect_rc "password: interactive selection retries invalid and mismatched answers" 0 $?
+expect_in "password: interactive selection keeps the confirmed answer" "result=chosen-password" "$out"
+( ADMIN_PASSWORD=; record_initial_password ) >/dev/null 2>&1
+expect_rc "password: recording without a password fails rather than generating one" 1 $?
 admin_password_problem '' >/dev/null 2>&1
 expect_rc "preflight: no password means the generated one" 0 $?
 admin_password_problem 'ottertest123' >/dev/null 2>&1

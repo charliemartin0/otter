@@ -3,7 +3,7 @@
 #
 # Four questions - the disk, the role, the host name, the keyboard layout - plus,
 # on a UEFI console, whether to encrypt the root, and everything else is derived:
-# the admin account is `otter`, its password is generated, the tailnet
+# the admin account is `otter`, its password is chosen by the user, the tailnet
 # is not joined here (pairing and `otter-client join` own that), and no package
 # is ever chosen at a prompt.
 #
@@ -166,9 +166,8 @@ bootloader) and ends on a screen that says what the machine does next.
   --admin-user NAME   the human account (default: otter). An empty or unusable
                       name is refused before the disk question.
   --admin-password V  its initial password, at least 8 characters and no line
-                      break. Default: one is generated and shown once at the
-                      end; OTTER_ADMIN_PASSWORD is the safer way to pass it
-                      (argv is visible to ps).
+                      break. The console asks if omitted; --auto requires
+                      OTTER_ADMIN_PASSWORD (safer than argv, visible to ps).
   --ssh-key FILE      a public key for the admin account; password
                       authentication over SSH is then refused.
   --encrypt           put the root filesystem inside a LUKS2 container instead
@@ -877,7 +876,7 @@ show_plan() {
     fi
     printf '  %-12s %s\n' "role" "$ROLE, tag $(role_tag "$ROLE")"
     printf '  %-12s %s\n' "host name" "$HOSTNAME"
-    printf '  %-12s %s\n' "admin" "$ADMIN_USER (password generated; --admin-password overrides)"
+    printf '  %-12s %s\n' "admin" "$ADMIN_USER (password chosen)"
     [[ -n $SSH_KEY_FILE ]] && printf '  %-12s %s\n' "ssh key" "$SSH_KEY_FILE, password auth refused"
     printf '  %-12s %s\n' "phases" "${PHASES[*]}"
     say ""
@@ -1104,10 +1103,7 @@ run_phases() {
 # Screens.
 
 next_steps_screen() {
-    local phase pw=
-    if [[ -s $(initial_password_file) ]]; then
-        pw=$(<"$(initial_password_file)")
-    fi
+    local phase
 
     say ""
     say "  role        $ROLE"
@@ -1127,14 +1123,6 @@ next_steps_screen() {
     fi
     say "  firmware    $(plan_firmware_summary "$FW")"
     say "  admin       $ADMIN_USER"
-    if [[ -n $pw ]]; then
-        say ""
-        say "  Initial password:"
-        say "    $pw"
-        say ""
-        say "  Write it down. It is also at /root/otter-initial-password on the"
-        say "  installed machine (root only); change it there with 'passwd'."
-    fi
     say ""
     say "  phases:"
     for phase in "${PHASES[@]}"; do
@@ -1508,9 +1496,15 @@ main() {
             # Everything the finished phases wrote is on this disk already: a
             # later failure must not claim nothing was changed.
             WROTE_DISK=1
+            # A front end cannot know whether --auto will discover an existing
+            # install. Never replace a recorded credential with its fresh answer.
+            preserve_resume_password
             # A resume has no disk question and no layout left to rehearse, but
             # the account it continues with is still an answer worth refusing
             # before `configure` runs it (CHA-237).
+            if [[ $ONLY_PHASE == configure ]] || { [[ -z $ONLY_PHASE ]] && ! phase_is_done configure; }; then
+                choose_admin_password 1
+            fi
             validate_answers
             resume_screen
             run_phases
@@ -1544,6 +1538,7 @@ main() {
     # fresh install takes the installer's default account back rather than an
     # empty name.
     [[ -n $ADMIN_USER ]] || ADMIN_USER=${ADMIN_USER_ARG:-${OTTER_ADMIN_USER:-otter}}
+    choose_admin_password
     # The admin answer is read before the disk question: a run that cannot
     # create its account is not offered a disk to erase (CHA-237).
     validate_admin_answer

@@ -48,8 +48,8 @@ The target question's prompt text has not changed, so an existing console driver
 still answers it; a partition name instead of a number is the alongside path,
 and a second question (the ESP) appears only for that path.
 
-Everything else is derived: the admin account is `otter` with a generated
-password (`--admin-user`, `--admin-password`/`OTTER_ADMIN_PASSWORD` and
+The admin account is `otter` with a password chosen and confirmed before any
+disk write (`--auto` requires `OTTER_ADMIN_PASSWORD`; `--admin-user`, `--admin-password` and
 `--ssh-key` override), the role's package set is fixed, and there is no tailnet
 key prompt and no pairing. `lib/state.sh` holds the phase bookkeeping;
 `otter-installer` holds the questions and the phase bodies.
@@ -539,7 +539,7 @@ firmware-to-layout decision, both loader entry formats (systemd-boot paths are
 relative to the ESP, GRUB's to the root filesystem), an encrypted root's
 command line and initramfs hooks, the client's firmware
 package list by name (a line lost there is a client with no Wi-Fi, and no VM run
-would notice), the generated password, the default host names, the state
+would notice), password selection, the default host names, the state
 file/phases — including that marking a phase twice records it once and that the
 next phase after a partial run is the right one — and, since #81, which devices
 may be a target at all, the free-space rehearsal's additive check, and the rule
