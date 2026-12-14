@@ -151,6 +151,11 @@ expect_eq "client firmware: the server's BIOS base list carries none of it" "" \
 # #109: a fresh client had no gh, so the git flow the docs describe could not
 # run on the machine we ship. The sets are asserted by name; losing a line has
 # to fail by name.
+#
+# docker-buildx is an optdepend of `docker` and docker-compose is a separate
+# package, so pacman installs the engine without either and `docker compose` is
+# simply missing on the machine; the two lines are the only place that says
+# otherwise, which is what this assertion is for.
 expect_eq "role packages: the client's set" \
     "git
 ripgrep
@@ -164,7 +169,10 @@ github-cli
 aws-cli-v2
 otter-twg
 qemu-desktop
-edk2-ovmf" "$(client_role_packages)"
+edk2-ovmf
+docker
+docker-buildx
+docker-compose" "$(client_role_packages)"
 expect_eq "role packages: the server's set" \
     "git
 ripgrep
@@ -179,7 +187,10 @@ otter-update
 otter-panel
 github-cli
 aws-cli-v2
-otter-twg" "$(server_role_packages)"
+otter-twg
+docker
+docker-buildx
+docker-compose" "$(server_role_packages)"
 
 # --- the server's firmware (#74, #177) -------------------------------------
 # #74: a server is headless, and the installer read that as "no firmware at all"
