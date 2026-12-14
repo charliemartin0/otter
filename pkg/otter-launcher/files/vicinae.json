@@ -42,7 +42,19 @@
     "media": { "enabled": false },
     "notes": { "enabled": false },
     "screenshots": { "enabled": false },
-    "power": { "enabled": false },
+    "power": {
+      "enabled": true,
+      "entrypoints": {
+        "hibernate": { "alias": "hibernate disk", "enabled": false },
+        "lock": { "alias": "lock screen lockscreen" },
+        "logout": { "alias": "logout signout log out", "preferences": { "confirm": true } },
+        "power-off": { "alias": "shutdown poweroff power off", "preferences": { "confirm": true } },
+        "reboot": { "alias": "restart", "preferences": { "confirm": true } },
+        "sleep": { "enabled": false },
+        "soft-reboot": { "enabled": false },
+        "suspend": { "alias": "sleep suspend" }
+      }
+    },
     "core": {
       "entrypoints": {
         "store": { "enabled": false },
