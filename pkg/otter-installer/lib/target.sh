@@ -1761,6 +1761,12 @@ EOF
     printf 'KEYMAP=%s\n' "$KEYBOARD_LAYOUT" >"$TARGET/etc/vconsole.conf"
     ln -sfn /usr/share/zoneinfo/UTC "$TARGET/etc/localtime"
 
+    # docker.service is here rather than in a role step for the same reason
+    # tailscaled is: the package list (lib/role.sh) carries Docker on both roles,
+    # and an engine nothing starts answers every `docker` command with "cannot
+    # connect to the Docker daemon". Enabled, not started - the first boot owns
+    # starting it - and no account is added to the `docker` group, so a person
+    # runs `sudo docker`.
     in_target <<'EOF'
 set -euo pipefail
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
@@ -1768,6 +1774,7 @@ locale-gen >/dev/null
 systemctl enable systemd-resolved.service >/dev/null
 systemctl enable fstrim.timer >/dev/null 2>&1 || true
 systemctl enable tailscaled.service >/dev/null
+systemctl enable docker.service >/dev/null
 EOF
 }
 

@@ -433,7 +433,7 @@ Every run installs in the same six steps, and each one is printed as it starts:
 | --- | --- |
 | `partition` | the filesystems and the mount at `/mnt` (and the ESP at `/mnt/boot`), and the install state file: a whole-disk install writes a GPT layout first, an alongside install formats the partition it was given (or creates one in free space) and changes nothing else; an encrypted install writes the LUKS2 header first and makes the filesystem inside the mapping |
 | `base` | `pacman -Sy`, `pacstrap` of the base system, the `[otter]` repo staged onto the target, and the target's own pacman sources |
-| `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set, the device firmware and `otter-client` on a client; and, on both, the power stack (`power-profiles-daemon` and `otter-power`) unless another power daemon already owns the machine, in which case the install reports which one won instead ([power](power.md)) |
+| `packages` | the role's packages: `otter-holt`/`otter-raft`/`otter-first-boot`/`otter-apps` on a server; the desktop set, the device firmware and `otter-client` on a client; and, on both, the power stack (`power-profiles-daemon` and `otter-power`) unless another power daemon already owns the machine, in which case the install reports which one won instead ([power](power.md)), and Docker (see [Docker on both roles](#docker-on-both-roles)) |
 | `configure` | `/etc/fstab`, host name, locale and time zone, network stack, accounts (the agent user before the admin), sshd, the kit image, this host's `host.conf` and motd, the role's power policy, the tailnet join when a key was supplied |
 | `bootloader` | kernel and initramfs into `/boot`, then systemd-boot on the ESP or GRUB on the BIOS boot partition, with the entry and assertions |
 | `done` | the summary, the initial password, what the machine does next, and the reboot |
@@ -465,6 +465,25 @@ alongside install is one partition among several, and the file says which one
 rather than assuming the disk is the installer's. The file holds no secret. It
 is what makes resume possible and what stops a second run from wiping a machine
 that already boots.
+
+### Docker on both roles
+
+Both roles install `docker`, `docker-buildx` and `docker-compose`, the same way
+they install `git`, `gh` and `aws`: on the role's own package list in
+[`lib/role.sh`](../pkg/otter-installer/lib/role.sh), which is the one list both
+installer surfaces read. The engine package does not depend on buildx (an
+optdepend of it) or on docker-compose (a package of its own), so the list names
+both, and `docker compose` and `docker buildx` exist on a fresh machine rather
+than being the first thing missing.
+
+`docker.service` is enabled in the `configure` phase, next to
+`tailscaled.service`: enabled, not started, so the first boot starts it and an
+install never talks to a daemon that is not up yet. Nobody is added to the
+`docker` group - membership of that group is root, and the installer adds no
+supplementary group to any account - so the command is `sudo docker ps`.
+
+Docker is a tool on the machine, not the kit's runtime: `otter-holt` still
+builds and runs its image with rootless podman (design D1).
 
 ## Device firmware (client role)
 
