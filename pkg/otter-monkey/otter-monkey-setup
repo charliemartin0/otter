@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# otter-monkey-setup - make the Monkey daemon runnable for user otter.
+#
+# The first-boot wizard's Monkey step runs this when a person says yes, and it
+# is the same command by hand. (A server carries otter-monkey because the
+# wizard has something to offer; the daemon itself is opt-in and stays disabled
+# until someone runs this.) What it does, idempotently:
+#
+#   1. links /usr/bin/omp into /home/otter/.bun/bin/omp, the path monkeyd looks
+#      for without shell startup files (and the window's engine setting names);
+#   2. enables linger for otter, so the user manager and /run/user/<uid> exist
+#      at boot with no login;
+#   3. enables and starts monkeyd.service (a package-owned system unit with
+#      User=otter - not a user unit dropped into the admin's home).
+#
+# It creates no key, no config and no state: `monkeyd doctor` says what the
+# daemon still needs (a model endpoint and its key), and the daemon itself
+# creates ~otter/.local/share/monkey owner-only on first start.
+set -euo pipefail
+
+prog=${0##*/}
+user=${OTTER_MONKEY_USER:-otter}
+home_override=${OTTER_MONKEY_HOME:-}
+linger_dir=${OTTER_MONKEY_LINGER_DIR:-/var/lib/systemd/linger}
+omp=${OTTER_MONKEY_OMP:-/usr/bin/omp}
+monkeyd=${OTTER_MONKEY_MONKEYD:-/usr/bin/monkeyd}
+unit=monkeyd.service
+
+say() { printf '%s\n' "$*"; }
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 2
+}
+
+# tests/run.sh drives this as a plain user against stubs; production requires
+# root because it writes in another account's home and enables a system unit.
+if [[ -z ${OTTER_MONKEY_SETUP_ASSUME_ROOT:-} ]] && ((EUID != 0)); then
+    die "run this as root: it enables a system unit and sets the daemon up for $user (sudo $prog)"
+fi
+
+home=$home_override
+if [[ -z $home ]]; then
+    home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6) || home=
+fi
+[[ -n $home ]] || die "user $user does not exist: monkeyd runs as the otter admin account"
+[[ -x $monkeyd ]] || die "$monkeyd is not installed: the otter-monkey package ships it"
+[[ -x $omp ]] || die "$omp is not installed: the otter-monkey package ships it"
+
+# 1. The engine where monkeyd finds it without a shell startup file.
+install -d -m 0755 -- "$home/.bun" "$home/.bun/bin"
+ln -sfn -- "$omp" "$home/.bun/bin/omp"
+if ((EUID == 0)); then
+    chown "$user:$user" "$home/.bun" "$home/.bun/bin"
+    chown -h "$user:$user" "$home/.bun/bin/omp"
+fi
+
+# 2. Linger for otter. loginctl is the normal way; a chroot or a live medium
+# with no logind gets the same flag as a file, which is what loginctl writes.
+if command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$user" >/dev/null 2>&1; then
+    :
+else
+    install -d -m 0755 -- "$linger_dir"
+    : >"$linger_dir/$user"
+fi
+
+# 3. The unit turns on here, not at package install: the daemon stays off until
+# a person says yes to the wizard step (or runs this by hand).
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+    systemctl enable --now "$unit"
+else
+    die "systemctl not found: cannot enable $unit"
+fi
+
+say "monkey: monkeyd enabled for $user ($(systemctl is-active "$unit" 2>/dev/null || echo started))"
+say "monkey: state lives in $home/.local/share/monkey; 'sudo -u $user monkeyd doctor' shows what is left"

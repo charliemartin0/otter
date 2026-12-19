@@ -89,6 +89,21 @@ otter-client ssh           # the client's path to the server, proven by the sess
 `docs/status.md` lists the checks, the exit codes (0 healthy, 1 something to fix,
 2 not installed as part of a raft) and the failures worth knowing about.
 
+## Monkey on a server
+
+A server carries Monkey, the development ADE, as `otter-monkey`: the pinned
+`monkeyd` daemon and `monkey` window, bun and omp. The daemon is a system unit
+(`User=otter`) and stays off until a person enables it - the first boot asks
+once, default No:
+
+```sh
+sudo otter-first-boot --step monkey   # or: sudo otter-monkey-setup
+sudo systemctl status monkeyd
+```
+
+See `docs/monkey.md` for the pins, the unit and what is still the person's
+step (model credentials).
+
 ## The window, and the one Rune revision
 
 The tailnet panel (`pkg/otter-panel-gui`) is a [Rune](https://github.com/anomalyco/rune)

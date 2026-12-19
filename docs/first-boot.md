@@ -1,14 +1,15 @@
 # First boot
 
 An installed Otter server boots to a wizard, on the console, before its login
-prompt. It does three things and then gets out of the way:
+prompt. It does four things and then gets out of the way:
 
 ```
 Otter first boot - otter-1
 
-  Three things left: pair this machine with Capy, give its kit the
-  GitHub token agents clone with, then choose its apps. All three can be
-  done later; this machine boots and answers ssh either way.
+  Four things left: pair this machine with Capy, give its kit the
+  GitHub token agents clone with, choose its apps, and enable the Monkey
+  daemon if you want it. All four can be done later; this machine boots
+  and answers ssh either way.
 
   Pairing needs the Capy app on a phone or another computer: a person
   approves this machine there, and nothing else on this machine can.
@@ -199,6 +200,38 @@ command, and points at `/var/log/otter/apps.log`.
 If `otter-apps` is not installed the step says so and skips; nothing else
 changes.
 
+## Step 4: the Monkey daemon
+
+The last step offers Monkey, the development ADE Otter carries as
+`otter-monkey` (see [monkey.md](monkey.md)). It is a daemon on the server, so
+the default is **No**:
+
+```
+  Monkey daemon
+
+  Monkey is a development ADE: a daemon (monkeyd) on this machine that
+  runs bots in projects, with the omp engine beside it. It runs as the
+  'otter' account, keeps its state in that account's home
+  (~/.local/share/monkey), and reports through `systemctl status monkeyd`.
+  It ships no key: after it starts, `sudo -u otter monkeyd doctor` says
+  what the model endpoint still needs.
+
+  Enable the Monkey daemon now? [y/N]:
+```
+
+Answering **Yes** runs `sudo otter-monkey-setup`: it links `omp` into
+`/home/otter/.bun/bin/omp`, enables linger for `otter`, and enables and
+starts the system unit `monkeyd.service` (`User=otter`). Answering No (or
+`--yes`, which takes the default) stamps the step skipped and leaves the
+package installed and the daemon disabled; `sudo otter-monkey-setup` runs the
+same thing by hand whenever someone wants it.
+
+When `otter-monkey` is not installed (an older server upgraded before the
+package was in its repo), the step says so and stamps itself, so it is not
+asked every boot. Nothing here writes a key or a config: Monkey's engine
+credentials are the person's own step, and `monkeyd doctor` names what is
+missing.
+
 ## Later: running a step again
 
 Every step is stamped, so a second boot neither re-pairs nor re-offers what is
@@ -212,16 +245,19 @@ done. The stamps live in `/var/lib/otter/first-boot/`:
 | `steps/github.skipped` | a person said no, or `--yes` had no token to give |
 | `steps/apps` | the picker was offered |
 | `steps/apps.skipped` | a person said no, at the wizard |
+| `steps/monkey` | the Monkey daemon step was offered (enabled, or the package is absent) |
+| `steps/monkey.skipped` | a person said no to the Monkey daemon |
 | `done` | nothing left to offer; the console is a plain login prompt |
 
 ```
 sudo otter-first-boot                run whatever is not done yet
-sudo otter-first-boot --redo         offer all three steps again
+sudo otter-first-boot --redo         offer all four steps again
 sudo otter-first-boot --step github  just the GitHub token
 sudo otter-first-boot --step apps    just the picker
+sudo otter-first-boot --step monkey  just the Monkey daemon
 sudo otter-first-boot --yes          no questions, defaults (automation; the
                                      token step is skipped, because a token
-                                     cannot have a default)
+                                     cannot have a default, and Monkey is off)
 ```
 
 A *failed* pairing is not stamped, so a machine whose network was down on its
@@ -244,6 +280,7 @@ sudo otter-secret set github-token    # hidden prompt; verified before it replac
 sudo otter-holt token --prove         # gh auth status + git ls-remote, inside the kit
 sudo otter-apps                       # the interactive picker, for other bundles
 sudo otter-apps install --defaults --yes
+sudo otter-monkey-setup               # enable the Monkey daemon (linger, omp link, monkeyd.service)
 sudo otter-first-boot --redo
 ```
 

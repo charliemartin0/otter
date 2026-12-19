@@ -185,6 +185,7 @@ otter-apps
 otter-bookmarks
 otter-update
 otter-panel
+otter-monkey
 github-cli
 aws-cli-v2
 otter-twg

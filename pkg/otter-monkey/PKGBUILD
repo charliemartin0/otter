@@ -1,0 +1,130 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-monkey
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Monkey: the development ADE for Otter (monkeyd daemon and monkey window), with its pinned bun and omp engine'
+arch=('x86_64')
+url='https://github.com/charliemartin0/monkey'
+license=('GPL-3.0-or-later' 'MIT')
+# The release binaries are Rust builds (glibc, libgcc_s). bash and systemctl
+# are what otter-monkey-setup is made of; systemd is a system requirement of
+# every Otter machine. gh and git are optional: monkeyd runs without them and
+# doctor says what is missing.
+depends=('glibc' 'gcc-libs' 'bash' 'systemd')
+# This package is the one bun and one omp a Monkey machine has: the image pins
+# none of its own, and omp has to be the exact build monkeyd's version check
+# accepts (omp/19.6.1). Claiming the names makes a second bun or omp fail to
+# install instead of shadowing these in /usr/bin.
+provides=('bun' 'omp')
+conflicts=('bun' 'bun-bin' 'omp')
+optdepends=('github-cli: dispatch landing and draft pull requests (gh)')
+
+# !strip and !debug are load-bearing, as in otter-twg: the release binaries and
+# bun carry appended payloads/sections that stripping rewrites, and the
+# compiled omp binary is a complete runtime.
+options=('!strip' '!debug')
+
+# ---------------------------------------------------------------------------
+# The pin block. Everything this package installs is named here, and every
+# input is checked by sha256 before it is built or shipped:
+#
+#   monkey window + monkeyd daemon   GitHub release v0.3.0 of charliemartin0/monkey
+#                                    (tag v0.3.0 = commit d032a808...; the release
+#                                    workflow builds --release -p monkey -p monkeyd
+#                                    on Ubuntu and publishes the two binaries plus
+#                                    SHA256SUMS). The hashes below are that
+#                                    release's SHA256SUMS, and match the digest
+#                                    the GitHub release API reports for each asset.
+#   bun                              oven-sh/bun release bun-v1.4.5, linux-x64,
+#                                    the exact build proven against monkeyd
+#                                    (omp needs >= 1.4.4).
+#   omp                              can1357/oh-my-pi release v19.6.1,
+#                                    omp-linux-x64: the standalone compiled build
+#                                    of @oh-my-pi/pi-coding-agent 19.6.1. monkeyd
+#                                    accepts only `omp --version` == omp/19.6.1.
+#                                    Installed as /usr/bin/omp and linked into
+#                                    /home/otter/.bun/bin/omp by
+#                                    otter-monkey-setup, which is where monkeyd
+#                                    looks without shell startup files.
+#
+# Moving any pin is: change the version here, replace the URL's version, paste
+# the publisher's own sha256, and bump pkgrel.
+_monkey_ver=0.3.0
+_monkey_commit=d032a808eaef7480375bcff9787a2adc8804a932
+_bun_ver=1.4.5
+_omp_ver=19.6.1
+
+_monkey_url="https://github.com/charliemartin0/monkey/releases/download/v${_monkey_ver}"
+_omp_url="https://github.com/can1357/oh-my-pi/releases/download/v${_omp_ver}"
+_bun_url="https://github.com/oven-sh/bun/releases/download/bun-v${_bun_ver}"
+
+source=(
+    "monkey-${pkgver}::${_monkey_url}/monkey"
+    "monkeyd-${pkgver}::${_monkey_url}/monkeyd"
+    "omp-${_omp_ver}-linux-x64::${_omp_url}/omp-linux-x64"
+    "bun-${_bun_ver}-linux-x64.zip::${_bun_url}/bun-linux-x64.zip"
+    "LICENSE::https://raw.githubusercontent.com/charliemartin0/monkey/${_monkey_commit}/LICENSE"
+    "LICENSE.omp::${_omp_url}/LICENSE"
+)
+sha256sums=(
+    '56532eb2b440cfb9c32d91657492ff5287d5d7ebed4c1660bfe5c75436274c16'
+    '97612a39c195d6c09c04588ddbefe4560c0d3cede638a19c21134a2d98011425'
+    'ce184ced5af38482d20be7ae5dabe8080ef175e30c1befe7cd6667887bd255a3'
+    '94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb'
+    '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
+    '16c45f9d667442781f03fa198914cc39abcaa48ec5ed8f644643e554ca2fbf63'
+)
+
+# Nothing is compiled. monkey and monkeyd are Monkey's release binaries, omp is
+# oh-my-pi's compiled release, bun is bun's release zip. A build step here would
+# be the thing this package exists not to have, and tests/run.sh fails if a
+# compiler or a build command appears.
+build() {
+    :
+}
+
+# Runs on every ISO build (makepkg's check), asserting what a machine cannot
+# show you afterwards: that nothing compiled, that the files are the pinned
+# releases, that monkeyd answers 0.3.0, that omp answers omp/19.6.1, that the
+# unit is a system unit for User=otter with the agreed restart policy, and that
+# otter-monkey-setup does what the wizard step relies on.
+check() {
+    cd "$startdir"
+    bash tests/run.sh \
+        "$srcdir/monkey-${pkgver}" \
+        "$srcdir/monkeyd-${pkgver}" \
+        "$srcdir/omp-${_omp_ver}-linux-x64"
+}
+
+package() {
+    install -Dm0755 "$srcdir/monkey-${pkgver}" "$pkgdir/usr/bin/monkey"
+    install -Dm0755 "$srcdir/monkeyd-${pkgver}" "$pkgdir/usr/bin/monkeyd"
+
+    # omp: the standalone release binary, with /usr/bin/omp a symlink to it so
+    # the real file is under /usr/lib and pacman owns it once.
+    install -Dm0755 "$srcdir/omp-${_omp_ver}-linux-x64" "$pkgdir/usr/lib/otter-monkey/omp/omp"
+    install -d -m 0755 "$pkgdir/usr/bin"
+    ln -s ../lib/otter-monkey/omp/omp "$pkgdir/usr/bin/omp"
+
+    # bun: the linux-x64 zip carries bun-linux-x64/bun.
+    install -d -m 0755 "$pkgdir/usr/bin"
+    bsdtar -xf "$srcdir/bun-${_bun_ver}-linux-x64.zip" -C "$pkgdir/usr/bin" \
+        --strip-components=1 bun-linux-x64/bun
+    chmod 0755 "$pkgdir/usr/bin/bun"
+
+    install -Dm0755 "$startdir/otter-monkey-setup" "$pkgdir/usr/bin/otter-monkey-setup"
+    install -Dm0644 "$startdir/monkeyd.service" "$pkgdir/usr/lib/systemd/system/monkeyd.service"
+
+    install -Dm0644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm0644 "$srcdir/LICENSE.omp" "$pkgdir/usr/share/licenses/$pkgname/LICENSE.omp"
+    install -Dm0644 "$startdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+
+    # What otter-update, otter-status and the wizard can read without running a
+    # binary: the release and the two engine pins this package guarantees.
+    install -d -m 0755 "$pkgdir/usr/share/otter/monkey"
+    printf '%s\n' "$pkgver" >"$pkgdir/usr/share/otter/monkey/VERSION"
+    printf '%s\n' "$_omp_ver" >"$pkgdir/usr/share/otter/monkey/OMP"
+    printf '%s\n' "$_bun_ver" >"$pkgdir/usr/share/otter/monkey/BUN"
+    printf '%s\n' "$_monkey_commit" >"$pkgdir/usr/share/otter/monkey/COMMIT"
+}
