@@ -179,6 +179,18 @@ if [[ ${SECRET_EXIT:-0} == 0 ]]; then : >"$STUB_DIR/token"; fi
 exit "${SECRET_EXIT:-0}"
 STUB
 
+cat >"$work/bin/otter-monkey-setup" <<'STUB'
+#!/usr/bin/env bash
+printf 'otter-monkey-setup %s\n' "$*" >>"$STUB_CALLS"
+printf 'monkey: monkeyd enabled for otter (active)\n'
+exit "${MONKEY_SETUP_EXIT:-0}"
+STUB
+
+cat >"$work/bin/monkeyd" <<'STUB'
+#!/usr/bin/env bash
+printf 'monkeyd 0.3.0\n'
+STUB
+
 cat >"$work/bin/otter-pair" <<'STUB'
 #!/usr/bin/env bash
 printf 'otter-pair %s\n' "$*" >>"$STUB_CALLS"
@@ -207,6 +219,11 @@ export OTTER_FIRST_BOOT_CONF=$work/no-such-holt.conf
 
 run_pair() { OTTER_PAIR_ATTEMPTS=${1:-3} "$pair" "${@:2}" >"$work/last.out" 2>&1; }
 run_wizard() { "$wizard" "$@" >"$work/last.out" 2>&1; }
+run_monkey_step() {
+    local input=$1
+    shift
+    printf '%s\n' "$input" | "$wizard" --step monkey "$@" >"$work/last.out" 2>&1
+}
 # Interactive: a pty for /dev/tty, so the prompt otter-pair asks is the real one.
 run_tty() {
     local input=$1
@@ -321,6 +338,8 @@ check "before it installed that list" \
 check "the pairing step is stamped" test -e "$work/state/steps/pairing"
 check "the token step is stamped skipped without an answer" test -e "$work/state/steps/github.skipped"
 check "the apps step is stamped" test -e "$work/state/steps/apps"
+check "the Monkey step defaults to No and is stamped skipped" test -e "$work/state/steps/monkey.skipped"
+check "and the daemon was not enabled" not_contains "$STUB_CALLS" "otter-monkey-setup"
 check "the wizard is done" test -e "$work/state/done"
 check "pairing came before the token step" \
     test "$(grep -nE '^otter-pair( --yes)?$' "$STUB_CALLS" | cut -d: -f1)" -lt "$(grep -n 'otter-holt token --state' "$STUB_CALLS" | head -n1 | cut -d: -f1)"
@@ -340,6 +359,59 @@ ncheck "and stores nothing" grep -q 'otter-secret set' "$STUB_CALLS"
 check "--redo offers the picker again" run_wizard --yes --redo --step apps
 check "which installs again" contains "$STUB_CALLS" "otter-apps install --defaults --yes"
 ncheck "--redo on the picker alone does not pair" bare_pair "$STUB_CALLS"
+
+# ---------------------------------------------------------------------------
+# The Monkey daemon step: default No, stamped, self-skipping when pkg absent.
+reset_machine
+check "the Monkey step is offered with default No" run_wizard --yes --step monkey
+check "with --yes it enables nothing" not_contains "$STUB_CALLS" "otter-monkey-setup"
+check "and says the command to enable it later" contains "$work/last.out" "sudo otter-monkey-setup"
+check "the skip is stamped" test -e "$work/state/steps/monkey.skipped"
+: >"$STUB_CALLS"
+check "a skipped Monkey step is not asked again" run_wizard --yes --step monkey
+check "which says so" contains "$work/last.out" "skipped earlier"
+check "and enables nothing" not_contains "$STUB_CALLS" "otter-monkey-setup"
+
+reset_machine
+check "answering yes enables the Monkey daemon" run_monkey_step y
+check "through otter-monkey-setup" contains "$STUB_CALLS" "otter-monkey-setup"
+check "the step is stamped done" test -e "$work/state/steps/monkey"
+ncheck "and not stamped skipped" test -e "$work/state/steps/monkey.skipped"
+check "the result is said out loud" contains "$work/last.out" "monkey: daemon enabled"
+: >"$STUB_CALLS"
+check "a second run does nothing" run_monkey_step y
+check "and says it was offered already" contains "$work/last.out" "offered already"
+ncheck "and does not enable anything again" grep -q 'otter-monkey-setup' "$STUB_CALLS"
+
+reset_machine
+check "answering no stamps skipped" run_monkey_step n
+check "and leaves the daemon disabled" not_contains "$STUB_CALLS" "otter-monkey-setup"
+check "with the command to enable it later" contains "$work/last.out" "sudo otter-monkey-setup"
+check "the skip is stamped" test -e "$work/state/steps/monkey.skipped"
+
+reset_machine
+MONKEY_SETUP_EXIT=1 run_monkey_step y
+check "a failed setup fails the wizard" test $? -ne 0
+check "and names the retry command" contains "$work/last.out" "sudo otter-monkey-setup"
+check "the step is stamped offered either way" test -e "$work/state/steps/monkey"
+
+reset_machine
+: >"$STUB_CALLS"
+check "--redo offers the Monkey step again" run_monkey_step y --redo
+check "which enables it" contains "$STUB_CALLS" "otter-monkey-setup"
+
+# otter-monkey absent is a clean skip, stamped, not a broken boot.
+reset_machine
+nobin=$work/nobin-monkey
+install -d -- "$nobin"
+for entry in /usr/bin/* /usr/local/bin/* "$work"/bin/*; do
+    case ${entry##*/} in otter-monkey-setup | monkeyd) continue ;; esac
+    ln -sf -- "$entry" "$nobin/" 2>/dev/null
+done
+check "a machine without otter-monkey skips the Monkey step" \
+    env PATH="$nobin" "$wizard" --yes --step monkey >"$work/last.out" 2>&1
+check "which is said out loud" contains "$work/last.out" "otter-monkey is not installed"
+check "and stamped so it is not offered every boot" test -e "$work/state/steps/monkey"
 
 # ---------------------------------------------------------------------------
 # The GitHub step: the token a device thread's clone uses (#80).

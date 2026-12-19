@@ -1,0 +1,56 @@
+[Unit]
+Description=Otter Monkey: the Monkey daemon (monkeyd)
+Documentation=file:///usr/share/doc/otter-monkey/README.md
+# The daemon is useful offline (local socket, state in the otter home) and
+# needs the network for model endpoints, tailnet reach and gh, so it wants the
+# network up but must not refuse to start without it.
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+# A crash loop ends up `failed` instead of spinning forever, the same policy as
+# holt.service and otter-panel.service: 12 starts in 5 minutes parks a genuinely
+# broken daemon after about a minute, and the counter resets once the unit has
+# been up longer than the interval.
+StartLimitIntervalSec=300
+StartLimitBurst=12
+
+[Service]
+Type=simple
+# A system unit with User=otter, not a user unit in the admin's home: the file
+# is package-owned, `journalctl -u monkeyd` and `systemctl status monkeyd` work
+# over plain ssh, and the daemon still has the real otter home (git, gh, bun,
+# omp and ~/.local/share/monkey state all live there).
+User=otter
+Group=otter
+# A system unit gets no login environment. HOME is what monkeyd resolves
+# ~/.bun/bin/omp against; PATH carries /usr/bin (bun, omp, git, gh) for its
+# children. No XDG_RUNTIME_DIR: it is not needed by a headless daemon, and a
+# literal /run/user/1000 would be wrong for otter, whose uid is 1001 on a server.
+Environment=HOME=/home/otter
+Environment=PATH=/usr/bin:/bin
+# State is created by the daemon under /home/otter/.local/share/monkey; files
+# it writes are owner-only (the state root carries key files).
+UMask=0077
+ExecStart=/usr/bin/monkeyd serve
+# Restarts on a failure, not on a clean exit: `systemctl stop monkeyd` stays
+# stopped, and a crash or a bad config comes back until StartLimitBurst parks it.
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# Hardening. Deliberately no MemoryDenyWriteExecute=yes: bun (and the omp
+# engine it runs) and Rune's window need writable-executable JIT pages, and a
+# daemon that cannot start its engine is worse than none. No ProtectHome= that
+# hides /home: the otter home is where the state, credentials and worktrees are.
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

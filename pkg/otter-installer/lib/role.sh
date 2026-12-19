@@ -290,7 +290,7 @@ server_role_packages() {
     printf '%s\n' \
         git ripgrep fd \
         otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-bookmarks \
-        otter-update otter-panel github-cli aws-cli-v2 otter-twg \
+        otter-update otter-panel otter-monkey github-cli aws-cli-v2 otter-twg \
         docker docker-buildx docker-compose
 }
 
@@ -309,6 +309,11 @@ server_install_holt() {
     # and an [otter] dependency there fails the build. otter-update is the
     # machine's maintenance command (docs/updates.md) and owns the kit image
     # rebuild, so the server role is exactly where it belongs.
+    #
+    # otter-monkey is installed so the first-boot wizard has the Monkey daemon
+    # to offer (its Monkey step self-skips when the package is absent). The
+    # daemon itself is disabled until a person says yes there or runs
+    # otter-monkey-setup; nothing in the installer writes a key or enables it.
     local -a pkgs=()
     mapfile -t pkgs < <(server_role_packages)
     in_target <<EOF
@@ -475,6 +480,7 @@ Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   aws       aws --version                  (AWS CLI v2; the kit's profiles come from: sudo otter-secret set aws-config)
   atlassian twg doctor                     (Teamwork Graph CLI; run twg login yourself, it stores no token)
   docker    sudo docker ps                 (Docker Engine, compose and buildx; docker.service is enabled at boot)
+  monkey    sudo systemctl status monkeyd  (Monkey daemon; opt-in during first boot or: sudo otter-monkey-setup)
   updates   sudo otter-update apply        (packages first, then the kit image)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf

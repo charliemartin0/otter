@@ -14,6 +14,10 @@
 #             installs them (otter-apps install --defaults --yes). The list is
 #             the catalog's, never a second copy of it in this program - the
 #             picker itself is another package
+#   monkey    the Monkey daemon (system unit monkeyd.service, User=otter):
+#             asked with default No; otter-monkey-setup links omp into the
+#             otter home, enables linger and enables the unit. Self-skips when
+#             otter-monkey is not installed, and is stamped either way
 #
 # A person who skips a step, or whose approval never lands, is not stranded: the
 # machine boots normally, holt.service parks at `pairing-needed`, /etc/motd names
@@ -63,18 +67,21 @@ die() {
 
 usage() {
     cat <<EOF
-usage: $prog [--yes] [--redo] [--step pair|github|apps] [--console TTY]
+usage: $prog [--yes] [--redo] [--step pair|github|apps|monkey] [--console TTY]
 
 The first boot of an installed Otter server: pair this machine with Capy, give
-its kit the GitHub token that clones repositories, then install the essentials
-from the app picker. Run it again at any time; it skips what is already done.
+its kit the GitHub token that clones repositories, install the essentials from
+the app picker, and offer the Monkey daemon (default No). Run it again at any
+time; it skips what is already done.
 
   --yes            answer every question with its default (for automation; the
-                   GitHub token has no default, so this skips that step)
+                   GitHub token has no default, so this skips that step, and
+                   the Monkey daemon is off by default)
   --redo           offer the steps again even when they are stamped done
   --step pair      run only the pairing step
   --step github    run only the GitHub token step
   --step apps      run only the app picker step
+  --step monkey    run only the Monkey daemon step
   --console TTY    what a console unit runs: exit quietly when another console
                    is already running the wizard, or when there is nothing left
                    to offer
@@ -461,15 +468,78 @@ step_apps() {
 }
 
 # ---------------------------------------------------------------------------
+# Step 4: the Monkey daemon
+#
+# Off by default, and offered only when otter-monkey is installed: a server
+# role carries the package so the wizard has something to offer, and the
+# daemon stays disabled until a person says yes here (or runs
+# otter-monkey-setup by hand). Nothing here writes a key or a config.
+
+step_monkey() {
+    if step_done monkey && ((!redo)); then
+        info "monkey: the Monkey daemon was offered already"
+        return 0
+    fi
+    if step_skipped monkey && ((!redo)); then
+        info "monkey: skipped earlier - run 'sudo otter-monkey-setup' when you are ready"
+        return 0
+    fi
+
+    if ! command -v otter-monkey-setup >/dev/null 2>&1 || ! command -v monkeyd >/dev/null 2>&1; then
+        info "monkey: otter-monkey is not installed on this machine, so the Monkey daemon is skipped"
+        stamp monkey
+        return 0
+    fi
+
+    say ""
+    say "  ${B}Monkey daemon${N}"
+    say ""
+    say "  Monkey is a development ADE: a daemon (monkeyd) on this machine that"
+    say "  runs bots in projects, with the omp engine beside it. It runs as the"
+    say "  'otter' account, keeps its state in that account's home"
+    say "  (~/.local/share/monkey), and reports through `systemctl status monkeyd`."
+    say "  It ships no key: after it starts, `sudo -u otter monkeyd doctor` says"
+    say "  what the model endpoint still needs."
+    say ""
+    if ! ask "Enable the Monkey daemon now?" n; then
+        stamp_skipped monkey
+        info "monkey skipped; 'sudo otter-monkey-setup' enables it whenever you want it"
+        return 0
+    fi
+
+    local rc=0
+    set +e
+    otter-monkey-setup
+    rc=$?
+    set -e
+    # Offered either way, like the app picker: otter-monkey-setup is idempotent
+    # and the retry line below is the recovery path.
+    stamp monkey
+    rm -f -- "$steps/monkey.skipped"
+    if ((rc != 0)); then
+        failed=1
+        warn "the Monkey daemon was not enabled (otter-monkey-setup exited $rc)."
+        warn "Retry with:"
+        warn ""
+        warn "    sudo otter-monkey-setup"
+        warn ""
+        return 0
+    fi
+    info "monkey: daemon enabled (systemctl status monkeyd)"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # The wizard
 
 banner() {
     say ""
     say "${B}Otter first boot${N} - $(host_name)"
     say ""
-    say "  Three things left: pair this machine with Capy, give its kit the"
-    say "  GitHub token agents clone with, then choose its apps. All three can be"
-    say "  done later; this machine boots and answers ssh either way."
+    say "  Four things left: pair this machine with Capy, give its kit the"
+    say "  GitHub token agents clone with, choose its apps, and enable the Monkey"
+    say "  daemon if you want it. All four can be done later; this machine boots"
+    say "  and answers ssh either way."
 }
 
 next_steps() {
@@ -492,6 +562,11 @@ next_steps() {
     fi
     info "health:  sudo systemctl status holt"
     info "apps:    sudo otter-apps        (change what the picker installed)"
+    if command -v otter-monkey-setup >/dev/null 2>&1; then
+        info "monkey:  sudo otter-monkey-setup   (enable monkeyd) / systemctl status monkeyd"
+    else
+        info "monkey:  sudo pacman -Syu otter-monkey, then sudo otter-first-boot --step monkey"
+    fi
     info "clients: sudo otter-raft add-client"
     info "config:  /etc/otter/host.conf"
     say ""
@@ -505,6 +580,7 @@ settle() {
     if ! step_done pairing && ! step_skipped pairing; then open=1; fi
     if ! step_done github && ! step_skipped github; then open=1; fi
     if ! step_done apps && ! step_skipped apps; then open=1; fi
+    if ! step_done monkey && ! step_skipped monkey; then open=1; fi
     if ((open)); then
         return 0
     fi
@@ -543,10 +619,12 @@ wizard() {
         pair) step_pair ;;
         github) step_github ;;
         apps) step_apps ;;
+        monkey) step_monkey ;;
         *)
             step_pair || true
             step_github || true
             step_apps || true
+            step_monkey || true
             ;;
     esac
     settle
@@ -608,7 +686,7 @@ main() {
             --yes | -y) yes=1 ;;
             --redo) redo=1 ;;
             --step)
-                [[ $# -ge 2 ]] || die "--step needs pair, github or apps"
+                [[ $# -ge 2 ]] || die "--step needs pair, github, apps or monkey"
                 only=$2
                 shift
                 ;;
@@ -625,8 +703,8 @@ main() {
         shift
     done
     case $only in
-        '' | pair | github | apps) ;;
-        *) die "--step must be pair, github or apps, not '$only'" ;;
+        '' | pair | github | apps | monkey) ;;
+        *) die "--step must be pair, github, apps or monkey, not '$only'" ;;
     esac
 
     # tests/run.sh drives this as a plain user against stubs; the commands it

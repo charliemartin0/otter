@@ -16,6 +16,11 @@ What an installed Otter server does the first time it boots, at the console:
    `otter-apps install --defaults --yes`, the picker's
    non-interactive path. `otter-apps` is a separate package; the step skips
    cleanly when it is not installed.
+4. **monkey** — the Monkey daemon (`otter-monkey`): asked last with default
+   **No**, stamped, and self-skipping when the package is absent. A yes runs
+   `otter-monkey-setup` (links omp into `/home/otter/.bun/bin/omp`, enables
+   linger for `otter`, enables and starts `monkeyd.service`, a system unit
+   with `User=otter`). See `docs/monkey.md`.
 
 None of the steps is required to finish booting. A person who skips pairing, or
 whose approval never lands, gets a healthy machine: `holt.service` parks at
@@ -26,9 +31,11 @@ and every step can be run again at any time.
 sudo otter-pair                     pair, or re-pair after a revoke
 sudo otter-pair --status            is this machine paired, and how does it look
 sudo otter-secret set github-token  store the kit's token (hidden prompt, verified)
-sudo otter-first-boot --redo        offer all three steps again
+sudo otter-first-boot --redo        offer all four steps again
 sudo otter-first-boot --step github just the GitHub token
 sudo otter-first-boot --step apps   just the picker
+sudo otter-first-boot --step monkey just the Monkey daemon
+sudo otter-monkey-setup             the Monkey step by hand (idempotent)
 ```
 
 ## Why pairing moved here
@@ -84,6 +91,8 @@ The wizard. It runs the three steps in order and stamps each one it finishes:
 | `/var/lib/otter/first-boot/steps/github.skipped` | a person said no, or `--yes` had no token to give |
 | `/var/lib/otter/first-boot/steps/apps` | the picker was offered |
 | `/var/lib/otter/first-boot/steps/apps.skipped` | a person said no |
+| `/var/lib/otter/first-boot/steps/monkey` | the Monkey step was offered (enabled, or otter-monkey is absent) |
+| `/var/lib/otter/first-boot/steps/monkey.skipped` | a person said no to the Monkey daemon |
 | `/var/lib/otter/first-boot/done` | nothing left to offer; the console units stop starting |
 
 The GitHub step is skipped rather than answered by `--yes`: a token has no
