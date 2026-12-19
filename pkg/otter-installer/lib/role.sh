@@ -276,6 +276,12 @@ join_if_scripted() {
 # without it could not hold a client's bookmarks; a client without it could not
 # give the runbook the two commands that survive a reinstall.
 #
+# otter-monkey-top is the server-role terminal view of the Monkey daemon's
+# GET /activity snapshot (docs/monkey-top.md). It is a ratatui TUI over a unix
+# socket, built from the repo like any other package here, and it is on the
+# server list because the server is the machine that runs Monkey overnight;
+# without a daemon it still starts and says it is disconnected.
+#
 # Docker is on both role lists for the reason git, gh and aws are: a machine we
 # ship is a machine a person runs a container on, and which role it is does not
 # change that. `docker` is the engine; `docker-buildx` is an optdepend of it and
@@ -290,7 +296,7 @@ server_role_packages() {
     printf '%s\n' \
         git ripgrep fd \
         otter-holt otter-raft otter-secret otter-first-boot otter-apps otter-bookmarks \
-        otter-update otter-panel otter-monkey github-cli aws-cli-v2 otter-twg \
+        otter-update otter-panel otter-monkey otter-monkey-top github-cli aws-cli-v2 otter-twg \
         docker docker-buildx docker-compose
 }
 
@@ -333,6 +339,8 @@ EOF
         die "otter-update is not executable in the target: the machine could not check for or apply updates"
     [[ -x $TARGET/usr/bin/otter-bookmarks ]] ||
         die "otter-bookmarks is not executable in the target: the server could not hold a client's bookmarks"
+    [[ -x $TARGET/usr/bin/otter-monkey-top ]] ||
+        die "otter-monkey-top is not executable in the target: there would be no terminal view of Monkey on the server"
     [[ -x $TARGET/usr/bin/gh ]] ||
         die "gh is not executable in the target: a machine at this console could not push or open a pull request"
     [[ -x $TARGET/usr/bin/aws ]] ||
@@ -481,6 +489,7 @@ Otter server - role: server, host name: $HOSTNAME, tag: $(role_tag "$ROLE")
   atlassian twg doctor                     (Teamwork Graph CLI; run twg login yourself, it stores no token)
   docker    sudo docker ps                 (Docker Engine, compose and buildx; docker.service is enabled at boot)
   monkey    sudo systemctl status monkeyd  (Monkey daemon; opt-in during first boot or: sudo otter-monkey-setup)
+  top       otter-monkey-top               (what Monkey is working on; read-only TUI over monkeyd's GET /activity)
   updates   sudo otter-update apply        (packages first, then the kit image)
   health    sudo otter-holt doctor
   config    /etc/otter/host.conf

@@ -1,0 +1,53 @@
+{
+  "snapshot_version": 1,
+  "generated_at": "2026-12-19T14:00:00.000Z",
+  "health": {
+    "version": "0.9.0",
+    "uptime_ms": 125000,
+    "started_at": "2026-12-19T13:57:55.000Z",
+    "live_turns": 0,
+    "engine": {
+      "selected": null,
+      "managed": false,
+      "omp_version_status": "unchecked",
+      "probe_ttl_secs": 60,
+      "config_error": null,
+      "states": [
+        { "kind": "omp", "label": "omp", "selected": false, "status": "ok", "version": "omp/19.6.1", "detail": null },
+        { "kind": "claude-code", "label": "Claude Code", "selected": false, "status": "missing_binary", "version": null, "detail": null },
+        { "kind": "codex", "label": "Codex CLI", "selected": false, "status": "missing_binary", "version": null, "detail": null },
+        { "kind": "grok-build", "label": "Grok Build", "selected": false, "status": "missing_binary", "version": null, "detail": null }
+      ]
+    }
+  },
+  "roster": {
+    "bots": [
+      {
+        "id": "rootbot0000000000000001",
+        "name": "Monkey",
+        "kind": "root",
+        "is_root": true,
+        "threads": [
+          { "id": "rootthread000000000001", "project": null, "status": "idle", "open_asks": 0, "unread": false, "unread_count": 0 }
+        ]
+      }
+    ]
+  },
+  "works": [],
+  "dispatches": {
+    "per_bot_limit": 25,
+    "bots": [
+      { "bot": "rootbot0000000000000001", "name": "Monkey", "kind": "root", "total": 0, "active": [], "recent": [] }
+    ]
+  },
+  "questions": { "pending_child_questions": [], "open_escalations": [] },
+  "asks": { "open": [] },
+  "routines": {
+    "run_history_stored": false,
+    "note": "Routine records keep only last_run_ms; per-run history is not stored. Each row carries the last run and the next due time, and recent_wakes lists routine wake-up entries found in project threads (role routine, no work).",
+    "limit": 25,
+    "routines": [],
+    "recent_wakes": []
+  },
+  "recently_completed": []
+}

@@ -1,0 +1,45 @@
+# Maintainer: Otter <https://github.com/charliemartin0/otter>
+
+pkgname=otter-monkey-top
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Otter monkey-top: read-only TUI over the Monkey daemon activity snapshot'
+arch=('x86_64')
+url='https://github.com/charliemartin0/otter'
+license=('MIT')
+# A terminal application, not a window: ratatui + crossterm only, no Rune, no
+# wgpu, no seat. It links libc and libgcc_s and talks to monkeyd's unix socket
+# over HTTP/1.1, so it runs on the server console and over ssh.
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo' 'rust')
+optdepends=('otter-monkey: the monkeyd daemon and GET /activity endpoint this reads')
+options=('!lto')
+
+# The crate is built in $srcdir/crate and the binary kept at $srcdir/otter-monkey-top;
+# the two names must not collide, or package() installs the crate directory over
+# itself ("omitting directory"). `$srcdir` is only bound inside the build
+# environment, so the path is built in each function, never at the top level.
+build() {
+    local crate="$srcdir/crate"
+    install -d "$crate"
+    cp -r "$startdir/Cargo.toml" "$startdir/Cargo.lock" "$startdir/app" "$startdir/tests" "$crate/"
+    cd "$crate"
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+    cargo build --release --locked
+    install -Dm0755 target/release/otter-monkey-top "$srcdir/otter-monkey-top"
+}
+
+check() {
+    cd "$srcdir/crate"
+    export CARGO_HOME="${CARGO_HOME:-$srcdir/cargo-home}"
+    # Fixture snapshots from docs/activity.md, rendered through ratatui's
+    # TestBackend, plus a stub daemon on a real unix socket: no daemon, no
+    # network and no terminal are needed for the tests.
+    cargo test --release --locked
+}
+
+package() {
+    install -Dm0755 "$srcdir/otter-monkey-top" "$pkgdir/usr/bin/otter-monkey-top"
+    install -Dm0644 "$startdir/README.md" \
+        "$pkgdir/usr/share/doc/otter-monkey-top/README.md"
+}

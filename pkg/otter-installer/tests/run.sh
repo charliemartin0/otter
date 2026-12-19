@@ -186,6 +186,7 @@ otter-bookmarks
 otter-update
 otter-panel
 otter-monkey
+otter-monkey-top
 github-cli
 aws-cli-v2
 otter-twg

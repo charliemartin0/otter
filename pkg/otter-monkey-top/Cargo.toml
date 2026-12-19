@@ -1,0 +1,19 @@
+[package]
+name = "otter-monkey-top"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Read-only ratatui TUI over the Monkey daemon's GET /activity snapshot"
+
+[lib]
+name = "otter_monkey_top"
+path = "app/lib.rs"
+
+[[bin]]
+name = "otter-monkey-top"
+path = "app/main.rs"
+
+[dependencies]
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
