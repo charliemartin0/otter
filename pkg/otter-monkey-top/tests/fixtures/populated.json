@@ -1,0 +1,332 @@
+{
+  "snapshot_version": 1,
+  "generated_at": "2026-12-19T14:00:00.000Z",
+  "health": {
+    "version": "0.9.0",
+    "uptime_ms": 3725000,
+    "started_at": "2026-12-19T12:57:55.000Z",
+    "live_turns": 2,
+    "engine": {
+      "selected": "omp",
+      "managed": true,
+      "omp_version_status": "ok",
+      "probe_ttl_secs": 60,
+      "config_error": null,
+      "states": [
+        { "kind": "omp", "label": "omp", "selected": true, "status": "ok", "version": "omp/19.6.1", "detail": null },
+        { "kind": "claude-code", "label": "Claude Code", "selected": false, "status": "logged_out", "version": "2.0.3", "detail": "run claude login" },
+        { "kind": "codex", "label": "Codex CLI", "selected": false, "status": "missing_binary", "version": null, "detail": null },
+        { "kind": "grok-build", "label": "Grok Build", "selected": false, "status": "incompatible", "version": "0.4.0", "detail": "needs >= 0.5" }
+      ]
+    }
+  },
+  "roster": {
+    "bots": [
+      {
+        "id": "rootbot0000000000000001",
+        "name": "Monkey",
+        "kind": "root",
+        "is_root": true,
+        "threads": [
+          { "id": "rootthread000000000001", "project": null, "status": "waiting", "open_asks": 2, "unread": true, "unread_count": 1 }
+        ]
+      },
+      {
+        "id": "projectbot00000000000002",
+        "name": "Demo bot",
+        "kind": "project",
+        "is_root": false,
+        "threads": [
+          { "id": "projectthread0000000002", "project": "project00000000000000001", "status": "working", "open_asks": 0, "unread": true, "unread_count": 2 }
+        ]
+      }
+    ]
+  },
+  "works": [
+    {
+      "bot": "projectbot00000000000002",
+      "thread": "projectthread0000000002",
+      "project": "project00000000000000001",
+      "status": "working",
+      "kind": "conversation",
+      "view": {
+        "work": null,
+        "message_id": "m1",
+        "streaming": true,
+        "settled": false,
+        "has_pending_async_work": false,
+        "context_percent": 34.5,
+        "queued": 0,
+        "text": "working on it",
+        "thinking": "considering the options",
+        "thinking_blocks": [
+          { "id": "m1", "text": "considering the options", "started_at": "2026-12-19T13:59:58.000Z", "duration_ms": 1200 }
+        ],
+        "progress": { "steps": 1, "last_tool": "bash", "last_activity": "list files" },
+        "tools": [
+          {
+            "call": "call-1",
+            "call_id": "call-1",
+            "name": "bash",
+            "summary": "list files",
+            "tail": "Cargo.toml",
+            "lines": 1,
+            "done": true,
+            "at": "2026-12-19T13:59:59.000Z",
+            "duration_ms": 40,
+            "exit_code": 0,
+            "status": "ok"
+          },
+          {
+            "call": "call-2",
+            "call_id": "call-2",
+            "name": "read",
+            "summary": "read main.rs",
+            "tail": null,
+            "lines": null,
+            "done": false,
+            "at": "2026-12-19T14:00:00.000Z",
+            "duration_ms": null,
+            "exit_code": null,
+            "status": null
+          }
+        ],
+        "started_at": "2026-12-19T13:59:55.000Z"
+      }
+    },
+    {
+      "bot": "projectbot00000000000002",
+      "thread": "projectthread0000000002",
+      "project": "project00000000000000001",
+      "status": "working",
+      "kind": "dispatch",
+      "view": {
+        "work": "dispatch-active",
+        "message_id": null,
+        "streaming": true,
+        "settled": false,
+        "has_pending_async_work": true,
+        "context_percent": 12.0,
+        "queued": null,
+        "text": "reading files",
+        "thinking": null,
+        "thinking_blocks": [],
+        "progress": { "steps": 2, "last_tool": "read", "last_activity": "read main.rs" },
+        "tools": [
+          { "call": "call-3", "call_id": "call-3", "name": "read", "summary": "read main.rs", "tail": null, "lines": null, "done": false, "at": "2026-12-19T14:00:00.000Z", "duration_ms": null, "exit_code": null, "status": null }
+        ],
+        "started_at": "2026-12-19T13:59:50.000Z"
+      }
+    }
+  ],
+  "dispatches": {
+    "per_bot_limit": 25,
+    "bots": [
+      { "bot": "rootbot0000000000000001", "name": "Monkey", "kind": "root", "total": 0, "active": [], "recent": [] },
+      {
+        "bot": "projectbot00000000000002",
+        "name": "Demo bot",
+        "kind": "project",
+        "total": 4,
+        "active": [
+          {
+            "id": "dispatch-active",
+            "bot": "projectbot00000000000002",
+            "thread": "projectthread0000000002",
+            "project": "project00000000000000001",
+            "assignment": "inspect the repository",
+            "state": "running",
+            "at": "2026-12-19T13:59:50.000Z",
+            "duration_ms": null,
+            "branch": null,
+            "cost": null,
+            "summary": null,
+            "reason": null,
+            "issue": null,
+            "issue_qualified_id": null,
+            "applied": false,
+            "pull": null,
+            "progress": { "text": "reading files", "tools": [{ "call": "call-2", "name": "read" }] }
+          }
+        ],
+        "recent": [
+          {
+            "id": "dispatch-failed",
+            "bot": "projectbot00000000000002",
+            "thread": "projectthread0000000002",
+            "project": "project00000000000000001",
+            "assignment": "do the thing",
+            "state": "failed",
+            "at": "2026-12-19T13:58:10.000Z",
+            "duration_ms": null,
+            "branch": null,
+            "cost": null,
+            "summary": null,
+            "reason": "the engine stopped",
+            "issue": null,
+            "issue_qualified_id": null,
+            "applied": false,
+            "pull": null,
+            "progress": null
+          },
+          {
+            "id": "dispatch-done",
+            "bot": "projectbot00000000000002",
+            "thread": "projectthread0000000002",
+            "project": "project00000000000000001",
+            "assignment": "write notes",
+            "state": "settled",
+            "at": "2026-12-19T13:56:00.000Z",
+            "duration_ms": 4200,
+            "branch": "omp/task/done",
+            "cost": 0.25,
+            "summary": "wrote notes",
+            "reason": null,
+            "issue": "issue-1",
+            "issue_qualified_id": "project00000000000000001/issue-1",
+            "applied": true,
+            "pull": { "url": "https://github.com/example/repo/pull/7", "number": 7 },
+            "progress": null
+          },
+          {
+            "id": "child-dispatch",
+            "bot": "projectbot00000000000002",
+            "thread": "projectthread0000000002",
+            "project": "project00000000000000001",
+            "assignment": "clean up",
+            "state": "settled",
+            "at": "2026-12-19T13:55:00.000Z",
+            "duration_ms": 900,
+            "branch": null,
+            "cost": null,
+            "summary": "blocked on a question",
+            "reason": null,
+            "issue": null,
+            "issue_qualified_id": null,
+            "applied": false,
+            "pull": null,
+            "progress": null
+          }
+        ]
+      }
+    ]
+  },
+  "questions": {
+    "pending_child_questions": [
+      {
+        "id": "child-question-abc",
+        "parent_bot": "rootbot0000000000000001",
+        "parent_thread": "rootthread000000000001",
+        "origin_bot": "projectbot00000000000002",
+        "dispatch": "child-dispatch",
+        "thread": null,
+        "question": "Should I delete the tests?"
+      }
+    ],
+    "open_escalations": [
+      {
+        "id": "child-escalation-abc",
+        "at": "2026-12-19T13:57:00.000Z",
+        "title": "The child is stuck",
+        "detail": "needs a person",
+        "options": [],
+        "resolution": "open",
+        "answer": null,
+        "answered_at": null,
+        "declined_at": null,
+        "bot": "rootbot0000000000000001",
+        "captain": "rootbot0000000000000001",
+        "project": null,
+        "thread": "rootthread000000000001"
+      }
+    ]
+  },
+  "asks": {
+    "open": [
+      {
+        "id": "ask-open",
+        "at": "2026-12-19T13:57:30.000Z",
+        "title": "Ship it now?",
+        "detail": "details",
+        "options": ["Yes", "No"],
+        "resolution": "open",
+        "answer": null,
+        "answered_at": null,
+        "declined_at": null,
+        "bot": "rootbot0000000000000001",
+        "captain": "rootbot0000000000000001",
+        "project": null,
+        "thread": "rootthread000000000001",
+        "proposal": {
+          "id": "proposal-1",
+          "pattern": "project",
+          "name": "Docs bot",
+          "charter_draft": "write docs",
+          "ask": "create Docs bot?",
+          "state": "open",
+          "bot": "rootbot0000000000000001",
+          "created_at": "2026-12-19T13:57:30.000Z",
+          "evidence": []
+        }
+      },
+      {
+        "id": "child-escalation-abc",
+        "at": "2026-12-19T13:57:00.000Z",
+        "title": "The child is stuck",
+        "detail": "needs a person",
+        "options": [],
+        "resolution": "open",
+        "answer": null,
+        "answered_at": null,
+        "declined_at": null,
+        "bot": "rootbot0000000000000001",
+        "captain": "rootbot0000000000000001",
+        "project": null,
+        "thread": "rootthread000000000001"
+      }
+    ]
+  },
+  "routines": {
+    "run_history_stored": false,
+    "note": "Routine records keep only last_run_ms; per-run history is not stored. Each row carries the last run and the next due time, and recent_wakes lists routine wake-up entries found in project threads (role routine, no work).",
+    "limit": 25,
+    "routines": [
+      {
+        "project": "project00000000000000001",
+        "project_name": "demo",
+        "name": "morning",
+        "prompt": "read the notes",
+        "every_secs": 3600,
+        "enabled": true,
+        "due": false,
+        "last_run_ms": 1766152890000,
+        "last_run_at": "2026-12-19T13:56:00.000Z",
+        "next_run_ms": 1766156490000
+      }
+    ],
+    "recent_wakes": [
+      {
+        "project": "project00000000000000001",
+        "bot": "projectbot00000000000002",
+        "thread": "projectthread0000000002",
+        "entry": "entry-wake-1",
+        "at": "2026-12-19T13:56:00.000Z",
+        "routine": "morning",
+        "prompt": "read the notes"
+      }
+    ]
+  },
+  "recently_completed": [
+    {
+      "project": "project00000000000000001",
+      "project_name": "demo",
+      "qualified_id": "project00000000000000001/issue-0",
+      "id": "issue-0",
+      "title": "Done thing",
+      "status": "done",
+      "assignee": "projectbot00000000000002",
+      "pull_request": "https://github.com/example/repo/pull/7",
+      "completed_at": "2026-12-19T13:55:00.000Z"
+    }
+  ]
+}
